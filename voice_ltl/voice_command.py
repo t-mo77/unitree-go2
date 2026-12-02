@@ -25,7 +25,9 @@ from typing import Callable
 
 log = logging.getLogger(__name__)
 
-MAX_VOICE_BYTES = 1_000_000  # 声の区切り 1 つの上限 [byte]（16 kHz・16 bit・mono で約 31 s）
+# 声の区切り 1 つの上限 [byte]（256 KiB。16 kHz・16 bit・mono で約 8 s）。ページが送るのは最長 4 s
+# （WAV で 128,044 byte）なので、その倍ほど
+MAX_VOICE_BYTES = 262_144
 HEAR_FAILED = "聞き取れませんでした（音声認識を準備できません）"
 MODEL_LOADING = "音声認識のモデルを読み込んでいます（読み終わるまで、声では操作できません）"
 

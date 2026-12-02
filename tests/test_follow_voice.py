@@ -5,6 +5,7 @@ faster-whisper は読み込まない：transcriber は文を返すだけの関�
 WhisperModel で確かめる。main() の確かめでは、Transcriber を偽物に差し替える。
 """
 
+import asyncio
 import sys
 import threading
 import time
@@ -104,16 +105,47 @@ def test_transcriber_error_is_a_message():
 
 
 def test_too_large_is_413():
+    # ページが送るのは最長 4 s（16 kHz・16 bit・mono の WAV で 128,044 byte）。上限は 256 KiB
+    longest_page_wav = 44 + 4 * 16000 * 2
+    assert MAX_VOICE_BYTES == 262_144 and MAX_VOICE_BYTES >= 2 * longest_page_wav - 44
     heard = []
     voice = VoiceListener(lambda audio: heard.append(audio) or "")
     track = Mock()
     client = _client(track, voice)
-    response = _post(client, b"\0" * (MAX_VOICE_BYTES + 1))
+    response = _post(client, b"\0" * 262_145)
     assert response.status_code == 413
     assert response.json() == {"message": "音声が長すぎます"}
     assert heard == []
     track.stop.assert_not_called()
-    assert _post(client, b"\0" * MAX_VOICE_BYTES).status_code == 200   # ちょうど上限は受ける
+    assert _post(client, b"\0" * 262_144).status_code == 200   # ちょうど上限は受ける
+    assert _post(client, b"\0" * longest_page_wav).status_code == 200
+
+
+def test_too_large_is_413_while_streaming():
+    # 上限を越えた塊で読むのをやめる（全部を読んでから断らない）。TestClient は体を先に全部
+    # 読むので、ASGI のアプリを直に呼ぶ
+    app = follow.create_follow_app(Mock(), 8810, Mock(), voice=VoiceListener(lambda audio: ""))
+    scope = {"type": "http", "method": "POST", "path": "/api/voice", "raw_path": b"/api/voice",
+             "query_string": b"", "root_path": "", "scheme": "http", "http_version": "1.1",
+             "server": ("localhost", 8810), "client": ("127.0.0.1", 50000),
+             "headers": [(b"host", b"localhost:8810"), (b"origin", PAGE.encode()),
+                         (b"content-type", b"audio/wav")]}
+    chunk, chunks = 65_536, 100
+    received, sent = 0, []
+
+    async def receive():
+        nonlocal received
+        if received >= chunks:
+            return {"type": "http.disconnect"}
+        received += 1
+        return {"type": "http.request", "body": b"\0" * chunk, "more_body": received < chunks}
+
+    async def send(message):
+        sent.append(message)
+
+    asyncio.run(app(scope, receive, send))
+    assert sent[0]["type"] == "http.response.start" and sent[0]["status"] == 413
+    assert received == 262_144 // chunk + 1      # 上限を越えた 5 つ目の塊まで
 
 
 def test_other_origin_is_403():
