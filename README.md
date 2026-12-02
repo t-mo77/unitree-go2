@@ -220,11 +220,11 @@ docker compose run --rm --no-deps follow python3 -m pytest -q -m "not slow" test
 
 追尾のページは、開いたらすぐ PC のマイクを聞きます。スイッチはありません（最初の 1 回だけ、マイクの許可を聞かれます）。
 「来て」で追尾を始め、「止まって」で止めます。止めるボタンと純正リモコンは、いつでも使えます。
-文字にするのは PC の Whisper（`voice_ltl/stt.py`）です。言い終わりから動くまで約 2 秒です（シミュレーションの、足音の無いところで測った数）。
+文字にするのは PC の Whisper（`voice_ltl/stt.py`）です。言い終わりから動き出す・止まるまで約 2 秒、CPU が混んでいると 3 秒ほどです（偽の Go2 のシミュレーションで測った数。偽の Go2 は足音を出しません）。
 `env.txt` に `FOLLOW_VOICE=0` と書くと切れます。**実機ではまだ試していません。**
 使い方、言葉と決め方、測った数は [docs/follow_voice.md](docs/follow_voice.md)。
 
-- モデルの大きさは `env.txt` の `WHISPER_MODEL` で決めます（既定は `small`。`base` にすると約 0.8 秒速くなります）。
+- モデルの大きさは `env.txt` の `WHISPER_MODEL` で決めます（既定は `small`。`base` にすると約 0.7〜0.9 秒速くなります）。
 - モデルは、追尾のページを初めて起動したときにインターネットから落とします（読み終わるまで、声では操作できません）。そのあとはネットが要りません。
 - Docker では、モデルを Docker のボリューム `hf-cache` に置きます。
 - Linux PC（Docker なし）では、`setup_local.sh` が落としておきます。`../.models/whisper` があれば、そのモデルを使います。既定で CPU を使うので（`WHISPER_DEVICE=cpu`）、CUDA 12 を入れる必要はありません。
