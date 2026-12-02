@@ -8,9 +8,21 @@
   周りの会話（「ちょっと来て」「これ着てみて」「来てる？」）で動き出さないため。
   「着て」「付いて来て」などは、Whisper が同じ音をそう書くことがあるので入れてある。
 - 両方入っていたら止まる方（"stop" を先に見る）。どれでもなければ None。
+
+VoiceListener は、ページが送る声の区切り（POST /api/voice）を 1 つずつ文字にして決める。
+文字にできないとき（モデルが読めない・文字起こしの例外）は、例外を出さずに error の文を返す
+（声の失敗は追尾に影響させない）。
 """
 
+import logging
+import threading
 import unicodedata
+from typing import Callable
+
+log = logging.getLogger(__name__)
+
+MAX_VOICE_BYTES = 1_000_000  # 声の区切り 1 つの上限 [byte]（16 kHz・16 bit・mono で約 31 s）
+HEAR_FAILED = "聞き取れませんでした（音声認識を準備できません）"
 
 # normalize した後の形で書く（部分一致）
 STOP_WORDS: tuple[str, ...] = ("止まって", "とまって", "止まれ", "とまれ", "すとっぷ", "止めて", "とめて", "停止")
@@ -51,3 +63,36 @@ def decide(text: str) -> str | None:
     if t in COME_UTTERANCES:
         return "come"
     return None
+
+
+class VoiceListener:
+    """声の区切りを transcriber で文字にし、decide で決める。同時には 1 つだけ文字にする。"""
+
+    def __init__(self, transcriber: Callable[[bytes], str]):
+        self._transcriber = transcriber
+        self._lock = threading.Lock()
+
+    def hear(self, audio: bytes) -> dict:
+        """{"text": 文字, "command": "stop"・"come"・None}。文字にできなければ "error" も付ける。"""
+        with self._lock:
+            try:
+                text = self._transcriber(audio)
+            except Exception:
+                # 意図: モデルが読めない（初回にネットが無い等）・文字起こしの例外は、どれも
+                # 「聞き取れませんでした」の文にする。受け口は 200 で返し、追尾はそのまま続く。
+                log.exception("声を文字にできません")
+                return {"text": "", "command": None, "error": HEAR_FAILED}
+        return {"text": text, "command": decide(text)}
+
+    def warm_up(self) -> None:
+        """transcriber に load があれば、先に呼んでモデルを読んでおく（例外はログだけ）。"""
+        load = getattr(self._transcriber, "load", None)
+        if not callable(load):
+            return
+        with self._lock:
+            try:
+                load()
+            except Exception:
+                # 意図: 先読みの失敗は起動を止めない。最初の hear がもう一度読みにいき、
+                # 読めなければ HEAR_FAILED の文になる。
+                log.exception("音声認識のモデルを先に読めませんでした")

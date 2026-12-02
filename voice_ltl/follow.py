@@ -17,7 +17,7 @@ from dataclasses import dataclass
 import numpy as np
 import rclpy
 import uvicorn
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response as HttpResponse
 from fastapi.staticfiles import StaticFiles
 from rclpy.executors import SingleThreadedExecutor
@@ -35,6 +35,7 @@ from voice_ltl.camera import SimCamera, VideoHubCamera
 from voice_ltl.avoid import AvoidConfig, choose_heading, free_length, obstacle_points
 from voice_ltl.perception_config import perception_config
 from voice_ltl.ros_link import LIDAR_TOPIC, STATE_TIMEOUT, STATE_TOPIC, RosLink
+from voice_ltl.voice_command import MAX_VOICE_BYTES, VoiceListener
 from voice_ltl.web import STATIC, LocalOnly, listen_address, sim_mode, ui_port, wait_ready_seconds
 
 UWB_STATE_TOPIC = "/uwbstate"
@@ -44,6 +45,11 @@ STOPPED = "この画面からの追尾は停止しています"
 STOP_FAILED = "Go2 に停止指令を送れません。純正リモコンで非常停止してください"
 STOP_UNCONFIRMED = "Go2 の停止を確認できません。純正リモコンで非常停止してください"
 STOP_CONFIRM_S = 0.3
+VOICE_OFF = "声の操作は使えません"
+VOICE_TOO_LONG = "音声が長すぎます"
+VOICE_STOPPED = "「止まって」で止めました"
+VOICE_COME = "「来て」を聞き取りました"  # 開始はページ（開始ボタンと同じ処理）
+VOICE_NOTHING = "反応する言葉ではありませんでした"
 MAX_TURN_WITHOUT_PROGRESS = math.radians(210)
 TURN_PROGRESS_M = 0.15
 UWB_FRESH_S = 0.5     # 自前の制御は、これより古い UWB の測定では動かない [s]
@@ -577,7 +583,7 @@ class SimTools:
         return self.tag.place(x, y)
 
 
-def create_follow_app(track, page_port, positions, sim=None, camera=None):
+def create_follow_app(track, page_port, positions, sim=None, camera=None, voice=None):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(LocalOnly, page_port=page_port)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -588,7 +594,8 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None):
 
     @app.get("/api/config")
     def config():
-        return {"control": "own", "sim": sim is not None, "camera": camera is not None}
+        return {"control": "own", "sim": sim is not None, "camera": camera is not None,
+                "voice": voice is not None}
 
     @app.get("/api/camera")
     def camera_image():
@@ -630,6 +637,32 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None):
         except RuntimeError as exc:
             return JSONResponse({"message": str(exc)}, status_code=503)
         return {"message": "Go2 の停止を確認しました"}
+
+    @app.post("/api/voice")
+    async def hear_voice(request: Request):
+        """ページが切り出した声の区切り 1 つ（audio/wav）を文字にし、言葉を決める。
+        「止まって」はここで止める（停止ボタンと同じ）。「来て」の開始はページがする。
+        声の失敗は 200 の文にする（500 にしない。追尾はそのまま）。"""
+        if voice is None:
+            return JSONResponse({"message": VOICE_OFF}, status_code=503)
+        chunks, size = [], 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > MAX_VOICE_BYTES:
+                return JSONResponse({"message": VOICE_TOO_LONG}, status_code=413)
+            chunks.append(chunk)
+        heard = await run_in_threadpool(voice.hear, b"".join(chunks))
+        if heard["command"] == "stop":
+            try:
+                await run_in_threadpool(track.stop, confirm=True)
+                message = VOICE_STOPPED
+            except RuntimeError as exc:
+                message = str(exc)
+        elif heard["command"] == "come":
+            message = VOICE_COME
+        else:
+            message = heard.get("error") or VOICE_NOTHING
+        return {**heard, "message": message}
 
     @app.websocket("/ws/follow")
     async def follow(socket: WebSocket):
@@ -690,9 +723,17 @@ def main():
         wait_s = wait_ready_seconds(os.environ)
         simulating = sim_mode(os.environ)
         perception = perception_config()
+        voice = None
+        if (os.environ.get("FOLLOW_VOICE") or "1").strip() != "0":
+            from voice_ltl.stt import Transcriber  # faster-whisper はここでだけ（テストでは読まない）
+
+            voice = VoiceListener(Transcriber(os.environ.get("WHISPER_MODEL") or "small",
+                                              cpu_threads=int(os.environ.get("WHISPER_THREADS") or 2)))
         link = RosLink(perception, obstacle_authority="pc" if simulating else "go2")
     except (ValueError, RuntimeError) as exc:
         raise SystemExit(str(exc)) from None
+    if voice is not None:  # モデルの先読み。追尾の制御は待たない
+        threading.Thread(target=voice.warm_up, name="whisper-warm-up", daemon=True).start()
     stop_times = 0
     try:
         link.wait_ready(wait_s)
@@ -704,7 +745,7 @@ def main():
                   closing(SimCamera(positions.node) if simulating else VideoHubCamera()) as camera):
                 sim = SimTools(positions.fake.tag) if simulating else None
                 log.info("UWB 追尾のページ: http://localhost:%d", page_port)
-                uvicorn.run(create_follow_app(track, page_port, positions, sim, camera),
+                uvicorn.run(create_follow_app(track, page_port, positions, sim, camera, voice),
                             host=host, port=port, timeout_graceful_shutdown=2)
     except RuntimeError as exc:
         raise SystemExit(str(exc)) from None
