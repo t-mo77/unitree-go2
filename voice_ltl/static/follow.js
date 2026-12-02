@@ -6,9 +6,12 @@ let currentSocket = null;
 let simulating = false;
 let standing = false;
 let stopping = false;
-// 声の操作の部品（follow_voice.js の FollowVoice）。声は足すもの：読めなかったときは声の操作だけを
-// 止め、追尾のボタンはそのまま使う（ここで例外を出すと、ボタンが 1 つも動かなくなる）。
-const voiceParts = window.FollowVoice ?? null;
+// 声の操作の部品（follow_voice.js の FollowVoice）。声は足すもの：読めなかったときや、使う部品の
+// どれかが関数でないとき（古い follow_voice.js をキャッシュから読んだなど）は声の操作だけを止め、
+// 追尾のボタンはそのまま使う（ここで例外を出すと、ボタンが 1 つも動かず、設定も位置も読まない）。
+const VOICE_PARTS_USED = ["StartGate", "VoiceStatus", "VoiceSegmenter", "VoiceQueue", "sendVoice"];
+const voiceParts = VOICE_PARTS_USED.every((name) => typeof window.FollowVoice?.[name] === "function")
+  ? window.FollowVoice : null;
 // 開始ボタンが押せるかと、最後に押せなかった時刻か止めた時刻（follow_voice.js の StartGate）。
 // 「来て」は、言い始めてから答えが来るまでずっと開始ボタンが押せて、止めてもいないときだけ始める。
 // 部品が無いときは、何も覚えない門（声の操作は動かさない）。

@@ -1,6 +1,7 @@
 """追尾のページの声の操作の受け口（POST /api/voice・GET /api/voice/state）と、その中の VoiceListener
 （モデルの読み込みと state）・Transcriber.load、main() での声の操作の作り方（FOLLOW_VOICE・
-WHISPER_MODEL・WHISPER_THREADS、作れないときは声なし）。
+WHISPER_MODEL・WHISPER_THREADS、作れないときは声なし）。ページの JS の渡し方（no-cache）と、ページと
+同じ答えの文も確かめる。
 
 Whisper のモデルは読み込まない：transcriber は文を返すだけの関数で、Transcriber.load は偽の
 WhisperModel で確かめる。main() の確かめでは、Transcriber を偽物に差し替える（voice_listener は
@@ -360,6 +361,19 @@ def test_the_page_knows_the_answers_that_say_the_model_cannot_be_used():
     page = (follow.STATIC / "follow_voice.js").read_text(encoding="utf-8")
     assert f'["{MODEL_LOADING}", "loading"]' in page
     assert f'["{HEAR_FAILED}", "failed"]' in page
+
+
+@pytest.mark.parametrize("name", ["follow_voice.js", "follow.js", "follow_voice_worklet.js", "style.css"])
+def test_the_page_files_are_checked_with_the_pc_each_time(name):
+    # follow.html は no-store（いつも新しい）。JS と CSS も、ブラウザが古い写し（キャッシュ）を確かめずに
+    # 使わないようにする（no-cache）。古い follow_voice.js を新しい follow.js と使うと、部品が食い違う
+    client = _client(Mock(), None)
+    response = client.get(f"/static/{name}")
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-cache"
+    again = client.get(f"/static/{name}", headers={"If-None-Match": response.headers["etag"]})
+    assert again.status_code == 304        # 変わっていなければ、中身は送らない
+    assert again.headers["cache-control"] == "no-cache"
 
 
 def test_voice_state_is_for_the_page_only():

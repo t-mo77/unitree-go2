@@ -97,7 +97,8 @@ const settle = async (times = 5) => {
 };
 
 /** follow.js を読み込んだページ。voiceParts が true なら、先に follow_voice.js を同じページで読む
-    （ブラウザと同じく window.FollowVoice になる）。false なら読めなかったとき。microphone が "allow"
+    （ブラウザと同じく window.FollowVoice になる）。false なら読めなかったとき。関数なら、読んだ
+    FollowVoice をその関数で変えたもの（古い follow_voice.js をキャッシュから読んだときなど）。microphone が "allow"
     なら、マイクを許可して聞き始める（"wait" なら許可を待ったまま）。answers は URL ごとの答え（関数
     なら呼んだ値、Error なら投げる）。タイマーは覚えるだけで、fire(ms) でその長さのものを動かす。 */
 function loadPage({ voice = true, voiceParts = false, microphone = "wait", answers = {} } = {}) {
@@ -153,6 +154,7 @@ function loadPage({ voice = true, voiceParts = false, microphone = "wait", answe
   page.self = page;
   vm.createContext(page);
   if (voiceParts) vm.runInContext(VOICE_JS, page, { filename: "follow_voice.js" });
+  if (typeof voiceParts === "function") page.FollowVoice = voiceParts(page.FollowVoice);
   vm.runInContext(PAGE_JS, page, { filename: "follow.js" });
   const fire = (ms) => {
     for (const t of timers) {
@@ -213,6 +215,37 @@ test("the page hides the voice area when voice is off, even without follow_voice
   await settle();
   assert.equal(element("voice-area").hidden, true);
   assert.deepEqual(microphone, []);
+});
+
+test("a follow_voice.js without some parts (an old cached one) leaves voice off and the buttons work", async () => {
+  // follow.js が使う部品のどれかが関数でなければ、follow_voice.js が無いときと同じにする
+  const used = ["StartGate", "VoiceStatus", "VoiceSegmenter", "VoiceQueue", "sendVoice"];
+  const partials = [
+    ...used.map((name) => [`without ${name}`, (api) => ({ ...api, [name]: undefined })]),
+    ["StartGate is not a function", (api) => ({ ...api, StartGate: {} })],
+    ["an empty FollowVoice", () => ({})],
+    ["FollowVoice is not an object", () => 42],
+  ];
+  for (const [label, voiceParts] of partials) {
+    const { element, requests, sockets, microphone } = loadPage({ voiceParts });
+    await settle();
+    assert.equal(element("follow-mode").textContent, "UWB 追尾・障害物判定は Go2 本体", label);   // 設定を読んだ
+    assert.ok(requests.some((r) => r.url === "/api/position"), label);                       // 位置を見始めた
+    const status = element("voice-status");
+    assert.equal(status.dataset.state, "error", label);
+    assert.match(status.textContent, /^声の操作を使えません/, label);
+    assert.deepEqual(microphone, [], label);                                                 // マイクは使わない
+    assert.ok(!requests.some((r) => r.url.startsWith("/api/voice")), label);
+
+    const start = element("follow-start");
+    start.click();                             // 開始ボタン
+    assert.equal(sockets.length, 1, label);
+    element("follow-stop").click();            // 停止ボタン
+    await settle();
+    assert.equal(sockets[0].closed, true, label);
+    assert.ok(requests.some((r) => r.url === "/api/stop" && r.method === "POST"), label);
+    assert.equal(start.disabled, false, label);
+  }
 });
 
 test("with follow_voice.js the page asks for the microphone and the buttons work", async () => {

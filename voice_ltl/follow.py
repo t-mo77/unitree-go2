@@ -587,10 +587,21 @@ class SimTools:
         return self.tag.place(x, y)
 
 
+class PageFiles(StaticFiles):
+    """ページの JS・CSS（/static）。ブラウザに、使うたびに PC に確かめさせる（no-cache。変わって
+    いなければ 304 で、中身は送らない）。follow.html は no-store でいつも新しいので、古い
+    follow_voice.js をキャッシュから確かめずに使うと、follow.js と部品が食い違うため。"""
+
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 def create_follow_app(track, page_port, positions, sim=None, camera=None, voice=None):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(LocalOnly, page_port=page_port)
-    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+    app.mount("/static", PageFiles(directory=STATIC), name="static")
 
     @app.get("/")
     def index():
