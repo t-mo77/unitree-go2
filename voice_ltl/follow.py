@@ -17,7 +17,7 @@ from dataclasses import dataclass
 import numpy as np
 import rclpy
 import uvicorn
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response as HttpResponse
 from fastapi.staticfiles import StaticFiles
 from rclpy.executors import SingleThreadedExecutor
@@ -35,6 +35,7 @@ from voice_ltl.camera import SimCamera, VideoHubCamera
 from voice_ltl.avoid import AvoidConfig, choose_heading, free_length, obstacle_points
 from voice_ltl.perception_config import perception_config
 from voice_ltl.ros_link import LIDAR_TOPIC, STATE_TIMEOUT, STATE_TOPIC, RosLink
+from voice_ltl.voice_command import MAX_VOICE_BYTES, VoiceListener
 from voice_ltl.web import STATIC, LocalOnly, listen_address, sim_mode, ui_port, wait_ready_seconds
 
 UWB_STATE_TOPIC = "/uwbstate"
@@ -44,6 +45,15 @@ STOPPED = "この画面からの追尾は停止しています"
 STOP_FAILED = "Go2 に停止指令を送れません。純正リモコンで非常停止してください"
 STOP_UNCONFIRMED = "Go2 の停止を確認できません。純正リモコンで非常停止してください"
 STOP_CONFIRM_S = 0.3
+VOICE_OFF = "声の操作は使えません"
+VOICE_TOO_LONG = "音声が長すぎます"
+VOICE_STOPPED = "「止まって」で止めました"
+VOICE_COME = "「来て」を聞き取りました"  # 開始はページ（開始ボタンと同じ処理）
+VOICE_NOTHING = "反応する言葉ではありませんでした"
+VOICE_OFF_VALUES = ("0", "false", "off", "no")   # FOLLOW_VOICE でこのどれかなら声の操作を切る
+VOICE_ON_VALUES = ("", "1", "true", "on", "yes")
+WHISPER_MODEL = "small"   # WHISPER_MODEL の既定
+WHISPER_THREADS = 2       # WHISPER_THREADS の既定
 MAX_TURN_WITHOUT_PROGRESS = math.radians(210)
 TURN_PROGRESS_M = 0.15
 UWB_FRESH_S = 0.5     # 自前の制御は、これより古い UWB の測定では動かない [s]
@@ -577,10 +587,21 @@ class SimTools:
         return self.tag.place(x, y)
 
 
-def create_follow_app(track, page_port, positions, sim=None, camera=None):
+class PageFiles(StaticFiles):
+    """ページの JS・CSS（/static）。ブラウザに、使うたびに PC に確かめさせる（no-cache。変わって
+    いなければ 304 で、中身は送らない）。follow.html は no-store でいつも新しいので、古い
+    follow_voice.js をキャッシュから確かめずに使うと、follow.js と部品が食い違うため。"""
+
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
+def create_follow_app(track, page_port, positions, sim=None, camera=None, voice=None):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(LocalOnly, page_port=page_port)
-    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+    app.mount("/static", PageFiles(directory=STATIC), name="static")
 
     @app.get("/")
     def index():
@@ -588,7 +609,8 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None):
 
     @app.get("/api/config")
     def config():
-        return {"control": "own", "sim": sim is not None, "camera": camera is not None}
+        return {"control": "own", "sim": sim is not None, "camera": camera is not None,
+                "voice": voice is not None}
 
     @app.get("/api/camera")
     def camera_image():
@@ -630,6 +652,44 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None):
         except RuntimeError as exc:
             return JSONResponse({"message": str(exc)}, status_code=503)
         return {"message": "Go2 の停止を確認しました"}
+
+    @app.get("/api/voice/state")
+    def voice_state():
+        """声の操作のモデルが使えるか（"loading"・"ready"・"failed"）。ページが声の欄に出す。"""
+        if voice is None:
+            return JSONResponse({"message": VOICE_OFF}, status_code=503)
+        return JSONResponse({"state": voice.state}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/voice")
+    async def hear_voice(request: Request):
+        """ページが切り出した声の区切り 1 つ（audio/wav）を文字にし、言葉を決める。
+        「止まって」はここで止める（停止ボタンと同じ）。「来て」の開始はページがする。
+        声の失敗と、「止まって」で止めるときの失敗は 200 の文にする（500 にしない。追尾はそのまま）。"""
+        if voice is None:
+            return JSONResponse({"message": VOICE_OFF}, status_code=503)
+        chunks, size = [], 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > MAX_VOICE_BYTES:
+                return JSONResponse({"message": VOICE_TOO_LONG}, status_code=413)
+            chunks.append(chunk)
+        heard = await run_in_threadpool(voice.hear, b"".join(chunks))
+        if heard["command"] == "stop":
+            try:
+                await run_in_threadpool(track.stop, confirm=True)
+                message = VOICE_STOPPED
+            except RuntimeError as exc:
+                message = str(exc)
+            except Exception:
+                # 意図: 思わぬ例外でも /api/voice は 500 にしない。止まったかは分からないので、
+                # 停止を確かめられない文（純正リモコンで非常停止）にする。
+                log.exception("「止まって」で止めるときに例外が起きました")
+                message = STOP_UNCONFIRMED
+        elif heard["command"] == "come":
+            message = VOICE_COME
+        else:
+            message = heard.get("error") or VOICE_NOTHING
+        return {**heard, "message": message}
 
     @app.websocket("/ws/follow")
     async def follow(socket: WebSocket):
@@ -682,6 +742,42 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None):
     return app
 
 
+def voice_listener(env) -> VoiceListener | None:
+    """声の操作の VoiceListener を作る。FOLLOW_VOICE が 0・false・off・no（大文字小文字は問わない）なら
+    None（声の操作を切る。Whisper は読まない）。モデルは WHISPER_MODEL（既定 small）、書き起こしの
+    スレッドの数は WHISPER_THREADS（1 以上の整数、既定 2）。声は足すものなので、値の誤りで追尾の
+    ページは止めない：ログに出して、FOLLOW_VOICE は入れたまま、WHISPER_THREADS は既定で動かす。
+    av・faster-whisper・ctranslate2（voice_ltl.stt が使う）を読めない・Transcriber を作れないときも、
+    ログに出して None（声なしで追尾のページを動かす。/api/config の voice は false）。"""
+    switch = (env.get("FOLLOW_VOICE") or "").strip().lower()
+    if switch in VOICE_OFF_VALUES:
+        return None
+    if switch not in VOICE_ON_VALUES:
+        log.warning("FOLLOW_VOICE は 1 か 0 にしてください（今: %r）。声の操作を使います", env.get("FOLLOW_VOICE"))
+    raw = (env.get("WHISPER_THREADS") or "").strip()
+    threads = int(raw) if raw.isdecimal() else 0
+    if raw and threads < 1:
+        log.warning("WHISPER_THREADS は 1 以上の整数にしてください（今: %r）。%d で動かします", raw, WHISPER_THREADS)
+    if threads < 1:
+        threads = WHISPER_THREADS
+    try:
+        # stt は faster-whisper（と、その中の ctranslate2）をモデルを読むとき（load）にだけ読むので、
+        # ここで読めるかを確かめる。読めなければ、起動のあとでモデルの読み込みが失敗するのではなく、
+        # 声なしで動かす。av は stt を読むときに読む
+        import ctranslate2  # noqa: F401
+        import faster_whisper  # noqa: F401
+
+        from voice_ltl.stt import Transcriber  # 声を切ったときは読まない
+
+        return VoiceListener(Transcriber((env.get("WHISPER_MODEL") or "").strip() or WHISPER_MODEL,
+                                         cpu_threads=threads))
+    except Exception:
+        # 意図: 声は足すもの。av・faster-whisper・ctranslate2 が無い・壊れている、Transcriber を作れないなど、
+        # どんな失敗でも追尾のページは止めない。ログに出して、声なし（None）で動かす。
+        log.exception("声の操作を準備できません。声の操作を使わずに追尾のページを動かします")
+        return None
+
+
 def main():
     logging.basicConfig(level=logging.INFO)
     try:
@@ -690,9 +786,12 @@ def main():
         wait_s = wait_ready_seconds(os.environ)
         simulating = sim_mode(os.environ)
         perception = perception_config()
+        voice = voice_listener(os.environ)
         link = RosLink(perception, obstacle_authority="pc" if simulating else "go2")
     except (ValueError, RuntimeError) as exc:
         raise SystemExit(str(exc)) from None
+    if voice is not None:  # モデルの先読み。追尾の制御は待たない
+        threading.Thread(target=voice.warm_up, name="whisper-warm-up", daemon=True).start()
     stop_times = 0
     try:
         link.wait_ready(wait_s)
@@ -704,7 +803,7 @@ def main():
                   closing(SimCamera(positions.node) if simulating else VideoHubCamera()) as camera):
                 sim = SimTools(positions.fake.tag) if simulating else None
                 log.info("UWB 追尾のページ: http://localhost:%d", page_port)
-                uvicorn.run(create_follow_app(track, page_port, positions, sim, camera),
+                uvicorn.run(create_follow_app(track, page_port, positions, sim, camera, voice),
                             host=host, port=port, timeout_graceful_shutdown=2)
     except RuntimeError as exc:
         raise SystemExit(str(exc)) from None

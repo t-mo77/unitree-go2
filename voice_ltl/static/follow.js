@@ -6,11 +6,22 @@ let currentSocket = null;
 let simulating = false;
 let standing = false;
 let stopping = false;
+// 声の操作の部品（follow_voice.js の FollowVoice）。声は足すもの：読めなかったときや、使う部品の
+// どれかが関数でないとき（古い follow_voice.js をキャッシュから読んだなど）は声の操作だけを止め、
+// 追尾のボタンはそのまま使う（ここで例外を出すと、ボタンが 1 つも動かず、設定も位置も読まない）。
+const VOICE_PARTS_USED = ["StartGate", "VoiceStatus", "VoiceSegmenter", "VoiceQueue", "sendVoice"];
+const voiceParts = VOICE_PARTS_USED.every((name) => typeof window.FollowVoice?.[name] === "function")
+  ? window.FollowVoice : null;
+// 開始ボタンが押せるかと、最後に押せなかった時刻か止めた時刻（follow_voice.js の StartGate）。
+// 「来て」は、言い始めてから答えが来るまでずっと開始ボタンが押せて、止めてもいないときだけ始める。
+// 部品が無いときは、何も覚えない門（声の操作は動かさない）。
+const startGate = voiceParts ? new voiceParts.StartGate() : { update() {}, stopped() {} };
 
 function updateButtons() {
   startButton.disabled = standing || stopping || currentSocket !== null;
   standButton.disabled = startButton.disabled;
   stopButton.disabled = stopping;
+  startGate.update(!startButton.disabled);
 }
 
 async function loadConfig() {
@@ -23,8 +34,15 @@ async function loadConfig() {
     document.getElementById("sim-hint").hidden = !simulating;
     map.classList.toggle("sim-drag", simulating);
     if (config.camera) startCamera(config.sim);
+    if (!config.voice) voiceArea.hidden = true;
+    else if (!voiceParts) showVoiceStatus(VOICE_NO_PARTS, "error");   // マイクは使わない
+    else {
+      startListening();   // 待たない（マイクの許可を待つ間も位置を出す）
+      watchVoiceModel();
+    }
   } catch {
     document.getElementById("follow-mode").textContent = "追尾のやり方: 読み取れません";
+    showMicStatus("声の操作の設定を読み取れません", "error");
   }
 }
 
@@ -43,7 +61,8 @@ standButton.addEventListener("click", async () => {
   }
 });
 
-startButton.addEventListener("click", () => {
+// 開始ボタンと「来て」（声の操作）の中身
+function startFollowing() {
   statusText.textContent = "Go2 の姿勢とセンサーを確認しています…";
   const socket = new WebSocket(`ws://${location.host}/ws/follow`);
   currentSocket = socket;
@@ -74,9 +93,11 @@ startButton.addEventListener("click", () => {
       statusText.textContent = "接続が切れ、Go2 の停止を確認できません。純正リモコンで非常停止してください。";
     }
   });
-});
+}
 
-stopButton.addEventListener("click", async () => {
+// 停止ボタンと「止まって」（声の操作）の中身
+async function stopFollowing() {
+  startGate.stopped();
   const socket = currentSocket;
   currentSocket = null;
   stopping = true;
@@ -93,9 +114,183 @@ stopButton.addEventListener("click", async () => {
     stopping = false;
     updateButtons();
   }
+}
+
+startButton.addEventListener("click", () => startFollowing());
+stopButton.addEventListener("click", () => stopFollowing());
+
+window.addEventListener("pagehide", () => {
+  startGate.stopped();
+  currentSocket?.close();
 });
 
-window.addEventListener("pagehide", () => currentSocket?.close());
+// 声の操作（「来て」「止まって」）：ページを開いたらすぐマイクを聞く（スイッチは無い）。声の区切りの
+// 切り出しと WAV は follow_voice.js（FollowVoice）、文字にして言葉を決めるのは PC（POST /api/voice）。
+// 「止まって」は PC がその場で止め、ページも停止ボタンと同じことをする。「来て」は開始ボタンが
+// 押せるときだけ、開始ボタンと同じことをする（言い始めてから答えが来るまでに止めたか、開始ボタンが
+// 押せない間があったら始めない）。声の失敗はこの欄に出すだけで、追尾のボタンはそのまま使える。
+// 答えからすることを決めるのも follow_voice.js（sendVoice）で、ここはボタンと欄をつなぐだけ。
+const voiceArea = document.getElementById("voice-area");
+const voiceStatus = document.getElementById("voice-status");
+const voiceHeard = document.getElementById("voice-heard");
+const VOICE_LISTENING = "聞いています";
+const VOICE_PRESS = "画面のどこかを押すと声の操作が始まります";
+const VOICE_NO_PARTS = "声の操作を使えません（声の部品を読み込めませんでした。ページを読み込み直してください）";
+let voiceResumeArmed = false;
+
+function showVoiceStatus(text, state) {
+  voiceStatus.textContent = text;
+  voiceStatus.dataset.state = state;
+}
+
+// 声の欄（follow_voice.js の VoiceStatus：マイクの様子と PC のモデルが使えるかを合わせて出し、
+// 「いまは始められません」をしばらく重ねる）
+const voiceBoard = voiceParts ? new voiceParts.VoiceStatus(showVoiceStatus) : null;
+
+// マイクと音の処理の様子を声の欄に出す
+function showMicStatus(text, state) {
+  if (voiceBoard) voiceBoard.mic(text, state);
+  else showVoiceStatus(text, state);
+}
+
+function microphoneProblem(error) {
+  switch (error?.name) {
+    case "NotAllowedError":
+    case "SecurityError":
+      return "マイクの使用が許可されていません（アドレスバーの印からマイクを許可し、ページを読み込み直してください）";
+    case "NotFoundError":
+    case "OverconstrainedError":
+      return "マイクが見つかりません";
+    case "NotReadableError":
+    case "AbortError":
+      return "マイクを読み取れません（ほかのアプリが使っているかもしれません）";
+    default:
+      return `マイクを開けません（${error?.name || error}）`;
+  }
+}
+
+// Chrome はページを 1 回押すまで音の処理を止めることがある（自動再生の決まり）。最初に押されたとき
+// （捕まえる側で受ける）に再開する。タッチの画面では指を離したときが「押した」になるので pointerup も見る。
+function resumeOnFirstPress(context) {
+  if (voiceResumeArmed) return;
+  voiceResumeArmed = true;
+  const events = ["pointerdown", "pointerup", "keydown"];
+  const resume = () => context.resume().catch(() => {});
+  const resumed = () => {
+    if (context.state !== "running") return;
+    for (const name of events) window.removeEventListener(name, resume, true);
+    context.removeEventListener("statechange", resumed);
+    voiceResumeArmed = false;
+  };
+  for (const name of events) window.addEventListener(name, resume, true);
+  context.addEventListener("statechange", resumed);
+}
+
+async function startListening() {
+  if (!navigator.mediaDevices?.getUserMedia || !window.AudioWorkletNode) {
+    showMicStatus("マイクが使えません：このブラウザでは録音できません（http://localhost で開いてください）", "error");
+    return;
+  }
+  showMicStatus("マイクの許可を待っています…", "waiting");
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+  } catch (error) {
+    showMicStatus(`マイクが使えません：${microphoneProblem(error)}`, "error");
+    return;
+  }
+  let context = null;
+  try {
+    context = new AudioContext();
+    await context.audioWorklet.addModule("/static/follow_voice_worklet.js");
+    const capture = new AudioWorkletNode(context, "follow-voice-capture",
+                                         { numberOfInputs: 1, numberOfOutputs: 0 });
+    const rate = context.sampleRate;
+    const segmenter = new voiceParts.VoiceSegmenter({
+      sampleRate: rate,
+      onSegment: (samples) => {
+        const endedAt = performance.now();
+        queueVoice({ samples, rate, endedAt, startedAt: endedAt - samples.length / rate * 1000 });
+      },
+    });
+    capture.port.onmessage = (event) => segmenter.push(event.data);
+    context.createMediaStreamSource(stream).connect(capture);
+    const showState = () => {
+      if (context.state === "running") {
+        showMicStatus(VOICE_LISTENING, "listening");
+      } else if (context.state === "suspended") {
+        showMicStatus(VOICE_PRESS, "waiting");
+        resumeOnFirstPress(context);
+      } else {
+        showMicStatus("マイクが使えません：音の処理が止まりました", "error");
+      }
+    };
+    context.addEventListener("statechange", showState);
+    showState();
+    stream.getAudioTracks()[0]?.addEventListener("ended", () => {
+      showMicStatus("マイクが使えません：マイクが外されました", "error");
+    });
+  } catch (error) {
+    for (const track of stream.getTracks()) track.stop();
+    context?.close().catch(() => {});
+    showMicStatus(`マイクが使えません：音の処理を始められません（${error?.message || error}）`, "error");
+  }
+}
+
+// PC の音声認識のモデルが使えるか（GET /api/voice/state）を見て、声の欄に出す（読み込み中・使えない）。
+// 使えるまでは 2 秒ごと、使えるようになってからも 10 秒ごとに見る（追尾のページを起動し直すと、
+// 新しい PC はモデルを読み直す。開いたままのページを緑の「聞いています」のままにしない）。
+// 声の答えでモデルがまだ・もう使えないと分かったときも（showVoiceModel）、すぐ声の欄を戻す。
+const VOICE_MODEL_EVERY_MS = 2000;
+const VOICE_MODEL_READY_EVERY_MS = 10000;
+let voiceModelTimer = null;   // 次に見るタイマー（見ている間は null）
+
+async function watchVoiceModel() {
+  voiceModelTimer = null;
+  let ready = false;
+  try {
+    const response = await fetch("/api/voice/state", { signal: AbortSignal.timeout(1500) });
+    if (response.ok) {
+      const { state } = await response.json();
+      voiceBoard.model(state);
+      ready = state === "ready";
+    }
+  } catch {
+    // 届かなければ、次にもう一度見る
+  }
+  voiceModelTimer = setTimeout(watchVoiceModel, ready ? VOICE_MODEL_READY_EVERY_MS : VOICE_MODEL_EVERY_MS);
+}
+
+// 声の答えから、モデルがまだ・もう使えないと分かった（"loading"・"failed"）。すぐ声の欄を戻し、
+// 次は 10 秒を待たずに 2 秒後に見る（見ている最中なら、見終わったときに決める）
+function showVoiceModel(state) {
+  voiceBoard.model(state);
+  if (voiceModelTimer === null) return;
+  clearTimeout(voiceModelTimer);
+  voiceModelTimer = setTimeout(watchVoiceModel, VOICE_MODEL_EVERY_MS);
+}
+
+// 送るのは 1 つずつ。送っている間に来た区切りは、順に待たせて送る（新しい 3 つまで。それより来たら、
+// 待っている中のいちばん古いものを捨てる。いまの言葉を優先する）
+let voiceQueue = null;
+
+// sendVoice（follow_voice.js）に渡す、このページのボタンと欄
+const voicePage = {
+  gate: startGate,
+  post: (body) => fetch("/api/voice", { method: "POST", headers: { "Content-Type": "audio/wav" }, body }),
+  startFollowing,
+  stopFollowing,
+  showHeard: (text) => { voiceHeard.textContent = text; },
+  showBusy: () => voiceBoard?.busy(),
+  showModel: showVoiceModel,
+};
+
+function queueVoice(segment) {
+  voiceQueue ??= new voiceParts.VoiceQueue((s) => voiceParts.sendVoice(voicePage, s), 3);
+  voiceQueue.push(segment);
+}
 
 const map = document.getElementById("follow-map");
 const go2Position = document.getElementById("go2-position");

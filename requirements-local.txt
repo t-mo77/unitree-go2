@@ -1,6 +1,6 @@
 # Dockerfileと同じPython依存。システムPythonへは入れず .venv で使用する。
 numpy==1.26.4
-# 書き起こし（voice_ltl/stt.py）。追尾のページの声の指示のために残している
+# 書き起こし（voice_ltl/stt.py）。追尾のページの声の操作（「来て」「止まって」）で使う
 faster-whisper==1.2.1
 ctranslate2==4.8.5
 fastapi==0.162.0

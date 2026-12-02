@@ -14,7 +14,7 @@ x-go2: &go2
     # Only compose reads env.txt (env_file, on the host). Inside, /work/env.txt is empty, so
     # nothing in the container can read the file itself.
     - /dev/null:/work/env.txt:ro
-    # Whisper models for speech to text (voice_ltl/stt.py, kept for the tracking page's voice commands)
+    # Whisper models for speech to text (voice_ltl/stt.py, the tracking page's voice commands)
     - hf-cache:/root/.cache/huggingface
   env_file:
     - path: env.txt

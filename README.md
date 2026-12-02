@@ -13,7 +13,7 @@ UWB リモコンの測距と方位から、PC が進む向きと速さを計算�
 - [UWB リモコン追尾（実機）](#uwb-リモコン追尾実機)
 - [テスト](#テスト)
 - [詳しい説明](#詳しい説明)
-- [書き起こし（これからの声の指示）](#書き起こしこれからの声の指示)
+- [声の操作（「来て」「止まって」）](#声の操作来て止まって)
 - [声のページ（旧）](#声のページ旧)
 
 ## Linux PC で直接動かす（Docker なし）
@@ -25,6 +25,8 @@ Ubuntu 22.04・ROS 2 Humble と `~/unitree_ros2/cyclonedds_ws/install` がある
 cd ~/student_ws/unitree-go2
 bash scripts/setup_local.sh                   # 初回。準備済みなら不要
 ```
+
+`setup_local.sh` は最後に、声の操作で使う Whisper のモデルも落とします（初回はネットにつないでおきます）。
 
 `env.txt` がなければ `env.txt.example` から作ります。実機につなぐときは、`GO2_IFACE=` に有線の差し口の名前（例：`enp3s0`）を書きます。
 
@@ -101,6 +103,8 @@ docker compose --profile gazebo down                     # 全部止める
 2. 地図をクリックかドラッグして、リモコンを Go2 から 2 m ほど離れた所に置きます。
 3. 「リモコン追尾を開始」を押します。Go2 はリモコンの方を向いて歩き、約 1 m 手前で止まります。
 4. 止めるときは、画面上部の「歩行・旋回を止める」を押します。
+
+声でも操作できます。立たせたあと「来て」で追尾を始め、「止まって」で止めます（[声の操作](#声の操作来て止まって)）。
 
 追尾の画面には、Go2 の前のカメラの映像も出ます。
 
@@ -194,6 +198,8 @@ docker compose run --rm --no-deps follow python3 -m pytest -q -m "not slow" test
 ```
 
 `-m "not slow"` は遅いテストを除きます。普段はこれで足ります。
+ページの JavaScript（声の区切り・送り方・「来て」で始めてよいか）のテストは、Docker のイメージに node が無いので、ホストの node（22 以上）で流します：`node --test tests/js/`。CI は無いので、ページの JavaScript を変えたら手で流します。
+`env.txt` が無いと、compose はコンテナの中で `env.txt` を空にするために、ホストに空の `env.txt` を作ります（git には入りません）。
 遅いテスト（`slow`。`tests/test_stt.py` の書き起こし）は本物の Whisper のモデルを使い、初回はモデルをインターネットから落とします。流すときは `-m slow tests` にします。
 
 ## 詳しい説明
@@ -202,6 +208,7 @@ docker compose run --rm --no-deps follow python3 -m pytest -q -m "not slow" test
 |---|---|
 | [docs/simulation.md](docs/simulation.md) | 偽の Go2 と Gazebo で追尾を試す（箱の足し方、Gazebo の起動と待ち時間、controller のパッチ、転んだとき） |
 | [docs/real_robot.md](docs/real_robot.md) | 実機の Go2 を有線でつなぐ（用意するもの、確かめ、安全の注意、困ったとき、未確認のこと） |
+| [docs/follow_voice.md](docs/follow_voice.md) | 声の操作（「来て」「止まって」）の使い方、言葉と決め方、設定、シミュレーションで測った速さ、実機で確かめていないこと |
 | [docs/classic_walk.md](docs/classic_walk.md) | いつも公式の ClassicWalk（階段も歩ける歩き方）で歩く。いつ送るか、実機で確かめていないこと |
 | [nl_control/README.md](nl_control/README.md) | `go2_nl_control`（動作の一覧・監督器・LiDAR の判定。追尾のページも使う）と、文字で指示する元のプログラム |
 | [docs/reference/gazebo_feasibility_jazzy.md](docs/reference/gazebo_feasibility_jazzy.md) | Gazebo（ROS 2 Jazzy）の構成を決めた試しの記録。Go2 のモデルの LiDAR の取り付け |
@@ -209,14 +216,18 @@ docker compose run --rm --no-deps follow python3 -m pytest -q -m "not slow" test
 | [docs/reference/gazebo_objects_e2e.md](docs/reference/gazebo_objects_e2e.md) | controller のパッチ 0003〜0005 の根拠（声のページで測った記録） |
 | [docs/reference/whisper_models.md](docs/reference/whisper_models.md) | 書き起こしのモデルの比較（`WHISPER_MODEL` の既定が `small` の理由） |
 
-## 書き起こし（これからの声の指示）
+## 声の操作（「来て」「止まって」）
 
-`voice_ltl/stt.py`（faster-whisper の書き起こし）は残しています。これから追尾のページに入れる「来て」「止まって」の声の指示に使います。
-今の追尾のページは、まだ声を使いません。
+追尾のページは、開いたらすぐ PC のマイクを聞きます。スイッチはありません（最初の 1 回だけ、マイクの許可を聞かれます）。
+「来て」で追尾を始め、「止まって」で止めます。止めるボタンと純正リモコンは、いつでも使えます。
+文字にするのは PC の Whisper（`voice_ltl/stt.py`）です。言い終わりから動き出す・止まるまで約 2 秒、CPU が混んでいると 3 秒ほどです（偽の Go2 のシミュレーションで測った数。偽の Go2 は足音を出しません）。
+`env.txt` に `FOLLOW_VOICE=0` と書くと切れます。**実機ではまだ試していません。**
+使い方、言葉と決め方、測った数は [docs/follow_voice.md](docs/follow_voice.md)。
 
-- モデルの大きさは `env.txt` の `WHISPER_MODEL` で決めます（既定は `small`）。読むのは声の指示を入れてからです。今はテストだけが読みます。
+- モデルの大きさは `env.txt` の `WHISPER_MODEL` で決めます（既定は `small`。`base` にすると約 0.7〜0.9 秒速くなります）。
+- モデルは、追尾のページを初めて起動したときにインターネットから落とします（読み終わるまで、声では操作できません）。そのあとはネットが要りません。
 - Docker では、モデルを Docker のボリューム `hf-cache` に置きます。
-- Linux PC（Docker なし）では、`../.models/whisper` があれば、そのモデルを使います。既定で CPU を使うので（`WHISPER_DEVICE=cpu`）、CUDA 12 を入れる必要はありません。
+- Linux PC（Docker なし）では、`setup_local.sh` が落としておきます。`../.models/whisper` があれば、そのモデルを使います。既定で CPU を使うので（`WHISPER_DEVICE=cpu`）、CUDA 12 を入れる必要はありません。
 
 ## 声のページ（旧）
 

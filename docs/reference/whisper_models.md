@@ -1,6 +1,6 @@
 # Whisper モデルの比較（Task 11）
 
-> 声のページのころに測った記録です（設計書は、ブランチ `backup/main-with-voice-page` に残っています）。書き起こし（`voice_ltl/stt.py`）は、これから追尾のページに入れる「来て」「止まって」の声の指示のために残しています。
+> 声のページのころに測った記録です（設計書は、ブランチ `backup/main-with-voice-page` に残っています）。書き起こし（`voice_ltl/stt.py`）は、いまは追尾のページの「来て」「止まって」の声の操作（[follow_voice.md](../follow_voice.md)）で使っています。
 
 音声: `tests/fixtures/stand_hello.wav`（macOS `say -v Kyoko "立って挨拶して"`、約 1.5 秒、16 kHz）。
 faster-whisper 1.2.1、int8、CPU（Docker Desktop arm64、8 CPU。ほかのコンテナが同時に動いている）。

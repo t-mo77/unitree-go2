@@ -1,7 +1,7 @@
 """Speech to text with faster-whisper (Japanese).
 
-Kept for the tracking page's coming voice commands (「来て」「止まって」); nothing imports it yet.
-The voice page that used it is on the branch backup/main-with-voice-page.
+Used by the tracking page's voice commands (「来て」「止まって」, voice_ltl.voice_command.VoiceListener
+behind POST /api/voice). The voice page that used it before is on the branch backup/main-with-voice-page.
 
 A recording with no speech must give "" (UI-2): Whisper otherwise makes up text such as
 「ご視聴ありがとうございました」, which would be taken as a command. So
@@ -54,11 +54,24 @@ def _is_speech(segment) -> bool:
 
 
 class Transcriber:
-    def __init__(self, model_size: str = "small", compute_type: str = "int8"):
+    def __init__(self, model_size: str = "small", compute_type: str = "int8", cpu_threads: int = 0):
         self.model_size = model_size
         self.compute_type = compute_type
-        self._model = None  # loaded on first real use
-        self.last_load_seconds: float | None = None  # model load of the latest call; None if none
+        self.cpu_threads = cpu_threads  # 0: faster-whisper's default
+        self._model = None  # loaded by load(), or on first real use
+        self.last_load_seconds: float | None = None  # model load of the latest load or call; None if none
+
+    def load(self) -> None:
+        """Load the model unless it is loaded already; sets last_load_seconds when it loads."""
+        if self._model is not None:
+            return
+        from faster_whisper import WhisperModel
+
+        loading = time.monotonic()
+        self._model = WhisperModel(self.model_size, compute_type=self.compute_type,
+                                  device=os.environ.get("WHISPER_DEVICE", "auto"),
+                                  cpu_threads=self.cpu_threads)
+        self.last_load_seconds = time.monotonic() - loading
 
     @staticmethod
     def is_silent(audio: bytes) -> bool:
@@ -87,13 +100,11 @@ class Transcriber:
         self.last_load_seconds = None
         if self.is_silent(audio):
             return ""
-        if self._model is None:
-            from faster_whisper import WhisperModel
-
-            loading = time.monotonic()
-            self._model = WhisperModel(self.model_size, compute_type=self.compute_type,
-                                      device=os.environ.get("WHISPER_DEVICE", "auto"))
-            self.last_load_seconds = time.monotonic() - loading
+        self.load()
+        # beam_size は 5 のまま。beam_size=1 と without_timestamps=True は、small で「止まって」を
+        # 「と待って」と書くことがあった（5 回のうち 1 回）。声の速さはほとんど同じだったが、声でない
+        # 音（手をたたく音・無音）では 1 の方がずっと速かった（5 は 7.7〜12.4 s、1 は 1.4〜1.8 s。
+        # docs/follow_voice.md）
         segments, _ = self._model.transcribe(
             io.BytesIO(audio), language="ja", vad_filter=False, beam_size=5
         )

@@ -193,6 +193,7 @@ def test_onboard_follow_leaves_obstacle_decisions_to_go2_and_stops_on_uwb_loss(w
 
 def test_real_follow_refuses_to_start_when_onboard_avoidance_is_unavailable(monkeypatch):
     monkeypatch.setenv("SIM", "0")
+    monkeypatch.setenv("FOLLOW_VOICE", "0")   # Whisper のモデルを裏で読みにいかない
     link = Mock()
     link.prepare_onboard_avoidance.side_effect = RuntimeError("本体の障害物回避が無効です")
     ros_link = Mock(return_value=link)
@@ -341,13 +342,15 @@ def test_simulation_endpoints():
     track.stand.return_value = "Go2 が立ちました"
     app = follow.create_follow_app(track, 8810, Mock(), sim=sim)
     client = TestClient(app, base_url=PAGE, headers={"origin": PAGE})
-    assert client.get("/api/config").json() == {"control": "own", "sim": True, "camera": False}
+    assert client.get("/api/config").json() == {"control": "own", "sim": True, "camera": False,
+                                                "voice": False}
     assert client.post("/api/sim/uwb", json={"x": 1, "y": 2}).json() == {"position": [1.0, 2.0]}
     sim.place.side_effect = ValueError("遠すぎます")
     assert client.post("/api/sim/uwb", json={"x": 99, "y": 0}).status_code == 400
     assert client.post("/api/sim/stand").status_code == 200
     real = TestClient(follow.create_follow_app(track, 8810, Mock()), base_url=PAGE, headers={"origin": PAGE})
-    assert real.get("/api/config").json() == {"control": "own", "sim": False, "camera": False}
+    assert real.get("/api/config").json() == {"control": "own", "sim": False, "camera": False,
+                                              "voice": False}
     assert real.get("/api/camera").status_code == 204
     assert real.post("/api/stand").json() == {"message": "Go2 が立ちました"}
     assert real.post("/api/sim/uwb", json={"x": 1, "y": 2}).status_code in (404, 405)
