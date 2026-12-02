@@ -5,6 +5,7 @@ faster-whisper は読み込まない：transcriber は文を返すだけの関�
 WhisperModel で確かめる。main() の確かめでは、Transcriber を偽物に差し替える。
 """
 
+import sys
 import threading
 import time
 from unittest.mock import Mock
@@ -250,6 +251,36 @@ def test_unknown_follow_voice_is_logged_and_keeps_voice_on(monkeypatch, caplog):
     monkeypatch.setattr(stt, "Transcriber", made)
     assert isinstance(follow.voice_listener({"FOLLOW_VOICE": "nein"}), VoiceListener)
     assert "FOLLOW_VOICE" in caplog.text and "'nein'" in caplog.text
+
+
+def test_voice_that_cannot_be_imported_leaves_the_page_without_voice(monkeypatch, caplog):
+    # av や faster-whisper が無い・壊れているときも、追尾のページは声なしで動かす（声は足すもの）
+    monkeypatch.setitem(sys.modules, "voice_ltl.stt", None)
+    assert follow.voice_listener({}) is None
+    assert "声の操作を使わずに追尾のページを動かします" in caplog.text
+
+
+def test_voice_that_cannot_be_built_leaves_the_page_without_voice(monkeypatch, caplog):
+    monkeypatch.setattr(stt, "Transcriber", Mock(side_effect=OSError("モデルの置き場所を作れません")))
+    assert follow.voice_listener({}) is None
+    assert "声の操作を使わずに追尾のページを動かします" in caplog.text
+    assert "モデルの置き場所を作れません" in caplog.text
+
+
+def test_main_runs_the_page_without_voice_when_voice_cannot_be_imported(monkeypatch):
+    monkeypatch.setitem(sys.modules, "voice_ltl.stt", None)
+    monkeypatch.setattr(follow, "RosLink", Mock(return_value=Mock()))
+    for name in ("FollowPositions", "SpinningLink", "WalkToUwb", "VideoHubCamera"):
+        monkeypatch.setattr(follow, name, Mock())
+    make_app = Mock()
+    monkeypatch.setattr(follow, "create_follow_app", make_app)
+    serve = Mock()
+    monkeypatch.setattr(follow.uvicorn, "run", serve)
+    monkeypatch.setenv("SIM", "0")
+    monkeypatch.delenv("FOLLOW_VOICE", raising=False)
+    follow.main()                          # 落ちずにページを出す
+    serve.assert_called_once()
+    assert make_app.call_args.args[5] is None   # voice なし（/api/config の voice は false）
 
 
 def test_main_reads_the_model_in_the_background_unless_voice_is_off(monkeypatch):

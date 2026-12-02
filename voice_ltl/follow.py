@@ -723,7 +723,9 @@ def voice_listener(env) -> VoiceListener | None:
     """声の操作の VoiceListener を作る。FOLLOW_VOICE が 0・false・off・no（大文字小文字は問わない）なら
     None（声の操作を切る。Whisper は読まない）。モデルは WHISPER_MODEL（既定 small）、書き起こしの
     スレッドの数は WHISPER_THREADS（1 以上の整数、既定 2）。声は足すものなので、値の誤りで追尾の
-    ページは止めない：ログに出して、FOLLOW_VOICE は入れたまま、WHISPER_THREADS は既定で動かす。"""
+    ページは止めない：ログに出して、FOLLOW_VOICE は入れたまま、WHISPER_THREADS は既定で動かす。
+    voice_ltl.stt（av・faster-whisper）を読めない・Transcriber を作れないときも、ログに出して None
+    （声なしで追尾のページを動かす。/api/config の voice は false）。"""
     switch = (env.get("FOLLOW_VOICE") or "").strip().lower()
     if switch in VOICE_OFF_VALUES:
         return None
@@ -735,10 +737,16 @@ def voice_listener(env) -> VoiceListener | None:
         log.warning("WHISPER_THREADS は 1 以上の整数にしてください（今: %r）。%d で動かします", raw, WHISPER_THREADS)
     if threads < 1:
         threads = WHISPER_THREADS
-    from voice_ltl.stt import Transcriber  # faster-whisper はここでだけ（テストでは読まない）
+    try:
+        from voice_ltl.stt import Transcriber  # faster-whisper はここでだけ（テストでは読まない）
 
-    return VoiceListener(Transcriber((env.get("WHISPER_MODEL") or "").strip() or WHISPER_MODEL,
-                                     cpu_threads=threads))
+        return VoiceListener(Transcriber((env.get("WHISPER_MODEL") or "").strip() or WHISPER_MODEL,
+                                         cpu_threads=threads))
+    except Exception:
+        # 意図: 声は足すもの。av・faster-whisper が無い・壊れている、Transcriber を作れないなど、
+        # どんな失敗でも追尾のページは止めない。ログに出して、声なし（None）で動かす。
+        log.exception("声の操作を準備できません。声の操作を使わずに追尾のページを動かします")
+        return None
 
 
 def main():
