@@ -4,6 +4,7 @@
 - **実機の LiDAR：** 取り付けの値（`lidar_x`・`lidar_z`・`lidar_pitch`）と、前方・後方の物が見えるかは未確認です（[real_robot.md §6](real_robot.md#6-動かす前の確かめこの順に) の手順 5）。
 - **実機の `error_code`：** 姿勢と `error_code` の対応、ジェスチャーの間や後の値、ジェスチャーの待ち時間（`actions.py`）が実機に合うかは未確認です（[real_robot.md §6](real_robot.md#6-動かす前の確かめこの順に) の手順 4）。
 - **実機との有線の接続：** [real_robot.md](real_robot.md) の手順（固定の IPv4・`GO2_IFACE`・`compose.robot.yaml`・`robot_check`）は、実機で通していません。`robot_check` のトピックの確かめは偽の Go2 でだけ流し、設定と差し口の確かめはテストの値でだけ確かめました。Go2 のソフトの版（V1.1.6 の前と後）でこのアプリの `api_id` が通るか、Go2 の側に `/api/sport/request` の送り手が見えないか、リモコンのダンピングのボタン、ケーブルが抜けたときの動き、x86_64 の PC でのイメージのビルドも未確認です。
+- **いつも ClassicWalk：** 立つたびに公式の ClassicWalk（api 2049）にして歩きますが、実機では確かめていません。立ち直しやジェスチャーの後も 2010 のままか、本体の障害物よけを通した Move でもこの歩き方で歩くか、などです（[classic_walk.md](classic_walk.md) の「実機で確かめていないこと」）。
 - **Whisper の正確さ：** 合成音声の「立って」は 3 モデルとも正しく書き起こせませんでした。本物の声と、実機の PC での精度は未確認です。
 - **実機のカメラ（YOLOE）：** 物の一覧を出すのは、今は Gazebo の logical camera と偽の Go2 だけです。実機では、Go2 の前のカメラの画像を YOLOE に通し、LiDAR の点で位置と大きさを測るノードが、同じ `/go2/objects` を出すのが次の一歩です（物の設計書 §11）。まだ作っていません。アプリ側は変えずに使える形にしてあります。
 - **Gazebo での物を使う指示（設計書（物）§2 の合格の条件）：controller のパッチ（0003・0004）の後に満たしました（どちらの組も一周 3 回以上続けて転ばない、椅子 3/3）。ただし一周は 10 回のうち 1 回、Gazebo が止まった後に転びました。その転び方を直すパッチ 0005 の後も満たしました（一周 5/5）。** 記録は [docs/reference/gazebo_objects_e2e.md](reference/gazebo_objects_e2e.md) の「第 5 部」と「第 6 部」です。

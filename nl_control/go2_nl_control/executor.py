@@ -14,7 +14,7 @@ import math
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
-from .actions import MOVE, STOP_MOVE, UNKNOWN, ActionSpec
+from .actions import MOVE, STOP_MOVE, UNKNOWN, ActionSpec, sequence_parameter
 from .supervisor import Step, runtime_permits
 
 Pose = Tuple[float, float, float]  # (x [m], y [m], yaw [rad])
@@ -152,7 +152,7 @@ class Executor:
                 self._advance()
                 return out + self._tick(now, 0.0, env, pose)
             api, wait = spec.sequence[self.seq_i]
-            out.append(Command(api))
+            out.append(Command(api, sequence_parameter(api)))
             self.seq_i += 1
             self.wait_left = wait
         return out

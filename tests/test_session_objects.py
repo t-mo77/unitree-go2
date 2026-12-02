@@ -8,7 +8,7 @@ import threading
 import time
 
 import pytest
-from go2_nl_control.actions import BALANCE_STAND, HELLO, MOVE, SIT, STAND_DOWN, STAND_UP, STOP_MOVE, UNKNOWN
+from go2_nl_control.actions import BALANCE_STAND, CLASSIC_WALK, HELLO, MOVE, SIT, STAND_DOWN, STAND_UP, STOP_MOVE, UNKNOWN
 from go2_nl_control.supervisor import BLOCKED, SENSOR_LOST
 
 import voice_ltl.automata as automata
@@ -218,7 +218,7 @@ def test_stand_walk_to_the_chair_and_say_hello(tmp_path):
     snap = run_to_the_end(sess, link)
     assert snap["status"] == "done", snap["message"]
     acc = link.sim.accepted
-    assert acc[:2] == [STAND_UP, BALANCE_STAND] and HELLO in acc
+    assert acc[:3] == [STAND_UP, BALANCE_STAND, CLASSIC_WALK] and HELLO in acc
     assert acc.index(HELLO) > max(i for i, a in enumerate(acc) if a == MOVE)
     distance, angle = to_chair(link.sim)
     assert distance <= 1.5 and angle <= 45
@@ -232,7 +232,7 @@ def test_plain_formulas_keep_the_12_state_plant(tmp_path):
     assert len(sess.synthesis.world.states) == 12
     assert sess._grid is None and sess._exec is sess.executor
     assert snap["grid"] is None and snap["plan_cells"] == []
-    assert link.sim.accepted == [STAND_UP, BALANCE_STAND, HELLO]
+    assert link.sim.accepted == [STAND_UP, BALANCE_STAND, CLASSIC_WALK, HELLO]
 
 
 def turning(snap):

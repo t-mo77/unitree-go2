@@ -27,7 +27,7 @@ from sensor_msgs_py import point_cloud2
 from starlette.concurrency import run_in_threadpool
 from unitree_go.msg import SportModeState, UwbState
 
-from go2_nl_control.actions import ACTIONS, LYING, MOVE, STANDING
+from go2_nl_control.actions import ACTIONS, LYING, MOVE, STANDING, sequence_parameter
 from go2_nl_control.executor import STOP, Command
 from go2_nl_control.supervisor import SENSOR_LOST
 from voice_ltl.camera import SimCamera, VideoHubCamera
@@ -317,7 +317,7 @@ class WalkToUwb:
         try:
             for api, delay in steps:
                 check_robot_state(self.link)
-                if not self._send_motion(Command(api)) or self.halt.wait(delay):
+                if not self._send_motion(Command(api, sequence_parameter(api))) or self.halt.wait(delay):
                     raise RuntimeError("立ち上がりの指令を中断しました")
             check_robot(self.link)
             return "Go2 が立ちました"

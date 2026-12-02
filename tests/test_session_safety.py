@@ -14,7 +14,7 @@ import threading
 import time
 
 import pytest
-from go2_nl_control.actions import (BALANCE_STAND, DANCE1, HELLO, MOVE, STAND_DOWN, STAND_UP,
+from go2_nl_control.actions import (BALANCE_STAND, CLASSIC_WALK, DANCE1, HELLO, MOVE, STAND_DOWN, STAND_UP,
                                     STANDING, STOP_MOVE, UNKNOWN)
 from go2_nl_control.supervisor import SENSOR_LOST
 
@@ -179,12 +179,12 @@ def test_an_empty_or_failed_recording_keeps_the_instruction_being_translated(tmp
     snap = live_until(sess, link, lambda s: s["status"] in ("idle", "done", "error"))
     assert snap["status"] == "done" and snap["formula"] == "F hello"
     assert snap["transcript"] == "立って挨拶して" and snap["stt"] is None
-    assert gestures(link) == [STAND_UP, BALANCE_STAND, HELLO]
+    assert gestures(link) == [STAND_UP, BALANCE_STAND, CLASSIC_WALK, HELLO]
 
 
 def test_an_empty_recording_while_executing_keeps_the_transcript_and_the_plan(tmp_path):
     sess, link = make(tmp_path, llm_for(ONE_M), transcribe=ScriptedWhisper({b"tap": (0.0, "")}))
-    sess.submit_text("1メートル進んで"); drive(sess, link, 5.5)
+    sess.submit_text("1メートル進んで"); drive(sess, link, 7.5)
     assert link.sim.accepted[-1] == MOVE
     sess.submit_audio(b"tap")
     snap = sess.snapshot()
@@ -228,7 +228,7 @@ def test_a_typed_instruction_after_a_recording_wins(tmp_path):
     gate.set()
     snap = live_until(sess, link, lambda s: s["status"] in ("idle", "done", "error"))
     assert snap["status"] == "done" and snap["transcript"] == "挨拶して" and len(llm.prompts) == 1
-    assert gestures(link) == [STAND_UP, BALANCE_STAND, HELLO]
+    assert gestures(link) == [STAND_UP, BALANCE_STAND, CLASSIC_WALK, HELLO]
 
 
 def test_a_later_recording_wins_over_an_earlier_one(tmp_path):
@@ -240,7 +240,7 @@ def test_a_later_recording_wins_over_an_earlier_one(tmp_path):
     snap = live_until(sess, link, lambda s: s["status"] in ("idle", "done", "error"))
     assert snap["status"] == "done" and snap["formula"] == "F hello"
     assert snap["transcript"] == "挨拶して" and llm.instructions[-1] == "挨拶して"
-    assert gestures(link) == [STAND_UP, BALANCE_STAND, HELLO]
+    assert gestures(link) == [STAND_UP, BALANCE_STAND, CLASSIC_WALK, HELLO]
 
 
 # ---------------- SAFETY-2: the posture during a Step ----------------
@@ -344,13 +344,13 @@ def test_another_sender_refuses_an_instruction(tmp_path):
         assert llm.prompts == [] and link.sim.accepted == []
     link.senders = 0                                                   # that program ended
     sess.submit_text("挨拶して"); drive(sess, link, 20)
-    assert sess.snapshot()["status"] == "done" and gestures(link) == [STAND_UP, BALANCE_STAND, HELLO]
+    assert sess.snapshot()["status"] == "done" and gestures(link) == [STAND_UP, BALANCE_STAND, CLASSIC_WALK, HELLO]
 
 
 def test_with_another_sender_a_stop_word_still_stops(tmp_path):
     link = WithOtherSenders()
     sess = Session(link, llm_for(ONE_M), None, tmp_path, background=False)
-    sess.submit_text("1メートル進んで"); drive(sess, link, 5.5)
+    sess.submit_text("1メートル進んで"); drive(sess, link, 7.5)
     assert link.sim.accepted[-1] == MOVE
     link.senders = 1
     sent = len(link.sim.accepted)
@@ -363,7 +363,7 @@ def test_with_another_sender_a_new_instruction_ends_the_running_plan(tmp_path):
     link = WithOtherSenders()
     llm = llm_for(ONE_M, "F hello")
     sess = Session(link, llm, None, tmp_path, background=False)
-    sess.submit_text("1メートル進んで"); drive(sess, link, 5.5)
+    sess.submit_text("1メートル進んで"); drive(sess, link, 7.5)
     link.senders = 1
     sent = len(link.sim.accepted)
     sess.submit_text("挨拶して")
