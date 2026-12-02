@@ -159,6 +159,14 @@ function heard(samples) {
   return found;
 }
 
+test("a short sound in a pause does not split an utterance", () => {
+  // 0.46 s の間（0.5 s に届かない）は、間に短い音があっても、次の声の出だしがあっても区切らない
+  const pause = join(quiet(0.46), voice(0.6), quiet(1.5));
+  assert.equal(heard(join(quiet(1), voice(0.6), pause)).length, 1, "plain pause");
+  const blip = join(quiet(0.2), voice(0.04), quiet(0.24), voice(0.6), quiet(1.5));
+  assert.equal(heard(join(quiet(1), voice(0.6), blip)).length, 1, "pause with a blip");
+});
+
 test("footsteps alone make no segment", () => {
   // 40 ms の足音は、塊の切れ目にどうかかっても 3 塊（60 ms）まで。区切りを始めても送らない
   for (const phase of [0, 0.005, 0.01, 0.015]) {

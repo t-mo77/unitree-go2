@@ -11,8 +11,9 @@
      0.1 s の物音と見分けられないため。前の小さい「き」と、声の消えぎわも長さに入れる（区切りの
      始めと終わりは、しきい値で決めたまま）。
      しきい値を続けて越えるのが IMPULSE_MS（60 ms、塊 3 つ）までの大きい音（歩く Go2 の足音・
-     物音）は、話し終わりの待ちを戻さない（その間も静かな時間として数える）。足音が 0.5 s の
-     静かさを途切れさせても、区切りは言い終わりの endSilenceMs あとに終わる。また、塊 3 つより
+     物音）は、話し終わりの待ちを戻さない（その塊は数えずに待ち続ける）。足音が 0.5 s の
+     静かさを途切れさせても、区切りは言い終わりから静かな塊が endSilenceMs 分たまったところで
+     終わる（足音の塊の分だけ遅れる）。また、塊 3 つより
      長く続けて越える音が 1 つも無い区切り（足音だけ）は送らない。40 ms の足音は、塊の切れ目に
      どうかかっても塊 3 つまで。もっと長い足音は区切りを延ばす（maxMs で切れる）。
      maxMs に届いたら切り、そのあとは静かになるまで、ただし COOLDOWN_MAX_MS（1 s）までは次を
@@ -83,7 +84,7 @@
       this.preRoll = [];     // 話し始めの前の塊（preRollMs 分まで）
       this.pending = [];     // しきい値を越えた塊（startFrames に届くまで）
       this.segment = [];
-      this.silent = 0;       // 声が続かなくなってからの塊の数（足音や物音の塊も数える）
+      this.silent = 0;       // 声が続かなくなってからの、静かな塊の数（足音や物音の塊は数えない）
       this.run = 0;          // しきい値を続けて越えている塊の数
       this.longest = 0;      // 聞いている区切りの中で、いちばん長く続けて越えた塊の数
       this.cooled = 0;       // cooldown に入ってからの塊の数
@@ -117,7 +118,8 @@
 
       if (this.state === "cooldown") {
         this.keep([frame]);
-        this.silent = sounding ? 0 : this.silent + 1;
+        if (sounding) this.silent = 0;
+        else if (!loud) this.silent++;
         if (this.silent >= this.endSilenceFrames || ++this.cooled >= this.cooldownFrames) {
           this.state = "idle";
           this.silent = 0;
@@ -142,7 +144,7 @@
         this.longest = Math.max(this.longest, this.run);
         if (sounding) {
           this.silent = 0;
-        } else if (++this.silent >= this.endSilenceFrames) {
+        } else if (!loud && ++this.silent >= this.endSilenceFrames) {
           this.finish("idle");
           return;
         }
