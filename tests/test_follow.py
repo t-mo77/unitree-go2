@@ -6,8 +6,9 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
+from starlette.testclient import WebSocketDenialResponse
 
-from go2_nl_control.actions import BALANCE_STAND, LYING, STAND_UP, STANDING
+from go2_nl_control.actions import ACTIONS, BALANCE_STAND, CLASSIC_WALK, LYING, STAND_UP, STANDING, UNKNOWN
 from go2_nl_control.executor import STOP
 from go2_nl_control.supervisor import CLEAR
 from voice_ltl import follow
@@ -28,6 +29,22 @@ def test_browser_timeout_releases_tracking(monkeypatch):
         assert socket.receive_json()["active"] is True
         assert socket.receive_json()["message"] == "ブラウザとの通信が途切れました"
     track.stop.assert_called_once_with(track.start.call_args.args[0])
+
+
+def test_the_follow_page_refuses_other_sites():
+    """SEC-1（voice_ltl.web.LocalOnly）：ページ自身でなければ、見ることも操作もできない。"""
+    track = Mock()
+    client = TestClient(follow.create_follow_app(track, 8810, Mock()), base_url=PAGE, headers={"origin": PAGE})
+    assert client.get("/", headers={"host": "attacker.example:8810"}).status_code == 403   # DNS rebinding
+    for path in ("/api/stop", "/api/stand"):
+        assert client.post(path, headers={"origin": "https://evil.example"}).status_code == 403, path
+    with pytest.raises(WebSocketDenialResponse) as refused:
+        with client.websocket_connect("ws://localhost:8810/ws/follow", headers={"origin": "https://evil.example"}):
+            pass
+    assert refused.value.status_code == 403
+    track.stop.assert_not_called()
+    track.stand.assert_not_called()
+    track.start.assert_not_called()
 
 
 def test_positions_are_available_before_start_and_expire(monkeypatch):
@@ -258,6 +275,17 @@ def test_stand_uses_stand_up_then_balance_stand(walker, monkeypatch):
     walker.link.posture.side_effect = [LYING, STANDING]
     assert walker.stand() == "Go2 が立ちました"
     assert [args.args[0].api_id for args in walker.link.send.call_args_list] == [STAND_UP, BALANCE_STAND]
+
+
+def test_stand_from_standing_lock_skips_stand_up(walker, monkeypatch):
+    """Standing Lock（error_code 1002：StandUp は終わり、BalanceStand はまだ）からは、StandUp を送らない。"""
+    monkeypatch.setitem(follow.ACTIONS, "stand", SimpleNamespace(      # 待ちを 0 にした本物の並び
+        sequence=tuple((api, 0) for api, _ in ACTIONS["stand"].sequence)))
+    walker.link.posture.side_effect = [UNKNOWN, STANDING]
+    walker.link.error_code.side_effect = [follow.STAND_LOCK, follow.CLASSIC]
+    assert follow.STAND_LOCK == 1002
+    assert walker.stand() == "Go2 が立ちました"
+    assert [args.args[0].api_id for args in walker.link.send.call_args_list] == [BALANCE_STAND, CLASSIC_WALK]
 
 
 def test_motion_telemetry_must_report_fresh_stationary_samples(monkeypatch):

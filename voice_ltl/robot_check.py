@@ -27,10 +27,9 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Iterable, Mapping, Optional
 
-from go2_nl_control.actions import UNKNOWN, state_from_error_code
+from go2_nl_control.actions import LYING, SITTING, STANDING, UNKNOWN, state_from_error_code
 
-from voice_ltl.server import sim_mode
-from voice_ltl.session import POSTURE_JA
+from voice_ltl.web import sim_mode
 
 # voice_ltl.ros_link と同じトピック（ros_link は rclpy を読み込むので、ここには書き写す。テストで一致を見る）
 REQUEST_TOPIC = "/api/sport/request"
@@ -42,6 +41,7 @@ GO2_ADDRESS = "192.168.123.161"     # Go2 本体（公式 Quick Start）
 PC_EXAMPLE = "192.168.123.99/24"    # 公式 unitree_ros2 の例
 DEFAULT_SECONDS = 5.0
 HELP = "docs/real_robot.md の「8. 困ったとき」を見てください"
+POSTURE_JA = {LYING: "伏せ", STANDING: "立ち", SITTING: "おすわり", UNKNOWN: "不明"}
 
 OK, WARN, BAD = "ok", "warn", "bad"
 _LABEL = {OK: "［OK］", WARN: "［注意］", BAD: "［だめ］"}
