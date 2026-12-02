@@ -1,6 +1,8 @@
 """voice_ltl.web: the tracking page's web helpers. Ported from tests/test_server.py and
 tests/test_run_formula.py of the old voice page (branch backup/main-with-voice-page). No ROS needed."""
 
+import importlib.util
+
 import pytest
 from fastapi import FastAPI, WebSocket
 from fastapi.testclient import TestClient
@@ -169,3 +171,21 @@ def test_a_get_from_another_site_is_not_refused_for_its_origin():
     c, _ = make_client(origin="https://evil.example")
     assert c.get("/").status_code == 200
 
+
+# ---------------- the voice page is gone from main ----------------
+def test_static_holds_the_tracking_page_only():
+    names = {p.name for p in web.STATIC.iterdir()}
+    assert {"follow.html", "follow.js", "style.css"} <= names
+    assert not names & {"index.html", "app.js"}
+
+
+@pytest.mark.parametrize("name", ["server", "session", "llm", "prompt", "translator", "grammar", "ltlf",
+                                  "automata", "planner", "grid", "grid_executor", "diagrams", "world",
+                                  "run_formula"])
+def test_the_voice_modules_are_gone(name):
+    assert importlib.util.find_spec(f"voice_ltl.{name}") is None
+
+
+def test_speech_to_text_stays_for_the_tracking_page():
+    """voice_ltl.stt stays for the tracking page's coming voice commands (「来て」「止まって」)."""
+    assert importlib.util.find_spec("voice_ltl.stt") is not None

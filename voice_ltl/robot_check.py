@@ -1,10 +1,10 @@
 """実機の Go2 と有線でつながったかを、まとめて確かめる道具（docs/real_robot.md）。
 
 Go2 には何も送らない。/api/sport/request の送り手も作らず、受け手と送り手の数を数えるだけ。
-サーバー（voice_ltl.server）を起動する前に流す（サーバーも送り手なので、動いていると「だめ」と出る）。
+追尾（voice_ltl.follow）を起動する前に流す（追尾も送り手なので、動いていると「だめ」と出る）。
 
 確かめること:
-1. 設定：compose.robot.yaml で動いている（SIM=0）、env.txt の GO2_IFACE、ROS_DOMAIN_ID が 0（Go2 と同じ）、
+1. 設定：実機向けに動いている（SIM=0）、env.txt の GO2_IFACE、ROS_DOMAIN_ID が 0（Go2 と同じ）、
    RMW が CycloneDDS、CYCLONEDDS_URI がその差し口を指している（URI の中身は出さない）。
 2. 差し口：その名前の差し口があり、オンで、リンクがあり（ケーブルと Go2 の電源）、マルチキャストができ、
    192.168.123.0/24 の IPv4 がついている（.161 は Go2 本体なので使えない）。
@@ -13,7 +13,9 @@ Go2 には何も送らない。/api/sport/request の送り手も作らず、受
 1・2 にだめがあれば、ROS 2 は起動せずに終わる。終了コード：だめが無ければ 0、あれば 1。
 
 使い方（Go2 と有線でつないだ Linux PC で）:
-    docker compose -f compose.robot.yaml run --rm --no-deps app python3 -m voice_ltl.robot_check
+    bash scripts/run_local.sh check
+PC に ROS 2 が無いときは Docker で（compose.robot.yaml。実機ではまだ確かめていない）:
+    docker compose -f compose.robot.yaml run --rm --no-deps follow python3 -m voice_ltl.robot_check
 """
 
 import argparse
@@ -76,9 +78,9 @@ def exit_code(checks: Iterable[Check]) -> int:
 def check_settings(env: Mapping[str, str]) -> list[Check]:
     out: list[Check] = []
     if sim_mode(env):
-        out.append(Check(BAD, "SIM=1 で動いています（compose.yaml）。実機は "
-                              "`docker compose -f compose.robot.yaml run --rm --no-deps app python3 -m voice_ltl.robot_check` "
-                              "で流します（network_mode: host で、PC の差し口が見えます）"))
+        out.append(Check(BAD, "SIM=1 で動いています（compose.yaml か run_local.sh follow-fake）。実機は "
+                              "Go2 と有線でつないだ Linux PC で `bash scripts/run_local.sh check` で流します"
+                              "（Docker なら compose.robot.yaml。network_mode: host で、PC の差し口が見えます）"))
     iface = (env.get("GO2_IFACE") or "").strip()
     if iface:
         out.append(Check(OK, f"GO2_IFACE：差し口 {iface}"))
@@ -95,15 +97,16 @@ def check_settings(env: Mapping[str, str]) -> list[Check]:
         out.append(Check(OK, "RMW_IMPLEMENTATION：rmw_cyclonedds_cpp"))
     else:
         out.append(Check(BAD, f"RMW_IMPLEMENTATION が {rmw or '空'} です。rmw_cyclonedds_cpp にします"
-                              "（コンテナでは ~/unitree_ros2/setup.sh が決めます。上書きしていないか確かめます）"))
+                              "（run_local.sh では voice_ltl.local が、compose.robot.yaml では ~/unitree_ros2/setup.sh が"
+                              "決めます。上書きしていないか確かめます）"))
     if iface:
         uri = env.get("CYCLONEDDS_URI") or ""
         if f'name="{iface}"' in uri:
             out.append(Check(OK, f"CYCLONEDDS_URI：差し口 {iface} を使う"))
         else:
             out.append(Check(BAD, f"CYCLONEDDS_URI が差し口 {iface} を指していません。"
-                                  "コンテナでは ~/unitree_ros2/setup.sh が GO2_IFACE から作ります"
-                                  "（CYCLONEDDS_URI を env.txt や -e で渡していないか確かめます）"))
+                                  "run_local.sh では voice_ltl.local が、compose.robot.yaml では ~/unitree_ros2/setup.sh が"
+                                  "GO2_IFACE から作ります（CYCLONEDDS_URI を env.txt や -e で渡していないか確かめます）"))
     return out
 
 
@@ -130,7 +133,7 @@ def read_iface(name: str) -> Optional[IfaceInfo]:
 def check_iface(name: str, info: Optional[IfaceInfo]) -> list[Check]:
     if info is None:
         return [Check(BAD, f"差し口 {name} が見つかりません。PC で `ip -br addr` を見て名前を確かめます。"
-                           "compose.robot.yaml（network_mode: host）で起動していないと、コンテナから見えません")]
+                           "コンテナなら compose.robot.yaml（network_mode: host）で起動していないと見えません")]
     if not info.up:
         return [Check(BAD, f"差し口 {name} がオフです。Ubuntu の「設定 → ネットワーク」で有線をオンにします")]
     if not info.running:
@@ -167,14 +170,14 @@ def check_topics(seconds: float, n_state: int, n_cloud: int, error_code: Optiona
         state = state_from_error_code(error_code)
         text = f"error_code {error_code}（{POSTURE_JA[state]}）"
         if state == UNKNOWN:
-            out.append(Check(WARN, f"{text}。アプリは姿勢がわからないので、計画を始められないことがあります。"
+            out.append(Check(WARN, f"{text}。追尾のページは、伏せと Standing Lock（1002）からだけ立たせます。"
                                    "リモコンで伏せさせてから、もう一度見ます（docs/real_robot.md の error_code の表）"))
         else:
             out.append(Check(OK, text))
     if n_cloud:
         out.append(Check(OK, f"{LIDAR_TOPIC}：{seconds:g} 秒で {n_cloud} 回（{n_cloud / seconds:.0f} Hz）"))
     elif require_cloud:
-        out.append(Check(BAD, f"{LIDAR_TOPIC} が {seconds:g} 秒届きません。届くまで、アプリは移動を保留します。{HELP}"))
+        out.append(Check(BAD, f"{LIDAR_TOPIC} が {seconds:g} 秒届きません。届くまで、追尾は移動を保留します。{HELP}"))
     else:
         out.append(Check(WARN, "障害物判定はGo2本体へ委譲します。PCのLiDAR受信は移動条件に使いません。"))
     if request_subs:
@@ -183,8 +186,8 @@ def check_topics(seconds: float, n_state: int, n_cloud: int, error_code: Optiona
         out.append(Check(BAD, f"{REQUEST_TOPIC} の受け手がいません。Unitree のアプリの「サービスの状態」で、"
                               "運動の制御のサービス（mcf。古いソフトでは sport_mode）が止まっていないか確かめます"))
     if request_pubs:
-        out.append(Check(BAD, f"{REQUEST_TOPIC} の送り手が {request_pubs} つ見えます。このままだとサーバーは起動を断ります。"
-                              "サーバー・sensor_check・ほかのプログラムを終了します。どれも動かしていないのに見えるなら、"
+        out.append(Check(BAD, f"{REQUEST_TOPIC} の送り手が {request_pubs} つ見えます。このままだと追尾は起動を断ります。"
+                              "追尾・sensor_check・ほかのプログラムを終了します。どれも動かしていないのに見えるなら、"
                               "その数を書き留めて知らせてください（実機では未確認）"))
     else:
         out.append(Check(OK, f"{REQUEST_TOPIC} のほかの送り手：なし"))
@@ -263,7 +266,8 @@ def main(argv: Optional[Iterable[str]] = None, env: Mapping[str, str] = os.envir
     for c in topic_checks:
         out(format_check(c))
     code = exit_code(topic_checks)
-    out("全部 OK です。サーバーを起動できます。" if code == 0 else "上の［だめ］を直してから、もう一度流します。")
+    out("全部 OK です。追尾（bash scripts/run_local.sh follow）を起動できます。" if code == 0
+        else "上の［だめ］を直してから、もう一度流します。")
     return code
 
 

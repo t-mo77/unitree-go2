@@ -17,7 +17,6 @@ from gazebo.bridge_core import (DOWN_CMD, FALL_TILT, FALL_Z, FIXED_DOWN, FIXED_S
                                 drop_ground_and_self_points, drop_self_points, log_time, move_input,
                                 parse_switch)
 from sim.sim_core import FOOTPRINT
-from voice_ltl.grid_executor import GRID_EXEC_CONFIG
 
 XACRO = Path(__file__).resolve().parent.parent / "gazebo" / "go2_sensors.urdf.xacro"
 
@@ -171,8 +170,8 @@ def released(b: BridgeCore, parameter: str, start: float, end: float, dt: float 
 def test_held_turn_is_ramped_in_at_the_executor_acceleration():
     """Task I（FL1〜FL3・FN1）：立った直後、最初の旋回の Move は歩くに入る前に届き、実行器は待つ間に
     0.5 rad/s まで上げ終える。橋渡しはそれを一度に入れず（rx 0 → −1.00 の跳び。FL3 はこれで転んだ）、
-    GridExecutor と同じ加速度の上限で 0 から上げる。"""
-    assert RELEASE_ACC == GRID_EXEC_CONFIG.acc == (0.6, 0.6, 1.0)
+    前後・左右 0.6 m/s²・旋回 1.0 rad/s² の加速度の上限で 0 から上げる。"""
+    assert RELEASE_ACC == (0.6, 0.6, 1.0)
     b = BridgeCore(0.0)
     b.handle(STAND_UP, "", 0.0); b.step(0.0); b.step(0.2); b.step(2.1)
     b.handle(BALANCE_STAND, "", 2.1); assert b.step(2.1).command == TROT_CMD

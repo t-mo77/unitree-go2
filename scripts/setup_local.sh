@@ -9,4 +9,4 @@ if [[ ! -f "$venv_site/pip/__init__.py" ]]; then
   python3 -m pip install --target "$venv_site" pip
 fi
 "$repo_dir/.venv/bin/python" -m pip install -r requirements-local.txt
-echo '完了。bash scripts/run_local.sh fake で偽Go2を起動できます。'
+echo '完了。bash scripts/run_local.sh follow-fake で偽Go2と追尾のページを起動できます。'

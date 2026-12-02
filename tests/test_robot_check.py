@@ -41,10 +41,10 @@ def test_good_settings_pass_and_name_domain_zero():
 
 
 def test_simulation_compose_is_refused():
-    """SIM=1 means compose.yaml (bridge network): the Go2's LAN port is not in the container."""
+    """SIM=1 means a simulation (compose.yaml or run_local.sh follow-fake): the Go2's LAN port is not there."""
     checks = check_settings({**GOOD_ENV, "SIM": "1"})
     assert BAD in _levels(checks)
-    assert "compose.robot.yaml" in _text(checks)
+    assert "run_local.sh check" in _text(checks) and "compose.robot.yaml" in _text(checks)
 
 
 @pytest.mark.parametrize("value", ["", "   "])
@@ -81,7 +81,7 @@ def test_good_iface():
 
 
 @pytest.mark.parametrize("info, words", [
-    (None, ["見つかりません", "compose.robot.yaml"]),
+    (None, ["見つかりません", "ip -br addr", "compose.robot.yaml"]),
     (IfaceInfo(False, False, True, "192.168.123.99", "255.255.255.0"), ["オフ"]),
     (IfaceInfo(True, False, True, "192.168.123.99", "255.255.255.0"), ["ケーブル", "電源"]),
     (IfaceInfo(True, True, False, "192.168.123.99", "255.255.255.0"), ["マルチキャスト"]),
@@ -132,7 +132,7 @@ def test_no_receiver_names_the_motion_service():
     assert REQUEST_TOPIC in _text(checks) and "mcf" in _text(checks)
 
 
-def test_other_sender_is_bad_because_the_server_would_refuse():
+def test_other_sender_is_bad_because_the_follow_page_would_refuse():
     checks = check_topics(5.0, n_state=10, n_cloud=10, error_code=1001, request_subs=1, request_pubs=2)
     assert _levels(checks).count(BAD) == 1
     assert "2 つ" in _text(checks) and "断ります" in _text(checks)
