@@ -7,6 +7,7 @@
   <title>Go2 UWB リモコン追尾</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/follow_voice.js" defer></script>
   <script src="/static/follow.js" defer></script>
 </head>
 <body>
@@ -25,6 +26,12 @@
         <button id="follow-start" type="button" class="button">リモコン追尾を開始</button>
       </div>
       <p id="follow-status" class="empty-text" role="status">追尾待機中</p>
+      <div id="voice-area" class="voice-area" role="group" aria-labelledby="voice-title">
+        <h2 id="voice-title" class="label">声の操作</h2>
+        <p id="voice-status" class="voice-status" role="status" data-state="waiting">声の操作を準備しています…</p>
+        <p id="voice-heard" class="voice-heard">まだ何も聞き取っていません</p>
+        <p class="voice-hint">『来て』で追尾を始め、『止まって』で止めます。止めるボタンとリモコンもいつでも使えます。</p>
+      </div>
     </section>
     <section class="card" aria-labelledby="follow-map-title">
       <h2 id="follow-map-title" class="label">Go2 と UWB リモコンの位置</h2>

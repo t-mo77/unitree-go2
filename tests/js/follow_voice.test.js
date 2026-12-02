@@ -1,0 +1,170 @@
+// 追尾のページの声の操作（voice_ltl/static/follow_voice.js）のテスト。ホストの node で回す：
+//   node --test tests/js/
+// 音は合成：静か = 振幅 0.001 の雑音、声 = 振幅 0.2 の 220 Hz の正弦波。
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const {
+  VoiceSegmenter, downsample, encodeWav, voiceAction, COME_MAX_AGE_MS,
+} = require("../../voice_ltl/static/follow_voice.js");
+
+const RATE = 48000;
+const FRAME = RATE * 0.02;   // ページの AudioWorklet が送る 20 ms の塊
+
+function random(seed) {      // 毎回同じ並びの乱数（テストを決まった結果にする）
+  let s = seed >>> 0;
+  return () => {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+    return s / 2 ** 32;
+  };
+}
+
+function quiet(seconds, amplitude = 0.001, seed = 1) {
+  const next = random(seed);
+  return Float32Array.from({ length: Math.round(seconds * RATE) }, () => (next() * 2 - 1) * amplitude);
+}
+
+function voice(seconds, amplitude = 0.2) {
+  return Float32Array.from({ length: Math.round(seconds * RATE) },
+    (_, i) => amplitude * Math.sin(2 * Math.PI * 220 * i / RATE));
+}
+
+// 振幅 amplitude の雑音（符号だけ乱数。RMS も amplitude で、既定のしきい値 0.015 を越える）
+function hum(seconds, amplitude, seed = 2) {
+  const next = random(seed);
+  return Float32Array.from({ length: Math.round(seconds * RATE) }, () => (next() < 0.5 ? -amplitude : amplitude));
+}
+
+function join(...parts) {
+  const out = new Float32Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return out;
+}
+
+// 区切りの長さ [s] の一覧。block の大きさの塊ずつ push する
+function segments(samples, { block = FRAME, ...options } = {}) {
+  const found = [];
+  const segmenter = new VoiceSegmenter({ sampleRate: RATE, onSegment: (s) => found.push(s), ...options });
+  for (let i = 0; i < samples.length; i += block) segmenter.push(samples.subarray(i, i + block));
+  return found.map((s) => s.length / RATE);
+}
+
+function near(actual, expected, tolerance, what) {
+  assert.ok(Math.abs(actual - expected) <= tolerance, `${what}: ${actual} (expected ${expected} ± ${tolerance})`);
+}
+
+test("silence makes no segment", () => {
+  assert.deepEqual(segments(quiet(5)), []);
+});
+
+test("a 0.8 s voice makes one segment with about 300 ms pre-roll", () => {
+  const found = segments(join(quiet(1), voice(0.8), quiet(1.5)));
+  assert.equal(found.length, 1);
+  near(found[0], 0.8 + 0.3 + 0.5, 0.06, "segment length");
+});
+
+test("the segment starts 300 ms before the voice", () => {
+  const found = [];
+  const segmenter = new VoiceSegmenter({ sampleRate: RATE, onSegment: (s) => found.push(s) });
+  segmenter.push(join(quiet(1), voice(0.8), quiet(1.5)));
+  const loud = found[0].findIndex((x) => Math.abs(x) > 0.01);
+  near(loud / RATE, 0.3, 0.021, "pre-roll");
+});
+
+test("frames of any size give the same segment", () => {
+  const sound = join(quiet(1), voice(0.8), quiet(1.5));
+  assert.deepEqual(segments(sound, { block: 128 }), segments(sound));
+});
+
+test("a 0.1 s click is dropped", () => {
+  assert.deepEqual(segments(join(quiet(1), voice(0.1), quiet(1.5))), []);
+});
+
+test("segmenter cuts at the max length", () => {
+  // 10 s の声 → 4.0 s で 1 つ。続く声では次を始めず、静かになってからの声は次の区切りになる
+  const found = segments(join(quiet(1), voice(10), quiet(2), voice(0.8), quiet(1.5)));
+  assert.equal(found.length, 2, `segments: ${found}`);
+  near(found[0], 4.0, 0.021, "cut segment");
+  near(found[1], 1.6, 0.06, "next segment");
+});
+
+test("the threshold follows the noise floor", () => {
+  // 振幅 0.02 の雑音（既定のしきい値 0.015 より大きい）が少しずつ大きくなって続いても区切らない
+  const rising = hum(3, 1).map((x, i, all) => x * (0.001 + 0.019 * i / all.length));
+  assert.deepEqual(segments(join(quiet(1), rising, hum(8, 0.02))), []);
+  // 雑音の上の声は聞こえる
+  const noisy = join(quiet(1), rising, hum(4, 0.02), voice(0.8).map((x, i) => x + (i % 2 ? 0.02 : -0.02)),
+                     hum(1.5, 0.02));
+  assert.equal(segments(noisy).length, 1);
+});
+
+test("reset forgets a half-heard voice", () => {
+  const found = [];
+  const segmenter = new VoiceSegmenter({ sampleRate: RATE, onSegment: (s) => found.push(s) });
+  segmenter.push(join(quiet(1), voice(0.8)));
+  segmenter.reset();
+  segmenter.push(quiet(1.5));
+  assert.deepEqual(found, []);
+});
+
+test("encodeWav writes a 16 kHz mono 16-bit header and clips", () => {
+  const buffer = encodeWav(Float32Array.from([0, 0.5, -0.5, 1.5, -1.5]));
+  assert.ok(buffer instanceof ArrayBuffer);
+  assert.equal(buffer.byteLength, 44 + 5 * 2);
+  const view = new DataView(buffer);
+  const text = (at, n) => String.fromCharCode(...new Uint8Array(buffer, at, n));
+  assert.equal(text(0, 4), "RIFF");
+  assert.equal(view.getUint32(4, true), 36 + 10);
+  assert.equal(text(8, 4), "WAVE");
+  assert.equal(text(12, 4), "fmt ");
+  assert.equal(view.getUint32(16, true), 16);       // fmt の長さ
+  assert.equal(view.getUint16(20, true), 1);        // PCM
+  assert.equal(view.getUint16(22, true), 1);        // mono
+  assert.equal(view.getUint32(24, true), 16000);    // 16 kHz
+  assert.equal(view.getUint32(28, true), 32000);    // byte/s
+  assert.equal(view.getUint16(32, true), 2);        // byte/サンプル
+  assert.equal(view.getUint16(34, true), 16);       // 16 bit
+  assert.equal(text(36, 4), "data");
+  assert.equal(view.getUint32(40, true), 10);
+  const pcm = [0, 1, 2, 3, 4].map((i) => view.getInt16(44 + 2 * i, true));
+  assert.equal(pcm[0], 0);
+  near(pcm[1], 16384, 1, "0.5");
+  near(pcm[2], -16384, 1, "-0.5");
+  assert.equal(pcm[3], 32767);                      // 1.5 は 32767 で止める
+  assert.equal(pcm[4], -32768);
+  assert.equal(new DataView(encodeWav(new Float32Array(2), 8000)).getUint32(24, true), 8000);
+});
+
+test("downsample 48k to 16k keeps the length ratio", () => {
+  const sound = voice(0.5);
+  const low = downsample(sound, 48000, 16000);
+  assert.equal(low.length, sound.length / 3);
+  assert.equal(downsample(sound, 48000).length, sound.length / 3);       // 既定は 16 kHz
+  assert.equal(downsample(new Float32Array(44100), 44100).length, 16000);  // 44.1 kHz の 1 s → 16000
+  near(downsample(Float32Array.from({ length: 300 }, () => 0.25), 48000)[50], 0.25, 1e-6, "average");
+  const peak = Math.max(...low);
+  near(peak, 0.2, 0.01, "220 Hz keeps its amplitude");
+  assert.equal(downsample(sound, 16000, 16000).length, sound.length);   // 上げはしない
+});
+
+test("stop always stops, and come starts only when the start button can be pressed", () => {
+  assert.equal(voiceAction("stop", true), "stop");
+  assert.equal(voiceAction("stop", false), "stop");
+  assert.equal(voiceAction("come", true), "start");
+  assert.equal(voiceAction(null, true), "none");
+  assert.equal(voiceAction(undefined, true), "none");
+});
+
+test("come does nothing while a session runs", () => {
+  // 追尾中・立ち上がり中・止めている間は開始ボタンが押せない → 始めない
+  assert.equal(voiceAction("come", false), "busy");
+});
+
+test("a come heard too late does not start", () => {
+  assert.equal(voiceAction("come", true, COME_MAX_AGE_MS), "start");
+  assert.equal(voiceAction("come", true, COME_MAX_AGE_MS + 1), "late");
+  assert.equal(voiceAction("stop", true, COME_MAX_AGE_MS + 1), "stop");   // 止めるのは遅くても止める
+});
