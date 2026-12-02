@@ -8,7 +8,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from go2_nl_control.actions import (ACTIONS, BALANCE_STAND, LYING, MOVE, SITTING, STAND_UP,
+from go2_nl_control.actions import (ACTIONS, BALANCE_STAND, CLASSIC_WALK, LYING, MOVE, SITTING, STAND_UP,
                                     STANDING, STOP_MOVE, UNKNOWN, state_from_error_code)
 from go2_nl_control.executor import ExecConfig, Executor
 from go2_nl_control.perception import ObstacleMonitor, PerceptionConfig
@@ -109,7 +109,7 @@ def test_obstacle_hysteresis_and_filters():
 
 
 # ---------- 実行器 ----------
-def test_stand_sends_standup_then_balancestand():
+def test_stand_sends_standup_then_balancestand_then_classicwalk():
     ex = Executor(ACTIONS)
     ex.posture = LYING
     ex.load([Step("stand")])
@@ -118,8 +118,9 @@ def test_stand_sends_standup_then_balancestand():
     while ex.busy:
         sent += [(round(t, 1), c.api_id) for c in ex.tick(t, CLEAR, (0, 0, 0))]
         t += 0.1
-    assert [a for _, a in sent] == [STAND_UP, BALANCE_STAND]
+    assert [a for _, a in sent] == [STAND_UP, BALANCE_STAND, CLASSIC_WALK]
     assert 2.9 <= sent[1][0] <= 3.1          # StandUp から 3 秒後に BalanceStand
+    assert 3.9 <= sent[2][0] <= 4.1          # その 1 秒後に ClassicWalk（いつもこの歩き方で歩く）
     assert ex.posture == STANDING
 
 

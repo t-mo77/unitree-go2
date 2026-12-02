@@ -16,7 +16,7 @@ from typing import Dict, List, Literal, Optional
 
 import numpy as np
 
-from go2_nl_control.actions import (BALANCE_STAND, CONTENT, DANCE1, HEART, HELLO, LYING,
+from go2_nl_control.actions import (BALANCE_STAND, CLASSIC, CLASSIC_WALK, CONTENT, DANCE1, HEART, HELLO, LYING,
                                     MOVE, RISE_SIT, SCRAPE, SIT, SITTING, STAND_DOWN,
                                     STAND_UP, STANDING, STOP_MOVE, STRETCH,
                                     state_from_error_code)
@@ -33,6 +33,7 @@ POINT_STEP = 0.05     # 点群の間隔 [m]
 BOX_HEIGHT = 0.4      # 箱の高さ [m]
 GESTURE_S = 3.0
 GESTURES = (HELLO, STRETCH, CONTENT, DANCE1, SCRAPE, HEART)
+GAIT_S = 1.0          # ClassicWalk で歩き方を切り替える間（ジェスチャーと同じく止まって、ほかの指令を受け付けない）
 _EPS = 1e-9
 _START_CODE = {LYING: 1004, STANDING: 1013, SITTING: 1007}
 
@@ -99,7 +100,30 @@ def in_camera_view(pose: tuple[float, float, float], x: float, y: float) -> bool
     return abs(wrap_rad(math.atan2(dy, dx) - yaw)) <= CAMERA_HFOV / 2
 
 
-class SimGo2:
+class ClassicWalkState:
+    """偽の Go2 と Gazebo の橋渡しで共通：ClassicWalk に入ったか（classic）。歩き方そのものは変えない。
+    中の動き（Move を受け付けるかなど）は error_code（立ち 1013・歩き 1015）で決め、/sportmodestate に
+    出す error_code（reported_code）だけを Classic にする。"""
+
+    classic = False
+    error_code: int
+
+    @property
+    def reported_code(self) -> int:
+        return CLASSIC if self.classic and self.error_code in (1013, 1015) else self.error_code
+
+    @staticmethod
+    def takes_classic_walk(api_id: int, parameter: str, posture: str) -> bool:
+        """立っているときの ClassicWalk {"data": true} か（このアプリはこれだけを送る。ほかは受け付けない）。"""
+        if api_id != CLASSIC_WALK or posture != STANDING:
+            return False
+        try:
+            return json.loads(parameter) == {"data": True}
+        except ValueError:
+            return False
+
+
+class SimGo2(ClassicWalkState):
     def __init__(self, perception: PerceptionConfig = PerceptionConfig(), posture: str = LYING):
         self.cfg = perception
         self.x = 0.0
@@ -148,11 +172,12 @@ class SimGo2:
             self._start(api_id, now, 2.0, 1007)
         elif api_id == RISE_SIT and posture == SITTING:
             self._start(api_id, now, 1.5, 1013)
-        elif api_id in GESTURES and posture == STANDING:
+        elif api_id in GESTURES and posture == STANDING or self.takes_classic_walk(api_id, parameter, posture):
             self._set_vel((0.0, 0.0, 0.0), now)
             if self.error_code == 1015:          # 歩きながらでも、受け付けたら止まって 1013 に戻る
                 self.error_code = 1013
-            self._start(api_id, now, GESTURE_S, self.error_code)
+            self.classic |= api_id == CLASSIC_WALK
+            self._start(api_id, now, GAIT_S if api_id == CLASSIC_WALK else GESTURE_S, self.error_code)
         elif api_id == MOVE and self.error_code in (1013, 1015):
             try:
                 p = json.loads(parameter)

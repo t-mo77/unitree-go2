@@ -96,6 +96,7 @@ def walker():
     link = Mock()
     link.obstacle_authority = "pc"
     link.posture.return_value = STANDING
+    link.error_code.return_value = follow.CLASSIC   # もう ClassicWalk の Go2
     link.pose.return_value = (0.0, 0.0, 0.0)
     positions = Mock()
     positions.measurement.return_value = (3.0, 0.0)
@@ -532,7 +533,7 @@ def test_sit_only_from_standing_and_waits_for_sitting(walker, monkeypatch):
 
 def test_stand_rises_from_sitting(walker, monkeypatch):
     monkeypatch.setitem(follow.ACTIONS, "rise_sit", SimpleNamespace(sequence=((RISE_SIT, 0),)))
-    walker.link.error_code.return_value = 1007
+    walker.link.error_code.side_effect = [1007, follow.CLASSIC]   # 座っている → 立って ClassicWalk
     walker.link.posture.side_effect = [SITTING, STANDING]
     assert walker.stand() == "Go2 が立ちました"
     assert [args.args[0].api_id for args in walker.link.send.call_args_list] == [RISE_SIT]
@@ -583,6 +584,16 @@ def test_lie_down_from_standing_or_sitting(walker, monkeypatch):
     walker.link.posture.side_effect = None
     walker.link.posture.return_value = LYING
     assert walker.lie_down() == "Go2 は伏せています"
+
+
+def test_lie_down_from_sitting_skips_classic_walk(walker, monkeypatch):
+    to_classic = ((follow.CLASSIC_WALK, 0),)
+    monkeypatch.setattr(follow, "TO_CLASSIC", to_classic)
+    monkeypatch.setitem(follow.ACTIONS, "lie_down", SimpleNamespace(sequence=((STAND_DOWN, 0),)))
+    monkeypatch.setitem(follow.ACTIONS, "rise_sit", SimpleNamespace(sequence=((RISE_SIT, 0),) + to_classic))
+    walker.link.posture.side_effect = [SITTING, LYING]
+    assert walker.lie_down() == "Go2 が伏せました"
+    assert [a.args[0].api_id for a in walker.link.send.call_args_list] == [RISE_SIT, STAND_DOWN]
 
 
 def test_rest_endpoint_stops_then_lies_down():
