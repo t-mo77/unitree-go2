@@ -50,6 +50,10 @@ VOICE_TOO_LONG = "音声が長すぎます"
 VOICE_STOPPED = "「止まって」で止めました"
 VOICE_COME = "「来て」を聞き取りました"  # 開始はページ（開始ボタンと同じ処理）
 VOICE_NOTHING = "反応する言葉ではありませんでした"
+VOICE_OFF_VALUES = ("0", "false", "off", "no")   # FOLLOW_VOICE でこのどれかなら声の操作を切る
+VOICE_ON_VALUES = ("", "1", "true", "on", "yes")
+WHISPER_MODEL = "small"   # WHISPER_MODEL の既定
+WHISPER_THREADS = 2       # WHISPER_THREADS の既定
 MAX_TURN_WITHOUT_PROGRESS = math.radians(210)
 TURN_PROGRESS_M = 0.15
 UWB_FRESH_S = 0.5     # 自前の制御は、これより古い UWB の測定では動かない [s]
@@ -715,6 +719,28 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, voice=
     return app
 
 
+def voice_listener(env) -> VoiceListener | None:
+    """声の操作の VoiceListener を作る。FOLLOW_VOICE が 0・false・off・no（大文字小文字は問わない）なら
+    None（声の操作を切る。Whisper は読まない）。モデルは WHISPER_MODEL（既定 small）、書き起こしの
+    スレッドの数は WHISPER_THREADS（1 以上の整数、既定 2）。声は足すものなので、値の誤りで追尾の
+    ページは止めない：ログに出して、FOLLOW_VOICE は入れたまま、WHISPER_THREADS は既定で動かす。"""
+    switch = (env.get("FOLLOW_VOICE") or "").strip().lower()
+    if switch in VOICE_OFF_VALUES:
+        return None
+    if switch not in VOICE_ON_VALUES:
+        log.warning("FOLLOW_VOICE は 1 か 0 にしてください（今: %r）。声の操作を使います", env.get("FOLLOW_VOICE"))
+    raw = (env.get("WHISPER_THREADS") or "").strip()
+    threads = int(raw) if raw.isdecimal() else 0
+    if raw and threads < 1:
+        log.warning("WHISPER_THREADS は 1 以上の整数にしてください（今: %r）。%d で動かします", raw, WHISPER_THREADS)
+    if threads < 1:
+        threads = WHISPER_THREADS
+    from voice_ltl.stt import Transcriber  # faster-whisper はここでだけ（テストでは読まない）
+
+    return VoiceListener(Transcriber((env.get("WHISPER_MODEL") or "").strip() or WHISPER_MODEL,
+                                     cpu_threads=threads))
+
+
 def main():
     logging.basicConfig(level=logging.INFO)
     try:
@@ -723,12 +749,7 @@ def main():
         wait_s = wait_ready_seconds(os.environ)
         simulating = sim_mode(os.environ)
         perception = perception_config()
-        voice = None
-        if (os.environ.get("FOLLOW_VOICE") or "1").strip() != "0":
-            from voice_ltl.stt import Transcriber  # faster-whisper はここでだけ（テストでは読まない）
-
-            voice = VoiceListener(Transcriber(os.environ.get("WHISPER_MODEL") or "small",
-                                              cpu_threads=int(os.environ.get("WHISPER_THREADS") or 2)))
+        voice = voice_listener(os.environ)
         link = RosLink(perception, obstacle_authority="pc" if simulating else "go2")
     except (ValueError, RuntimeError) as exc:
         raise SystemExit(str(exc)) from None

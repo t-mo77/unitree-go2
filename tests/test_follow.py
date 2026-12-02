@@ -193,6 +193,7 @@ def test_onboard_follow_leaves_obstacle_decisions_to_go2_and_stops_on_uwb_loss(w
 
 def test_real_follow_refuses_to_start_when_onboard_avoidance_is_unavailable(monkeypatch):
     monkeypatch.setenv("SIM", "0")
+    monkeypatch.setenv("FOLLOW_VOICE", "0")   # Whisper のモデルを裏で読みにいかない
     link = Mock()
     link.prepare_onboard_avoidance.side_effect = RuntimeError("本体の障害物回避が無効です")
     ros_link = Mock(return_value=link)

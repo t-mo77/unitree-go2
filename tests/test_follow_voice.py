@@ -1,7 +1,8 @@
-"""追尾のページの声の操作の受け口（POST /api/voice）と、その中の VoiceListener・Transcriber.load。
+"""追尾のページの声の操作の受け口（POST /api/voice）と、その中の VoiceListener・Transcriber.load、
+main() での声の操作の作り方（FOLLOW_VOICE・WHISPER_MODEL・WHISPER_THREADS）。
 
 faster-whisper は読み込まない：transcriber は文を返すだけの関数で、Transcriber.load は偽の
-WhisperModel で確かめる。
+WhisperModel で確かめる。main() の確かめでは、Transcriber を偽物に差し替える。
 """
 
 import threading
@@ -11,7 +12,7 @@ from unittest.mock import Mock
 import pytest
 from fastapi.testclient import TestClient
 
-from voice_ltl import follow
+from voice_ltl import follow, stt
 from voice_ltl.stt import Transcriber
 from voice_ltl.voice_command import MAX_VOICE_BYTES, MODEL_LOADING, VoiceListener
 
@@ -212,3 +213,76 @@ def test_transcriber_load_is_idempotent(monkeypatch):
     assert kwargs["cpu_threads"] == 2 and kwargs["compute_type"] == "int8"
     assert transcriber.last_load_seconds is not None and transcriber.last_load_seconds >= 0
     assert Transcriber().cpu_threads == 0   # 0 は faster-whisper の既定
+
+
+@pytest.mark.parametrize("value", ["0", "false", "OFF", " no "])
+def test_follow_voice_off_makes_no_transcriber(monkeypatch, value):
+    made = Mock(side_effect=AssertionError("声の操作を切ったら Transcriber を作らない"))
+    monkeypatch.setattr(stt, "Transcriber", made)
+    assert follow.voice_listener({"FOLLOW_VOICE": value}) is None
+    made.assert_not_called()
+
+
+def test_voice_listener_passes_the_whisper_settings(monkeypatch, caplog):
+    made = Mock()
+    monkeypatch.setattr(stt, "Transcriber", made)
+    assert isinstance(follow.voice_listener({}), VoiceListener)
+    made.assert_called_once_with("small", cpu_threads=2)          # 既定
+    made.reset_mock()
+    env = {"FOLLOW_VOICE": "1", "WHISPER_MODEL": " base ", "WHISPER_THREADS": "4"}
+    assert isinstance(follow.voice_listener(env), VoiceListener)
+    made.assert_called_once_with("base", cpu_threads=4)
+    assert caplog.text == ""
+
+
+@pytest.mark.parametrize("value", ["2.5", "two", "-1", "0"])
+def test_bad_whisper_threads_is_logged_and_does_not_stop_the_page(monkeypatch, caplog, value):
+    # 声は足すもの：声の設定の誤りで追尾のページを止めない。ログに出して既定の 2 で動かす
+    made = Mock()
+    monkeypatch.setattr(stt, "Transcriber", made)
+    assert isinstance(follow.voice_listener({"WHISPER_THREADS": value}), VoiceListener)
+    made.assert_called_once_with("small", cpu_threads=2)
+    assert "WHISPER_THREADS は 1 以上の整数にしてください" in caplog.text and repr(value) in caplog.text
+
+
+def test_unknown_follow_voice_is_logged_and_keeps_voice_on(monkeypatch, caplog):
+    made = Mock()
+    monkeypatch.setattr(stt, "Transcriber", made)
+    assert isinstance(follow.voice_listener({"FOLLOW_VOICE": "nein"}), VoiceListener)
+    assert "FOLLOW_VOICE" in caplog.text and "'nein'" in caplog.text
+
+
+def test_main_reads_the_model_in_the_background_unless_voice_is_off(monkeypatch):
+    made, loaded = [], threading.Event()
+
+    class FakeTranscriber:
+        def __init__(self, model_size, cpu_threads):
+            made.append((model_size, cpu_threads))
+
+        def load(self):
+            loaded.set()
+
+        def __call__(self, audio):
+            return ""
+
+    monkeypatch.setattr(stt, "Transcriber", FakeTranscriber)
+    link = Mock()
+    link.prepare_onboard_avoidance.side_effect = RuntimeError("ここで止める")
+    monkeypatch.setattr(follow, "RosLink", Mock(return_value=link))
+    monkeypatch.setattr(follow.uvicorn, "run", Mock())
+    monkeypatch.setenv("SIM", "0")
+    monkeypatch.setenv("WHISPER_MODEL", "base")
+    monkeypatch.setenv("WHISPER_THREADS", "3")
+    monkeypatch.delenv("FOLLOW_VOICE", raising=False)
+    with pytest.raises(SystemExit, match="ここで止める"):
+        follow.main()
+    assert made == [("base", 3)]
+    assert loaded.wait(5)                  # 先読みは裏のスレッドで
+
+    made.clear()
+    loaded.clear()
+    monkeypatch.setenv("FOLLOW_VOICE", "0")
+    with pytest.raises(SystemExit, match="ここで止める"):
+        follow.main()
+    assert made == []
+    assert not loaded.wait(0.2)
