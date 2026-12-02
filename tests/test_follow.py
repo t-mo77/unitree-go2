@@ -98,6 +98,7 @@ def walker():
     link.obstacle_authority = "pc"
     link.reading.return_value = SimpleNamespace(front=CLEAR, front_blocked=False)
     link.posture.return_value = STANDING
+    link.error_code.return_value = follow.CLASSIC   # もう ClassicWalk の Go2
     link.pose.return_value = (0.0, 0.0, 0.0)
     positions = Mock()
     positions.measurement.return_value = (3.0, 0.0)

@@ -421,7 +421,7 @@ def test_new_instruction_after_stop_and_quiet_dds_is_executed(tmp_path):
     guard.freeze(node)
     link.other_senders = lambda: guard.conflicts(node)
     sess.submit_text("前に進んで")
-    drive(sess, link, 3)                    # ClassicWalk first (it stood in 1013)
+    drive(sess, link, 1)
     assert MOVE in sim.accepted
     guard.on_request(None, SimpleNamespace(publisher_gid=source))
     assert link.other_senders() == 1
@@ -461,7 +461,7 @@ def test_standing_lock_gets_balance_stand_and_is_planned_as_standing(tmp_path):
     sess.submit_text("挨拶して"); drive(sess, link, 0.1)
     assert link.sim.accepted == [BALANCE_STAND]                        # not StandUp
     drive(sess, link, 10)
-    assert link.sim.accepted == [BALANCE_STAND, CLASSIC_WALK, HELLO]
+    assert link.sim.accepted == [BALANCE_STAND, HELLO]
     assert sess.snapshot()["status"] == "done"
 
 
@@ -471,7 +471,7 @@ def test_standing_lock_after_a_stop_during_stand_then_lie_down(tmp_path):
     sess.submit_text("止まって"); drive(sess, link, 3.0)                # StandUp still ends: 1002
     assert link.sim.error_code == 1002
     sess.submit_text("伏せて"); drive(sess, link, 10)
-    assert link.sim.accepted == [STAND_UP, STOP_MOVE, BALANCE_STAND, CLASSIC_WALK, STAND_DOWN]
+    assert link.sim.accepted == [STAND_UP, STOP_MOVE, BALANCE_STAND, STAND_DOWN]
     assert sess.snapshot()["status"] == "done" and link.sim.posture == LYING
 
 

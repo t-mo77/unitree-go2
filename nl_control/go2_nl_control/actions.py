@@ -47,19 +47,20 @@ class ActionSpec:
 
 # 歩ける姿勢でだけできるジェスチャー
 _G = {STANDING: STANDING}
-_CLASSIC = ((CLASSIC_WALK, 2.0),)   # 立ったら ClassicWalk に入れる（切り替えの知らせは無いので 2 秒待つ）
+CLASSIC_WAIT_S = 2.0   # ClassicWalk を送ってから次まで待つ秒数（切り替えの知らせは無い）
+TO_CLASSIC = ((CLASSIC_WALK, CLASSIC_WAIT_S),)   # 立ったら ClassicWalk に入れる（声と追従のページで共通）
 
 ACTIONS: Dict[str, ActionSpec] = {
     "stand": ActionSpec(
         "stand", "立ち上がって歩ける姿勢になる（伏せ・不明な状態から）",
         {LYING: STANDING, UNKNOWN: STANDING},
-        sequence=((STAND_UP, 3.0), (BALANCE_STAND, 1.0)) + _CLASSIC),
+        sequence=((STAND_UP, 3.0), (BALANCE_STAND, 1.0)) + TO_CLASSIC),
     "lie_down": ActionSpec(
         "lie_down", "伏せる", {STANDING: LYING}, sequence=((STAND_DOWN, 3.0),)),
     "sit": ActionSpec(
         "sit", "おすわりする", {STANDING: SITTING}, sequence=((SIT, 5.0),)),
     "rise_sit": ActionSpec(
-        "rise_sit", "おすわりから立ち上がる", {SITTING: STANDING}, sequence=((RISE_SIT, 3.0),) + _CLASSIC),
+        "rise_sit", "おすわりから立ち上がる", {SITTING: STANDING}, sequence=((RISE_SIT, 3.0),) + TO_CLASSIC),
 
     "forward": ActionSpec("forward", "distance [m] だけ前へ進む", _G,
                           param="distance", velocity=(1, 0, 0), forward=True),

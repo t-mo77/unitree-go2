@@ -55,8 +55,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional, Protocol
 
-from go2_nl_control.actions import (ACTIONS, BALANCE_STAND, CLASSIC, CLASSIC_WALK, LYING, SITTING, STANDING,
-                                    UNKNOWN, ActionSpec)
+from go2_nl_control.actions import (ACTIONS, BALANCE_STAND, LYING, SITTING, STANDING, UNKNOWN,
+                                    ActionSpec)
 from go2_nl_control.executor import STOP, Command, ExecConfig, Executor
 from go2_nl_control.perception import PerceptionConfig
 from go2_nl_control.supervisor import CLEAR, SENSOR_LOST, Step
@@ -245,7 +245,7 @@ class DirectSimLink:
         return self.sim.posture
 
     def error_code(self) -> int | None:
-        return self.sim.reported_code   # what the fake Go2 publishes (2010 after a ClassicWalk)
+        return self.sim.error_code
 
     def other_senders(self) -> int:
         return 0  # only this session drives the SimGo2
@@ -289,7 +289,6 @@ class _Prep:
     translation: Translation
     since: Optional[float] = None   # when the wait for a known posture began
     balance_sent: bool = False      # BalanceStand sent for Standing Lock
-    classic_sent: bool = False      # ClassicWalk sent for a standing Go2 not in it (once per instruction)
     told: str = ""                  # the waiting message already shown
 
 
@@ -686,14 +685,13 @@ class Session:
         """Make the supervisor only once the Go2 is ready. R28: a posture change or gesture it
         is still doing has had its planned time. R27: its posture is known; Standing Lock (1002)
         gets BalanceStand and is planned as standing once that ends; a posture still unknown
-        after POSTURE_WAIT_S is refused, and nothing is sent. A standing Go2 not in Classic gets
-        ClassicWalk once (one without it, software < V1.1.6, is planned all the same)."""
+        after POSTURE_WAIT_S is refused, and nothing is sent."""
         p = self._prep
         if p.gen != self._gen:
             self._prep = None
             return
-        if now < self._busy_until - _EPS:   # busy with our own BalanceStand / ClassicWalk: settling too
-            self._tell(p, MSG_SETTLING if p.balance_sent or p.classic_sent else MSG_BUSY)
+        if now < self._busy_until - _EPS:   # busy with our own BalanceStand: settling too
+            self._tell(p, MSG_SETTLING if p.balance_sent else MSG_BUSY)
             return
         posture = self._posture
         if posture == UNKNOWN:
@@ -708,11 +706,6 @@ class Session:
                 self._finish("error", MSG_POSTURE_UNKNOWN)
             else:
                 self._tell(p, MSG_SETTLING)
-            return
-        if posture == STANDING and not p.classic_sent and self._error_code() not in (None, CLASSIC):
-            p.classic_sent = True
-            self._note(f"歩き方が ClassicWalk でない（error_code {self._error_code()}）ので、ClassicWalk にします")
-            self._send(Command(CLASSIC_WALK), now)
             return
         self._prep = None
         self._message = ""

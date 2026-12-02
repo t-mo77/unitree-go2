@@ -27,7 +27,8 @@ from sensor_msgs_py import point_cloud2
 from starlette.concurrency import run_in_threadpool
 from unitree_go.msg import SportModeState, UwbState
 
-from go2_nl_control.actions import ACTIONS, LYING, MOVE, STANDING
+from go2_nl_control.actions import (ACTIONS, CLASSIC, CLASSIC_WAIT_S, CLASSIC_WALK, LYING, MOVE, STANDING,
+                                    TO_CLASSIC)
 from go2_nl_control.executor import STOP, Command
 from go2_nl_control.supervisor import SENSOR_LOST
 from voice_ltl.camera import SimCamera, VideoHubCamera
@@ -51,6 +52,9 @@ CLOUD_FRESH_S = 0.5   # これより古い点群では、よける向きを選�
 MAP_GRID = 0.1        # 地図に出す点の間引きの格子 [m]
 MAP_MAX_POINTS = 3000  # 地図に出す点の数の上限
 CONTROL_PERIOD = 0.1  # 自前の制御が Move を送る間隔 [s]（Move は 1 秒で切れる）
+CLASSIC_CHECK_S = 0.5   # 追尾の間、Go2 が ClassicWalk（error_code 2010）かを見る間隔 [s]
+CLASSIC_RESEND_S = 5.0  # ClassicWalk の送り直しは、この秒数に 1 回まで
+CLASSIC_NOT_ENTERED = "ClassicWalk に入りませんでした（Go2 のソフトが V1.1.6 より前かもしれません）"
 log = logging.getLogger(__name__)
 
 
@@ -263,10 +267,13 @@ class WalkToUwb:
         self.thread = None
         self.fault = None
         self.message = ""
+        self.notice = ""          # ClassicWalk に入らなかったときの注意（message の後に出す）
         self.velocity = (0.0, 0.0)
         self.walking = False
         self.turn_budget_used = 0.0
         self.progress_distance = math.inf
+        self.classic_check = 0.0   # 次に ClassicWalk かを見るまでの秒数
+        self.classic_resend = 0.0  # 次に ClassicWalk を送り直してよいまでの秒数
 
     def start(self, owner, stop_epoch=None):
         with self.lock:
@@ -288,6 +295,7 @@ class WalkToUwb:
             self.owner = owner
             self.fault = None
             self.message = "追尾を始めます"
+            self.notice = ""
             self.velocity = (0.0, 0.0)
             self.walking = False
             self.side = 0
@@ -305,13 +313,17 @@ class WalkToUwb:
                 raise RuntimeError("追尾や立ち上がりが終わってから操作してください")
             check_robot_state(self.link)
             posture = self.link.posture()
+            code = self.link.error_code()
             if posture == STANDING:
-                return "Go2 は立っています"
-            steps = ACTIONS["stand"].sequence
-            if self.link.error_code() == STAND_LOCK:
-                steps = steps[1:]
-            elif posture != LYING:
-                raise RuntimeError("リモコンで Go2 を伏せさせてから立たせてください")
+                if code == CLASSIC:
+                    return "Go2 は立っています"
+                steps, done = TO_CLASSIC, "Go2 を ClassicWalk にしました"   # 立っていても ClassicWalk に入れる
+            else:
+                steps, done = ACTIONS["stand"].sequence, "Go2 が立ちました"   # 最後に ClassicWalk
+                if code == STAND_LOCK:
+                    steps = steps[1:]
+                elif posture != LYING:
+                    raise RuntimeError("リモコンで Go2 を伏せさせてから立たせてください")
             self.halt.clear()
             self.standing_up = True
         try:
@@ -320,13 +332,14 @@ class WalkToUwb:
                 if not self._send_motion(Command(api)) or self.halt.wait(delay):
                     raise RuntimeError("立ち上がりの指令を中断しました")
             check_robot(self.link)
-            return "Go2 が立ちました"
+            return done if self.link.error_code() == CLASSIC else f"{done}。{CLASSIC_NOT_ENTERED}"
         finally:
             with self.lock:
                 self.standing_up = False
 
     def _run(self):
         try:
+            self._enter_classic()
             while not self.halt.wait(CONTROL_PERIOD):
                 self._tick(CONTROL_PERIOD)
         except RuntimeError as exc:
@@ -372,6 +385,35 @@ class WalkToUwb:
                                               "z": round(self.velocity[1], 3)}))
         elif previous != (0.0, 0.0):
             self._send_stop()
+        self._keep_classic(dt)
+
+    def _enter_classic(self):
+        """追尾の前：ClassicWalk でなければ送って CLASSIC_WAIT_S 待ち、確かめる。入らなくても追尾は続ける。"""
+        self.classic_check, self.classic_resend = CLASSIC_CHECK_S, 0.0
+        if self.link.error_code() == CLASSIC:
+            return
+        self.message = "ClassicWalk に切り替えています"
+        if not self._send_motion(Command(CLASSIC_WALK)) or self.halt.wait(CLASSIC_WAIT_S):
+            return
+        self.classic_resend = CLASSIC_RESEND_S
+        if self.link.error_code() != CLASSIC:
+            self.notice = CLASSIC_NOT_ENTERED
+            log.warning("%s", CLASSIC_NOT_ENTERED)
+
+    def _keep_classic(self, dt):
+        """追尾の間：CLASSIC_CHECK_S ごとに見て、ClassicWalk でなければ送り直す（CLASSIC_RESEND_S に 1 回まで）。"""
+        self.classic_check -= dt
+        self.classic_resend -= dt
+        if self.classic_check > 1e-6:
+            return
+        self.classic_check = CLASSIC_CHECK_S
+        code = self.link.error_code()
+        if code == CLASSIC:
+            self.notice = ""
+        elif self.classic_resend <= 1e-6:
+            self.classic_resend = CLASSIC_RESEND_S
+            log.info("ClassicWalk でない（error_code %s）ので、ClassicWalk を送り直します", code)
+            self._send_motion(Command(CLASSIC_WALK))
 
     def _pc_obstacles(self):
         if self.link.reading(time.time()).front == SENSOR_LOST:
@@ -445,7 +487,7 @@ class WalkToUwb:
                 return None
             if self.fault is not None:
                 raise RuntimeError(self.fault)
-            return self.message
+            return f"{self.message}。{self.notice}" if self.notice else self.message
 
     def stop(self, owner=None, *, confirm=False):
         with self.lock:

@@ -1,17 +1,23 @@
-"""いつも公式の ClassicWalk（api 2049、{"data": true}）で歩く：立つたびに入れ、立っていて入っていなければ先に入れる。"""
+"""いつも公式の ClassicWalk（api 2049、{"data": true}）で歩く：立つたびに入れ、追尾の前と間も Classic（2010）に保つ。"""
+
+import logging
+import threading
+from types import SimpleNamespace
 
 import pytest
 
-from go2_nl_control.actions import ACTIONS, CLASSIC, CLASSIC_WALK, HELLO, LYING, MOVE, STANDING
-from go2_nl_control.executor import Command
+from go2_nl_control.actions import (ACTIONS, BALANCE_STAND, CLASSIC, CLASSIC_WALK, HELLO, LYING, MOVE, STAND_UP,
+                                    STANDING)
+from go2_nl_control.executor import STOP, Command
 from gazebo.bridge_core import BridgeCore
 from sim.sim_core import SimGo2
-from voice_ltl.session import DirectSimLink, Session
+from voice_ltl import follow
 
 from test_bridge_core import standing_core
-from test_session import drive, gestures, llm_for, make
+from test_follow import walker  # noqa: F401（fixture）
 
 ON = '{"data": true}'
+AGILE = 1013   # 立っていて、ClassicWalk でない
 
 
 @pytest.mark.parametrize("action", ["stand", "rise_sit"])
@@ -57,44 +63,60 @@ def test_bridge_takes_classic_walk_as_pretend():
     assert b.classic and b.error_code == 1013 and b.reported_code == CLASSIC
 
 
-# ---- アプリ（偽の Go2 と、音声のかわりの式） ----
+# ---- 追従のページ（voice_ltl/follow.py） ----
 
-def test_a_standing_go2_is_put_in_classic_walk_before_the_plan(tmp_path):
-    """電源を入れて自分で立った Go2 など、立っていて Classic でないときは、計画の前に 1 回入れる。"""
-    sess, link = make(tmp_path, llm_for("F moved_forward"), sim=SimGo2(posture=STANDING))
-    sess.submit_text("前に進んで"); drive(sess, link, 15)
-    snap = sess.snapshot()
-    assert snap["status"] == "done" and any("ClassicWalk にします" in line for line in snap["log"])
-    accepted = link.sim.accepted
-    assert accepted.count(CLASSIC_WALK) == 1 and accepted.index(CLASSIC_WALK) < accepted.index(MOVE)
-    assert link.sim.reported_code == CLASSIC
+def sent(walker):  # noqa: F811
+    return [args.args[0] for args in walker.link.send.call_args_list]
 
 
-def test_nothing_is_sent_when_already_classic(tmp_path):
-    sim = SimGo2(posture=STANDING)
-    sim.classic = True
-    sess, link = make(tmp_path, llm_for("F hello"), sim=sim)
-    sess.submit_text("挨拶して"); drive(sess, link, 10)
-    assert sess.snapshot()["status"] == "done" and gestures(link) == [HELLO]
+def test_stand_from_lying_ends_in_classic_walk(walker, monkeypatch):  # noqa: F811
+    monkeypatch.setitem(follow.ACTIONS, "stand", SimpleNamespace(      # 待ちを 0 にした本物の並び
+        sequence=tuple((api, 0) for api, _ in ACTIONS["stand"].sequence)))
+    walker.link.posture.side_effect = [LYING, STANDING]
+    assert walker.stand() == "Go2 が立ちました"
+    assert sent(walker) == [Command(STAND_UP), Command(BALANCE_STAND), Command(CLASSIC_WALK)]
 
 
-class OldFirmware(DirectSimLink):
-    """ClassicWalk の無い Go2（ソフト V1.1.6 より前）：2049 を受け付けず、1013 のまま。"""
-
-    def __init__(self, sim):
-        super().__init__(sim)
-        self.sent = []
-
-    def send(self, cmd):
-        self.sent.append(cmd.api_id)
-        if cmd.api_id != CLASSIC_WALK:
-            super().send(cmd)
+@pytest.mark.parametrize("after,answer", [(CLASSIC, "Go2 を ClassicWalk にしました"),
+                                          (AGILE, "Go2 を ClassicWalk にしました。" + follow.CLASSIC_NOT_ENTERED)])
+def test_stand_puts_a_standing_go2_in_classic_walk(walker, monkeypatch, after, answer):  # noqa: F811
+    monkeypatch.setattr(follow, "TO_CLASSIC", ((CLASSIC_WALK, 0),))
+    walker.link.error_code.side_effect = [AGILE, after]
+    assert walker.stand() == answer and sent(walker) == [Command(CLASSIC_WALK)]
 
 
-def test_a_go2_without_classic_walk_still_runs_the_plan(tmp_path):
-    link = OldFirmware(SimGo2(posture=STANDING))
-    sess = Session(link, llm_for("F hello", "F hello"), None, tmp_path, background=False)
-    for tries in (1, 2):                               # 指示ごとに 1 回だけ試す
-        sess.submit_text("挨拶して"); drive(sess, link, 10)
-        assert sess.snapshot()["status"] == "done" and link.sent.count(CLASSIC_WALK) == tries
-    assert gestures(link) == [HELLO, HELLO] and link.sim.reported_code == 1013
+def test_stand_sends_nothing_when_already_classic(walker):  # noqa: F811
+    assert walker.stand() == "Go2 は立っています" and sent(walker) == []
+
+
+@pytest.mark.parametrize("after,notice", [(CLASSIC, ""), (AGILE, follow.CLASSIC_NOT_ENTERED)])
+def test_tracking_starts_with_classic_walk(walker, monkeypatch, after, notice):  # noqa: F811
+    """追尾の制御は、最初に ClassicWalk を送って CLASSIC_WAIT_S 待ち、確かめてから歩く。入らなくても止めない。"""
+    monkeypatch.setattr(follow, "CLASSIC_WAIT_S", 0.01)
+    walker.link.error_code.side_effect = [AGILE, after] + [after] * 20
+    ticks = []
+
+    def one_tick(dt):
+        ticks.append(len(sent(walker)))
+        raise RuntimeError("1 周期で終える")
+    walker._tick = one_tick
+    walker._run()
+    assert sent(walker)[0] == Command(CLASSIC_WALK) and ticks == [1]   # 歩く周期の前に送った
+    assert walker.notice == notice
+
+
+def test_tracking_shows_the_notice_with_its_message(walker):  # noqa: F811
+    owner = threading.Event()
+    walker.owner, walker.message, walker.notice = owner, "リモコンへ歩いています（2.0 m）", follow.CLASSIC_NOT_ENTERED
+    assert walker.status(owner) == "リモコンへ歩いています（2.0 m）。" + follow.CLASSIC_NOT_ENTERED
+
+
+@pytest.mark.parametrize("code,resends", [(AGILE, 2), (CLASSIC, 0)])
+def test_tracking_resends_classic_walk_at_most_every_5s(walker, caplog, code, resends):  # noqa: F811
+    walker.link.error_code.return_value = code
+    with caplog.at_level(logging.INFO, logger=follow.log.name):
+        for _ in range(100):                           # 10 秒、0.5 秒ごとに見る
+            walker._tick(0.1)
+    assert sent(walker).count(Command(CLASSIC_WALK)) == resends
+    assert sum("ClassicWalk を送り直します" in r.getMessage() for r in caplog.records) == resends
+    assert STOP not in sent(walker) and sent(walker)[-1].api_id == MOVE   # 歩くのは続ける
