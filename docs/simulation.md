@@ -1,114 +1,103 @@
-# 偽の Go2 と Gazebo で動かす
+# 偽の Go2 と Gazebo で追尾を試す
 
-コマンドだけなら [README](../README.md#2-偽の-go2-で動かす) にあります。
+コマンドだけなら [README](../README.md#シミュレーションで試す) にあります。
 
-## 偽の Go2 で動かす
+追尾のページ（`voice_ltl/follow.py`）は、シミュレーションでは、にせ UWB リモコン（`sim/fake_uwb.py`）を同じプロセスで動かします。ページの地図をクリック・ドラッグすると、リモコンが動きます。
+障害物は PC が LiDAR の点群で見て、よける向きを選びます（実機では Go2 本体の障害物回避に任せます。[real_robot.md](real_robot.md)）。
+
+## 偽の Go2 で試す
+
+Linux PC（Docker なし）：
 
 ```bash
-docker compose --profile fake up      # アプリと、偽の Go2（sim）を起動
+bash scripts/run_local.sh follow-fake    # 偽の Go2 と追尾のページ。Ctrl+C で両方終わる
 ```
 
-1. ブラウザで <http://localhost:8810> を開きます。ポートを変えたいときは `GO2_UI_PORT` を渡します（例：`GO2_UI_PORT=8811 docker compose --profile fake up`）。シェルの環境変数でも、compose.yaml と同じ場所に置いた `.env` の `GO2_UI_PORT=8811` でも構いません。ホスト側は 127.0.0.1 だけに公開します。
-2. 「マイクを使う」を押して許可します。
-3. **スペースを押している間**話して、離します。画面に書き起こし、Claude の式、`check()` の合否、状態遷移図、Go2 の状態、上から見た図が出ます。言い換えや近い動作に置き換えたとき（「走って」→ 前へ歩く など）は、式の下の「こう受け取りました」に出ます。
-4. 「前に箱を置く」「後ろに箱を置く」「箱を全部どける」ボタンで、障害物を試せます（シミュレーションのときだけ表示されます）。
+Mac（Docker）：
 
-**物（箱と椅子）と上から見た図：** 偽の Go2 にも Gazebo にも、初めから箱（`box_1`、(2.5, 1.5)）と椅子（`chair_1`、(2.5, −1.5)）が置いてあります。Go2 の前のカメラに写った物が「物の一覧」になり、「箱の周りを一周して」のような指示に使えます（[物を使う指示](vocabulary.md#物を使う指示箱と椅子)）。
+```bash
+docker compose --profile fake up         # 追尾のページ（follow）と、偽の Go2（sim）を起動
+```
 
-- 上から見た図に、物が名前（箱・椅子）と大きさの四角で出ます。今は見えていない物は、うすく出ます。
-- 物を使う指示のときは、0.5 m のマス目、入れないマス（灰色）、計画の道（青い線）と目標のマスも出ます。図の範囲は、歩いている間は動きません。
-- 上から見た図の下に、今見えている物と、Go2 から見た向きと距離が出ます（最初の位置での例：「見えている物：箱（左前 2.9 m）、椅子（右前 2.9 m）」）。
-- 状態遷移図は、200 状態を超えると描かずに「大きすぎるので図は省きました（N 状態）。」と出します（物を使う指示では「上から見た図を見てください」も添えます。物を使う指示の監督器は数千状態になります）。「計画の道」の図はいつも出ます。Go2 は、図を描き終わるのを待たずに動き出します。
-- 箱と椅子は LiDAR にも写るので、近づきすぎると、ボタンで置いた箱と同じように止まります。「箱を全部どける」でどけるのは、ボタンで置いた箱だけです。
+1. ブラウザで <http://localhost:8810> を開きます。ボタンの上に「UWB 追尾・シミュレーション」と出ます。
+   - ポートを変えたいとき、Docker では `GO2_UI_PORT` を渡します（例：`GO2_UI_PORT=8811 docker compose --profile fake up`）。シェルの環境変数でも、compose.yaml と同じ場所に置いた `.env` の `GO2_UI_PORT=8811` でも構いません。ホスト側は 127.0.0.1 だけに公開します。
+   - Linux PC（Docker なし）では、`env.txt` の `GO2_UI_PORT=` で変えます。
+2. 「Go2 を立たせる」を押します。偽の Go2 は伏せから始まります。StandUp → BalanceStand → ClassicWalk を送り、「Go2 が立ちました」と出ます（[classic_walk.md](classic_walk.md)）。
+3. 地図をクリックかドラッグして、リモコンを置きます。白い丸がリモコンの本当の位置、青い点が UWB の測距と方位から求めた推定位置です。
+4. 「リモコン追尾を開始」を押します。Go2 はリモコンの方を向いて歩き、約 1 m 手前で止まります。リモコンを動かすと、ついて行きます。
+
+**箱と椅子：** 偽の Go2 にも Gazebo にも、初めから箱（`box_1`、(2.5, 1.5)）と椅子（`chair_1`、(2.5, −1.5)）が置いてあります。座標は odom（最初の位置が原点、x は最初の前、y は左）なので、最初の向きから見て、箱は左前、椅子は右前です。
+
+- 箱と椅子は LiDAR に写るので、地図に障害物の点として出ます（赤：Go2 から 0.9 m 以内、橙：1.5 m 以内、灰：それより遠い）。
+- リモコンを箱の向こうに置くと、追尾のページは空いている向きを選んで回り込みます（「障害物を左によけて、リモコンへ向かっています」など）。緑の矢印が、進もうとしている向きです。
+- 体の中心から 0.5 m より近くに物があると前へは進まず、その場で向きを変えます（「前に障害物があるため、向きを変えています」）。回り込める向きが無ければ止まります（「回り込める道が見つかりません。止まっています」）。
+
+**箱を足す・どける：** 偽の Go2 と Gazebo は `/sim/obstacles` で箱を出し入れします（`front`・`back`・`clear`）。Docker のときは、次のように送ります。
+
+```bash
+docker compose run --rm --no-deps follow ros2 topic pub --once /sim/obstacles std_msgs/msg/String '{data: "{\"cmd\":\"front\"}"}'
+```
+
+箱は Go2 の今の位置から 1.2 m 前（`back` なら後ろ）に出ます。`clear` でどけるのは、こうして足した箱だけです（`box_1`・`chair_1` は残ります）。
 
 止め方は 3 つあります。
 
-- 「止まって」と言う（LLM を通さず、すぐ StopMove）
-- 画面の「止める」ボタン
+- 画面上部の「歩行・旋回を止める」（StopMove を送り、Go2 の速度で止まったかを確かめます。立ったまま）
+- 端末で Ctrl+C
 - `docker compose --profile fake down`（全部止める）
 
-`--profile fake` を付けずに `docker compose up` だけだと、偽の Go2 は起動しません。
+`--profile fake` を付けずに `docker compose up` だけだと、追尾のページだけが起動し、5 秒で「Go2 が見つかりません」で止まります。
 
-## Gazebo で動かす
+## Gazebo で試す
 
-物理シミュレーション（Gazebo Harmonic）の中の Go2 を、実機と同じ窓口（`/api/sport/request`・`/sportmodestate`・`/utlidar/cloud`）で動かします（設計書 §9.1）。app は今までどおり ROS 2 Humble、gazebo のコンテナは ROS 2 Jazzy です。確かめた記録は [docs/reference/gazebo_e2e.md](reference/gazebo_e2e.md) にあります。
+物理シミュレーション（Gazebo Harmonic）の中の Go2 を、実機と同じ窓口（`/api/sport/request`・`/sportmodestate`・`/utlidar/cloud`）で動かします。追尾のページ（follow）は ROS 2 Humble、gazebo のコンテナは ROS 2 Jazzy です。にせ UWB リモコンは、偽の Go2 のときと同じく、追尾のページの中で動きます。
 
 **起動と止め方**
 
 ```bash
 docker compose --profile gazebo build gazebo             # 初回だけ（Gazebo と controller のビルドで時間がかかります）。イメージは go2-voice-ltl-gazebo:patch-0005
-SIM_KIND=gazebo docker compose --profile gazebo up -d    # Gazebo と app（Web のページ）を一度に起動
+SIM_KIND=gazebo docker compose --profile gazebo up -d    # Gazebo と追尾のページ（follow）を一度に起動
+docker compose logs -f follow                            # 「UWB 追尾のページ: http://localhost:8810」が出たら開く
 docker compose --profile gazebo down                     # 全部止める
 ```
 
-- app は、Gazebo の Go2 が用意できるまで最長 90 秒待ってから、ページを開きます（`SIM_KIND=gazebo` のときの既定。Gazebo が用意できるまでは、数秒から 40 秒ほど）。app のログ（`docker compose logs -f app`）に `ページ: http://localhost:8810` が出たら開けます。待つ秒数は `GO2_WAIT_READY_S` で変えられます（例：`GO2_WAIT_READY_S=150 SIM_KIND=gazebo docker compose --profile gazebo up -d`）。
-- 90 秒待っても見つからなければ、app は「Go2 が見つかりません」で止まります（`docker compose ps` で app が出ていない）。Gazebo のログ（`docker compose logs gazebo`）を確かめてから、もう一度 `SIM_KIND=gazebo docker compose --profile gazebo up -d` を実行してください。
-- 念のための別の方法：2 段に分けて起動することもできます。先に `docker compose --profile gazebo up -d gazebo` で Gazebo だけを起動し、Go2 と controller が用意できるまで 40 秒ほど待ってから、`SIM_KIND=gazebo docker compose --profile gazebo up -d` で app を起動します。
-- 操作画面：<http://localhost:8810>（右上に「シミュレーション · Gazebo」と出ます）。話し方・箱のボタンは上と同じです。
-- Gazebo の画面：<http://localhost:6080/vnc.html?autoconnect=1>（noVNC）。GPU が無いのでソフトウェアで描き、カクつきます。右下の % が実時間に対する速さ（real-time factor）です。この Mac では 0.74〜0.90 でした（`/clock` の進み ÷ 実際の時間。[gazebo_e2e.md](reference/gazebo_e2e.md)）。
-- app の標準エラーに `serdata.cpp:384` のエラーが出続けますが、データは届いています（Humble と Jazzy で、ノードの名前を伝える型が違うため）。
-- `SIM_KIND=gazebo` は、ページの表示を「Gazebo」にするだけです。動かし方は偽の Go2 と同じです。
+- 追尾のページは、Gazebo の Go2 が用意できるまで最長 90 秒待ってから、ページを開きます（`SIM_KIND=gazebo` のときの既定。Gazebo が用意できるまでは、数秒から 40 秒ほど）。待つ秒数は `GO2_WAIT_READY_S` で変えられます（例：`GO2_WAIT_READY_S=150 SIM_KIND=gazebo docker compose --profile gazebo up -d`）。
+  - compose では、`GO2_WAIT_READY_S` はシェルの環境変数か `.env` から取ります。`env.txt` に書いても効きません（`env.txt` の値が効くのは `run_local.sh` と `compose.robot.yaml` です）。
+- 90 秒待っても見つからなければ、追尾のページは「Go2 が見つかりません」で止まります（`docker compose ps` で follow が出ていない）。Gazebo のログ（`docker compose logs gazebo`）を確かめてから、もう一度 `SIM_KIND=gazebo docker compose --profile gazebo up -d` を実行してください。
+- 念のための別の方法：2 段に分けて起動することもできます。先に `docker compose --profile gazebo up -d gazebo` で Gazebo だけを起動し、Go2 と controller が用意できるまで 40 秒ほど待ってから、`SIM_KIND=gazebo docker compose --profile gazebo up -d follow` で追尾のページを起動します。
+- 追尾のページ：<http://localhost:8810>。使い方は偽の Go2 と同じです。
+- Gazebo の画面：<http://localhost:6080/vnc.html?autoconnect=1>（noVNC）。GPU が無いのでソフトウェアで描き、カクつきます。右下の % が実時間に対する速さ（real-time factor）です。この Mac では 0.68〜0.88 でした（`/clock` の進み ÷ 実際の時間。[gazebo_turn_fix.md](reference/gazebo_turn_fix.md)）。
+- 追尾のページが Gazebo を見つけるときに、標準エラーに `serdata.cpp:384` のエラーが出ますが、データは届いています（Humble と Jazzy で、ノードの名前を伝える型が違うため）。
+- `SIM_KIND=gazebo` は、Go2 を待つ秒数の既定を 90 秒にするだけです。動かし方は偽の Go2 と同じです。
+- 起動するときに `GO2_SIM_CAMERA=1` を付けると、Go2 の前のカメラ（480×270・5 Hz）が付き、追尾のページに映像が出ます（例：`GO2_SIM_CAMERA=1 SIM_KIND=gazebo docker compose --profile gazebo up -d`）。描画の分だけシミュレーションが遅くなります（手元の Mac で RTF 0.78 → 0.6 程度）。
 
-**物（箱と椅子）**
+**箱と椅子**
 
-- Gazebo を起動すると、橋渡しが箱 `box_1`（50 cm 角）を (2.5, 1.5) に、椅子 `chair_1`（座面 45 cm、背もたれつき）を (2.5, −1.5) に置きます。最初の向きから見て、箱は左前、椅子は右前です（odom の y は左向き）。
-- Go2 の前のカメラ（Gazebo の logical camera。水平 120°・0.1〜8 m・5 Hz。画像は出さず、見えている物の名前と位置だけ）に写った物を、橋渡しが覚えて、2 Hz で `/go2/objects`（`std_msgs/String` の JSON、odom の座標）に出します。大きさは LiDAR の点で測ります。見えなくなった物も、Gazebo を起動し直すまで `visible: false` で残ります。
-- 物の一覧を見るには：
-
-  ```bash
-  docker compose run --rm --no-deps -T app ros2 topic echo --once --full-length /go2/objects
-  ```
-
-  `data:` のあとに、`{"frame": "odom", "stamp": …, "objects": [{"id": "box_1", "label": "box", "x": 2.5, "y": 1.5, "size": [0.5, 0.5], "seen": …, "visible": true}, …]}` の形の JSON が 1 通出ます。`size` は [x 方向の長さ, y 方向の長さ] [m] です。`--full-length` を付けないと、`ros2 topic echo` は文字列を 128 文字で切ります（最後が `...`）。物 2 つでも 128 文字を超えるので、椅子 `chair_1` が出ません。
-- 設計は [docs/superpowers/specs/2026-11-05-go2-objects-design.md](superpowers/specs/2026-11-05-go2-objects-design.md)、Gazebo で確かめた記録は [docs/reference/gazebo_objects_e2e.md](reference/gazebo_objects_e2e.md) にあります。
-
-**式から直接動かす（`run_formula`）**
-
-LLM も音声も使わずに、LTLf の式から Go2 を動かします。LLM にログインしていなくても試せます。翻訳の代わりにその式を使うだけで、あとはページから話したときと同じ道（`check()`・合成・監督器・実行器・センサー）を通ります。
-
-```bash
-docker compose --profile gazebo up -d gazebo     # Gazebo だけ（app は起動しない）
-SIM_KIND=gazebo docker compose run --rm app python3 -m voice_ltl.run_formula "F(moved_forward & X F(turned_left & X F lying))"
-echo "exit=$?"
-```
-
-- `SIM_KIND=gazebo` を付けると、Gazebo の Go2 が用意できるまで最長 90 秒待ちます（付けないと 5 秒。`GO2_WAIT_READY_S` で変えられるのはページと同じ）。Gazebo を起動してすぐに流せます。
-- 標準出力に、計画・各動作の開始と完了・最後の結果（例：`結果：done（終わりました）`）を出します。終了コードは `done` なら 0、それ以外（中止、時間切れ、式が単語帳に合わない、Go2 が見つからない）は 1 です。
-- `--timeout 秒`（既定 120）：それまでに終わらなければ、止めて終わります。Ctrl+C でも止めます（どちらも StopMove を 3 回送ります）。
-- 物の命題の式も使えます（例：`"F around_box_1"`、`"F near_chair_1"`）。式の物が `/go2/objects` にそろうまで最長 3 秒待ち、そろわなければ「「box_1」が見つかりません」と出して終わります（終了コード 1）。箱の周りの一周は、偽の Go2 で 43 手・2 分ほどかかるので、`--timeout` を 300 秒以上にします（既定の 120 秒では足りません）。
-- 設計書（物）の §2 の合格の条件（回転数・物の縁までの距離・最後の位置と向き・傾き）を測るときは、`gazebo/tools/objects_check.py` で `run_formula` を動かします（使い方はファイルの先頭。記録は [gazebo_objects_e2e.md](reference/gazebo_objects_e2e.md)）。
-- app（Web のページ）と同時には使えません。`/api/sport/request` の送り手が 2 つになるので、後から起動したほうが断ります。一度に起動した後なら、`docker compose stop app` で app だけ止めてから使います。偽の Go2（`docker compose --profile fake up -d sim`）や実機にも使えます。
-- 箱を置く・どける（ページのボタンと同じ。`front`・`back`・`clear`）：
-
-  ```bash
-  docker compose run --rm app ros2 topic pub --once /sim/obstacles std_msgs/msg/String '{data: "{\"cmd\":\"front\"}"}'
-  ```
-
-  箱は Go2 の今の位置から 1.2 m 前（後ろ）に出ます。
+Gazebo を起動すると、橋渡しが箱 `box_1`（50 cm 角）を (2.5, 1.5) に、椅子 `chair_1`（座面 45 cm、背もたれつき）を (2.5, −1.5) に置きます。箱の足し方は偽の Go2 と同じです（`/sim/obstacles`）。
 
 **Gazebo で本当に動くものと、ふりのもの**
 
 | 指令 | Gazebo での扱い |
 |---|---|
-| 立つ（StandUp → BalanceStand）・伏せる（StandDown） | 本当に立つ・伏せる |
-| 前進・後退・旋回（Move・StopMove） | 本当に歩く・回る。前の箱は LiDAR で見て、体の中心から 0.5 m より近くなると止まる（確かめたときは 0.44〜0.46 m で止まった） |
-| おすわり・立ち上がる（Sit・RiseSit） | ふり：伏せの姿勢で代用する（窓口の `error_code` はおすわりとして返す） |
-| 挨拶・伸び・喜ぶ・ハート・おじぎ・ダンス | ふり：立ったまま、その動作の時間だけ待つ |
+| 立つ（StandUp → BalanceStand） | 本当に立つ |
+| ClassicWalk | ふり：止まって少し待ち、`/sportmodestate` の立ち・歩き（1013・1015）を 2010 にする。歩き方は変えない（[classic_walk.md](classic_walk.md)）。Gazebo の Go2 は階段を登れません |
+| 前進・旋回（Move・StopMove） | 本当に歩く・回る。追尾のページは LiDAR の点群で箱を見て、よける向きを選ぶ |
+| 伏せる・おすわり・ジェスチャー | 追尾のページは送りません（橋渡しは、伏せは本当に、おすわりは伏せで代用し、ジェスチャーは立ったまま待つだけで受けます） |
 
-Gazebo のログには、ふりのとき「（Gazebo では伏せで代用）」「（Gazebo では再現なし）」と出ます。
+Gazebo のログには、ふりのとき「（Gazebo では再現なし）」などと出ます。
 
 **転んだとき**
 
-- 立っているはずの Go2 が Gazebo の中で転ぶと（胴の |roll| か |pitch| が 1.0 rad を超えるか、胴の高さが 0.15 m 未満）、橋渡しは `error_code` を 1001（伏せ）にして、速度を 0 にします。Gazebo のログに「（Gazebo で転びました）」と出ます。アプリからは、Go2 が伏せたように見えます。
-- 起き上がらせる仕組みはありません。転んだ後は StopMove のほかの指令を断るので、`docker compose --profile gazebo restart gazebo` で Gazebo を起動し直してください（Go2 は伏せた姿勢で出直します）。
+- 立っているはずの Go2 が Gazebo の中で転ぶと（胴の |roll| か |pitch| が 1.0 rad を超えるか、胴の高さが 0.15 m 未満）、橋渡しは `error_code` を 1001（伏せ）にして、速度を 0 にします。Gazebo のログに「（Gazebo で転びました）」と出ます。追尾のページからは Go2 が伏せたように見え、追尾は「Go2 を立たせてから追尾を開始してください」で止まります。
+- 起き上がらせる仕組みはありません。転んだ後は StopMove のほかの指令を断るので、`docker compose --profile gazebo restart gazebo` で Gazebo を起動し直してください（Go2 は伏せた姿勢で出直します）。そのあと、ページの「Go2 を立たせる」からやり直します。
 
-**「立って」が終わったのに伏せたままのとき**
+**「Go2 を立たせる」の後も伏せたままのとき**
 
-- 2026-11-11、Mac が重いとき（ほかの Gazebo が CPU を 310 % 使い、RTF 0.4〜0.6）に、「立って」がすぐ「終わりました」になり、その後の前進・旋回が「〜秒たっても終わりません」で止まりました。Go2 は伏せたまま（胴の高さ 0.15 m）で、`error_code` は 1013 でした。
+- 2026-11-11、Mac が重いとき（ほかの Gazebo が CPU を 310 % 使い、RTF 0.4〜0.6）に、立つ指令がすぐ終わったことになり、その後の前進・旋回が終わらずに止まりました（声のページのころのことです）。Go2 は伏せたまま（胴の高さ 0.15 m）で、`error_code` は 1013 でした。
 - 原因：橋渡しは controller の状態を確かめず、見積もりの時刻で command を送っていました（2・2 の後、伏せの 1.8 秒 + 0.2 秒で 4）。controller の伏せ（fixed down）が見積もりより長くかかり、伏せが終わる前に届いた 4 が、残っていた 2 を上書きしました。伏せは 4 を無視するので、controller は伏せのまま動きません。
 - 今の橋渡しは、controller が `/rosout` に出す `Switched from <a> to <b>` をすべて受け、確かめた状態からだけ次の command を送ります（脱力・伏せからは 2、立つからは 4）。伏せ・立つに入った知らせからは 2.0 秒（シミュレーションの時間）たってから送ります（伏せ・立つは入って 1.8 秒は次へ行かないため）。2.8 秒たっても切り替わりの知らせが来なければ送り直します（待つ時間は送り直すたびに倍。送るのは合わせて 3 回まで。だめならあきらめてノートに書きます）。
 - 知らせが遅れて届くときは、知らせに付いたログの時刻（`Log.stamp`）で、送り直した command がどの状態に届いたかを見て、そこから続けます。遅れを測った後は、送り直す前にその分も待ちます。StandUp などが来る前の切り替え（ほかの送り手）は、確かめた状態にするだけで何も送りません。
-- controller が脱力・伏せの間は、立ち・歩きの `error_code`（1002・1013・1015）を返しません。Gazebo が遅くて（RTF がおよそ 0.5 より遅いと）立ち上がりがアプリの待ち時間に間に合わないと、アプリは「姿勢が計画と違います（計画: 立ち / 実際: 伏せ）」で止まります。橋渡しは立ち上がりを続けているので、もう一度「立って」と言ってください。
+- controller が脱力・伏せの間は、立ち・歩きの `error_code`（1002・1013・1015）を返しません。Gazebo が遅くて（RTF がおよそ 0.5 より遅いと）、立ち上がりが追尾のページの待ち時間（StandUp の後 3 秒・BalanceStand の後 1 秒・ClassicWalk の後 2 秒）に間に合わないと、ページに「Go2 を立たせてから追尾を開始してください」と出ます。橋渡しは立ち上がりを続けているので、Gazebo のログに「controller の切り替え: … → fixed stand」か「… → trotting」が出てから、もう一度「Go2 を立たせる」を押してください。立っていれば ClassicWalk だけを送り、Standing Lock（1002）なら BalanceStand から続けます。
 - Gazebo のログ（`docker compose logs gazebo`）には「controller の切り替え: fixed down → fixed stand」が出ます。待たせているときは「controller が fixed down のままなので、error_code は 1001 にしておきます…」、送り直すときは「…送り直します」、知らせが遅れているときは「command 2 は、controller が … に切り替わった後に届きました（/rosout の知らせが … 秒遅れています）…」、3 回でもだめなときは「…切り替わりません…。Gazebo を起動し直してください」、行き来が止まらないときは「…へ進まず、3 回戻りました…」と出ます。
 - 前の橋渡しで伏せたまま止まった Gazebo は、`docker compose --profile gazebo restart gazebo` で起動し直せば直ります（controller が脱力から出直します）。
 
@@ -126,6 +115,8 @@ Gazebo のログには、ふりのとき「（Gazebo では伏せで代用）」
   - **そのイメージがある Mac でだけ使えます。** このリポジトリの Dockerfile からは 0001〜0005 のイメージしか作れません。`GO2_GAZEBO_IMAGE` を付けたまま `docker compose --profile gazebo build` を流すと（イメージが無いときの `up` も）、0001〜0005 のイメージが付けたタグの名前で作られてしまいます。付けたまま `build` しないでください。
 - Gazebo が CPU 不足で止まると、そのぶん動きが遅れます（0005 の後は、わざと止めた試験でも転びませんでした）。ほかのアプリ（音楽・写真の解析など）を止め、CPU に余裕を残すと速く進みます。
 
+上の一周と椅子の記録は、声のページのころに測ったものです（声のページはブランチ `backup/main-with-voice-page` に残っています）。
+
 **Gazebo の結果は、実機の保証になりません**
 
-脚を動かす中身が違います。実機の Go2 は本体の中の Unitree のソフトが歩かせますが、Gazebo では別のオープンソースの制御（unitree_guide controller）が歩かせます。窓口（トピック・`api_id`・`error_code`）は同じでも、歩き方・揺れ・止まるまでに進む距離・回る速さは違います。Gazebo で確かめられるのは、指示 → 式 → 監督器 → 指令の流れと、LiDAR で箱を見て止まることです。実機では [real_robot.md](real_robot.md) の手順で、立つ・止まるから確かめてください。
+脚を動かす中身が違います。実機の Go2 は本体の中の Unitree のソフトが歩かせますが、Gazebo では別のオープンソースの制御（unitree_guide controller）が歩かせます。窓口（トピック・`api_id`・`error_code`）は同じでも、歩き方・揺れ・止まるまでに進む距離・回る速さは違います。障害物も、実機では Go2 本体が判断し、Gazebo では PC が LiDAR の点群で判断します。Gazebo で確かめられるのは、追尾の指令の流れと、LiDAR で箱をよけることです。実機では [real_robot.md](real_robot.md) の手順で、立つ・止まるから確かめてください。

@@ -40,7 +40,7 @@ controller の状態の番号・切り替え・速度の倍率は docs/reference
   立っているつもりで転んだら error_code を 1001（伏せ扱い）にし、速度を 0 にする。起き上がらせはしない。
 
 物（box_1・chair_1）の部品も持つ：logical camera が見た model を世界（= odom）の位置に直し（compose）、
-名前で絞り（object_label）、画面のボタンで置いた箱の点を除いて（drop_box_points、BoxWorld.sizing_boxes）
+名前で絞り（object_label）、/sim/obstacles で置いた箱の点を除いて（drop_box_points、BoxWorld.sizing_boxes）
 胴が止まっている間（StillGate）の LiDAR の点で底面の大きさを測り（footprint_size）、覚えておく（ObjectMemory）。
 /go2/objects の形は voice_ltl/objects.py。
 """
@@ -103,7 +103,7 @@ MAX_REPORT_AGE_S = 60.0   # Log.stamp が受けた時刻からこれより離れ
 MASK_NOTE_S = 1.0  # 立ち・歩きの error_code をこの秒数より長く控えたら、ノートに書く（普通に立つときは 0.1 秒）
 _SWITCH = re.compile(r"Switched from (.+?) to (.+)")   # UnitreeGuideController::update の RCLCPP_INFO
 
-# ---- 実機の窓口から見た時間（設計書 §9.1 の表。now の時計） ----
+# ---- 実機の窓口から見た時間（now の時計） ----
 STAND_S = 2.0      # StandUp・StandDown・Sit・RiseSit が終わるまで
 BALANCE_S = 0.5
 GESTURE_S = 3.0
@@ -124,7 +124,7 @@ W_Z_MAX = 0.5    # rx = 1 で右回りに 0.5 rad/s
 
 # ---- 待たせた速度の上げ方（R22 の後） ----
 # controller が歩くに入ると速度は 0。待たせた Move の速度は、歩いてよくなった時刻（_walk_from）から、
-# 前後・左右 0.6 m/s²・旋回 1.0 rad/s²（GridExecutor の GRID_EXEC_CONFIG.acc と同じ）で上げる。
+# 前後・左右 0.6 m/s²・旋回 1.0 rad/s² で上げる。
 # シミュレーションの時間で数える。Task I：一度に入れていたとき、旋回が 0 から 0.5 rad/s（rx −1.00）に跳び
 # （FL1〜FL3・FN1 の橋渡しのログ）、FL3 は立って最初の旋回で転んだ。
 RELEASE_ACC = (0.6, 0.6, 1.0)   # (前後 x [m/s²], 左右 y [m/s²], 旋回 z [rad/s²])
@@ -147,7 +147,7 @@ SIZE_STILL_RATE = 0.1     # 胴の角速度（roll・pitch・yaw の軸ごと）
 SIZE_STILL_SPEED = 0.05   # 胴の速さがこれ以下 [m/s]
 SIZE_STILL_S = 0.3        # 止まってからこの秒数（シミュレーションの時間）たった後に撮った点群だけを使う
 SIZE_MIN = 0.1             # 測った大きさの下限 [m]（上限は objects.MAX_SIZE）
-SIZE_BOX_MARGIN = 0.05     # 画面のボタンで置いた箱の点を除くとき、箱をこれだけ広げる [m]
+SIZE_BOX_MARGIN = 0.05     # /sim/obstacles で置いた箱の点を除くとき、箱をこれだけ広げる [m]
 SIZE_BOX_GRACE_S = 2.0     # 箱を消すよう頼んでからこの秒数（実際の時間）は、まだ点群に写りうるので点を除き続ける
 OBJECT_SPAWN_Z = {"box": 0.25, "chair": 0.45}   # 出す高さ = model の原点の高さ [m]（箱は中心、椅子は座面の上）
 
@@ -577,7 +577,7 @@ class BridgeCore(ClassicWalkState):
     def _refresh_code(self, sim: float) -> None:
         """返す error_code を決める。知らせ有りで、確かめた controller の状態が脱力・伏せなのに窓口が立ち・歩き
         （1002・1013・1015）なら、それを返さない：伏せ・おすわりへ下りる途中ならその code、ほかは立つ前の code
-        （2026-11-11：窓口だけ 1013 になり、アプリは「立って」が終わったと思った）。MASK_NOTE_S より長く
+        （2026-11-11：窓口だけ 1013 になり、アプリは立ち終えたと思った）。MASK_NOTE_S より長く
         控えたらノートに書く。"""
         code = self._code
         lying = self._lying() if self._reports else None
@@ -797,7 +797,7 @@ def compose(parent_pos: Sequence[float], parent_quat: Tuple[float, float, float,
 
 def object_label(name: str) -> Optional[str]:
     """Gazebo の model の名前が物（box_<n>・chair_<n>、R21）なら "box" か "chair"。
-    ground_plane・robot・画面のボタンで置く sim_box_<n> などは None。"""
+    ground_plane・robot・/sim/obstacles で置く sim_box_<n> などは None。"""
     m = ID_RE.fullmatch(name) if isinstance(name, str) else None
     return m.group(1) if m else None
 
@@ -811,9 +811,9 @@ def lidar_points_world(points_lidar: np.ndarray, base_pos: Sequence[float],
 
 def drop_box_points(points_world: np.ndarray, boxes: Sequence[Box],
                     margin: float = SIZE_BOX_MARGIN) -> np.ndarray:
-    """世界の点（N×3）から、画面のボタンで置いた箱（向きは世界の軸、高さ BOX_HEIGHT。box_sdf と同じ）の中の点を除く。
+    """世界の点（N×3）から、/sim/obstacles で置いた箱（向きは世界の軸、高さ BOX_HEIGHT。box_sdf と同じ）の中の点を除く。
     箱は水平に margin、上に margin だけ広げる。footprint_size の前に使う：箱が物の近くにあると、その点で物の
-    大きさが膨らみ、set_size が大きい方を残すのでずっと戻らない（近い帯が無くなり「〜まで歩いて」が NO_PATH になる）。"""
+    大きさが膨らみ、set_size が大きい方を残すのでずっと戻らない。"""
     p = np.asarray(points_world, dtype=np.float64).reshape(-1, 3)
     keep = np.ones(len(p), dtype=bool)
     for b in boxes:
@@ -843,7 +843,7 @@ def object_sdf(obj_id: str, label: str) -> str:
     - chair：原点は座面の上（出す高さ 0.45 m）。座面 0.45 × 0.45、脚 4 本、背もたれは −x 側で 0.9 m まで。"""
     if label == "box":
         parts = (("box", (0.0, 0.0, 0.0), (0.5, 0.5, 0.5)),)
-        color = "0.65 0.48 0.28 1"    # 段ボールの色（ボタンで置く sim_box の橙と分ける）
+        color = "0.65 0.48 0.28 1"    # 段ボールの色（/sim/obstacles で置く sim_box の橙と分ける）
     elif label == "chair":
         parts = (("seat", (0.0, 0.0, -0.02), (0.45, 0.45, 0.04)),
                  ("leg_fl", (0.2, 0.2, -0.245), (0.04, 0.04, 0.41)),

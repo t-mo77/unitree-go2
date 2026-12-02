@@ -1,6 +1,5 @@
 """Gazebo の物（logical camera・box_1 と chair_1・/go2/objects）の、ROS を使わない部品（Task D）。"""
 
-import json
 import math
 import re
 import xml.etree.ElementTree as ET
@@ -13,21 +12,12 @@ from gazebo.bridge_core import (OBJECT_SPAWN_Z, SIZE_BOX_GRACE_S, SIZE_BOX_MARGI
                                 ObjectMemory, compose, drop_box_points, footprint_size,
                                 lidar_points_world, object_label, object_sdf, quat_to_matrix)
 from sim.sim_core import BOX_HEIGHT, Box
-from voice_ltl.grid import NEAR_MAX_DISTANCE, NEAR_MAX_MARGIN, NEAR_MIN_MARGIN
 from voice_ltl.objects import (CAMERA_FAR, CAMERA_HFOV, CAMERA_HZ, CAMERA_IN_BODY, CAMERA_NEAR,
                                DEFAULT_LAYOUT, DEFAULT_SIZE, parse)
 
 ROOT = Path(__file__).resolve().parent.parent
 XACRO = ROOT / "gazebo" / "go2_sensors.urdf.xacro"
 LAUNCH = ROOT / "gazebo" / "launch" / "go2_gazebo.launch.py"
-README = ROOT / "README.md"
-# README keeps the commands only; the details moved to these docs
-SIMULATION = ROOT / "docs" / "simulation.md"
-VOCABULARY = ROOT / "docs" / "vocabulary.md"
-UNKNOWNS = ROOT / "docs" / "unknowns.md"
-USER_DOCS = (README, ROOT / "docs" / "overview.md", ROOT / "docs" / "setup.md", SIMULATION, VOCABULARY,
-             ROOT / "docs" / "real_robot.md", UNKNOWNS)
-DESIGN = ROOT / "docs" / "superpowers" / "specs" / "2026-11-05-go2-objects-design.md"
 
 
 def quat_yaw(t):
@@ -102,7 +92,7 @@ def test_a_sim_box_beside_box_1_leaves_its_size_unchanged():
     m.set_size("box_1", footprint_size(box_1, 2.5, 1.5))
     assert m.objects()[0].size == pytest.approx((0.5, 0.5), abs=0.03)
     w = BoxWorld()
-    _, sim = w.place("front", x=3.0, y=0.3, yaw=math.pi / 2)   # 「前に箱を置く」: 0.1 m from box_1's side
+    _, sim = w.place("front", x=3.0, y=0.3, yaw=math.pi / 2)   # /sim/obstacles front: 0.1 m from box_1's side
     assert (sim.x, sim.y) == pytest.approx((3.0, 1.5))
     frame = np.vstack([box_1, side_points(sim.x, sim.y, sim.size, sim.size, top=BOX_HEIGHT)])
     assert footprint_size(frame, 2.5, 1.5)[0] > 1.0                # unfiltered, box_1 would grow for good
@@ -110,7 +100,7 @@ def test_a_sim_box_beside_box_1_leaves_its_size_unchanged():
     assert m.objects()[0].size == pytest.approx((0.5, 0.5), abs=0.03)
 
 
-def test_a_box_put_in_front_at_the_chair_keeps_its_near_band():   # Review Focus 4
+def test_a_box_put_in_front_at_the_chair_keeps_its_size():   # Review Focus 4
     chair = DEFAULT_LAYOUT[1]
     m = ObjectMemory()
     m.update([(chair.id, chair.label, chair.x, chair.y)], 10.0)
@@ -122,8 +112,7 @@ def test_a_box_put_in_front_at_the_chair_keeps_its_near_band():   # Review Focus
     before = m.objects()[0].size
     assert before == pytest.approx((0.45, 0.45), abs=0.03)
     w = BoxWorld()
-    # 「椅子まで歩いて」 ended in the near band (1.07-1.3 m, heading within 40°; the executor stops up to
-    # ~0.15 m off the cell centre, so up to 1.4 m), then 「前に箱を置く」
+    # the Go2 1.1-1.4 m from the chair, heading within 40°, then a box in front (/sim/obstacles front)
     for dist, yaw in ((1.4, 0.0), (1.1, 0.0), (1.2, math.radians(30)), (1.3, math.radians(-25))):
         _, sim = w.place("front", x=chair.x - dist, y=chair.y, yaw=yaw)
         frame = np.vstack([points, side_points(sim.x, sim.y, sim.size, sim.size, top=BOX_HEIGHT)])
@@ -131,9 +120,6 @@ def test_a_box_put_in_front_at_the_chair_keeps_its_near_band():   # Review Focus
         assert max(grown) > max(before) + 0.04, (dist, yaw)          # unfiltered, the chair would grow
         m.set_size(chair.id, footprint_size(drop_box_points(frame, w.sizing_boxes(11.0)), chair.x, chair.y))
         assert m.objects()[0].size == pytest.approx(before), (dist, yaw)
-    r = math.hypot(*m.objects()[0].size) / 2
-    # the near band stays open: the cells 0.5·√5 m (1.118 m) from the chair stay inside it (R4, ruling N1)
-    assert r + NEAR_MIN_MARGIN < 0.5 * math.sqrt(5) <= min(r + NEAR_MAX_MARGIN, NEAR_MAX_DISTANCE)
 
 
 def test_sim_boxes_stay_out_of_sizing_until_they_are_gone_from_the_cloud():
@@ -192,111 +178,6 @@ def test_xacro_mounts_the_logical_camera_like_the_real_front_camera():
 def test_launch_bridges_the_logical_camera():
     assert ('"/gazebo/logical_camera@ros_gz_interfaces/msg/LogicalCameraImage[gz.msgs.LogicalCameraImage"'
             in LAUNCH.read_text(encoding="utf-8"))
-
-
-def test_the_readme_echo_shows_the_whole_objects_message():
-    """README and docs/simulation.md: `ros2 topic echo` cuts strings at 128 characters unless --full-length is given
-    (Humble ros2topic/verb/echo.py). The default /go2/objects message is longer, so chair_1 would not show."""
-    from ros2topic.verb.echo import DEFAULT_TRUNCATE_LENGTH
-    from rosidl_runtime_py import message_to_yaml
-    from std_msgs.msg import String
-    m = ObjectMemory()
-    m.update([(o.id, o.label, o.x, o.y) for o in DEFAULT_LAYOUT], 1_762_400_000.123)   # before any LiDAR size
-    data = json.dumps(m.message(1_762_400_000.5))                     # as gazebo_bridge._publish_objects
-    assert len(data) > DEFAULT_TRUNCATE_LENGTH
-    assert "chair_1" not in message_to_yaml(String(data=data), truncate_length=DEFAULT_TRUNCATE_LENGTH)
-    assert "chair_1" in message_to_yaml(String(data=data), truncate_length=None)    # what --full-length prints
-    commands = [line.split() for doc in (README, SIMULATION) for line in doc.read_text(encoding="utf-8").splitlines()
-                if "ros2 topic echo" in line and "/go2/objects" in line]
-    assert commands
-    for words in commands:
-        assert "--full-length" in words or "-f" in words, " ".join(words)
-
-
-def test_the_docs_state_the_gazebo_lap_result():
-    """Design §2 is met in Gazebo since the controller patches 0003-0004 (image
-    go2-voice-ltl-gazebo:patch-0004, code a2fe140 unchanged), in two sets (docs/reference/
-    gazebo_objects_e2e.md, part 5 above parts 4, 3 and the conclusions). Set 1: lap 5/5, chair 3/3,
-    hello 1/1; its RTF (0.87) and L1-L3 were on battery in Low Power Mode, AC from 07:08:34 in L4.
-    Set 2, all on AC (RTF 0.99): lap 4/5 (L2-L5 in a row; L1 fell right after two Gazebo stalls),
-    chair 3/3, hello 1/1. Laps 9/10, 371 lap steps with 1 fall against C2's 336 with 6. The docs
-    say the fall and its likely cause (the gait clock counts wall time), not "5 of 5". Patch 0005
-    (part 6, image go2-voice-ltl-gazebo:patch-0005) counts the gait in simulation time: laps with
-    Gazebo paused on purpose went 0/3 on patch-0004 and 3/3 on patch-0005; its acceptance set (on
-    battery, RTF 0.89) was lap 5/5, chair 3/3, hello 1/1, with larger walk-start tilts in the chair
-    runs left unexplained. Before the patches the lap passed 2 of 5 (part 4). docs/vocabulary.md and docs/unknowns.md
-    (README sections 4 and 8 before the README kept only the commands) and design §2 and §12 say so, name what is
-    still unchecked, and the user docs do not read as if the grid executor were checked on the real robot."""
-    readme = "\n".join(doc.read_text(encoding="utf-8") for doc in USER_DOCS)
-    assert "偽の Go2 と Gazebo でしか確かめていません" not in readme
-    assert "確かめた範囲では転んでいません。" not in readme.replace("物を使わない指示で確かめた範囲では", "")
-    vocabulary = VOCABULARY.read_text(encoding="utf-8")
-    objects = vocabulary[vocabulary.index("### 物を使う指示（箱と椅子）"):vocabulary.index("## 単語帳と状態遷移図の足し方")]
-    lap_row = next(line for line in objects.splitlines() if line.startswith("| 箱の周りを一周して |"))
-    assert "controller のパッチ" in lap_row and "10 回のうち 9 回" in lap_row and "[わかっていないこと](unknowns.md)" in lap_row
-    assert "5 回のうち 5 回" not in lap_row and "Gazebo が止まった後に転んだ" in lap_row
-    assert "まだ毎回は通らない" not in lap_row
-    assert "0005 の後は 5 回とも通った" in lap_row and "わざと止めながらでも 3 回とも" in lap_row
-    assert "Gazebo でも、controller のパッチ（0003・0004）の後に、設計書（物）§2 の合格の条件を満たしました" in objects
-    assert "§2 の合格の条件をまだ満たしていません" not in objects
-    assert "0005 を足した後の組でも満たしました（一周 5/5・椅子 3/3・挨拶つき 1/1。[わかっていないこと](unknowns.md)）" in objects
-    near_row = next(line for line in objects.splitlines() if line.startswith("| `near_<id>` |"))
-    assert "1.3 m" in near_row and "1.4 m" not in near_row
-    unknown = UNKNOWNS.read_text(encoding="utf-8")
-    gazebo = unknown[unknown.index("- **Gazebo での物を使う指示"):unknown.index("- **物を使う指示の実機での動き")]
-    for words in ("満たしました", "一周 5/5", "一周 4/5", "RTF 0.99", "椅子 3/3", "低電力モード", "patch-0004",
-                  "L4 の途中から電源", "静かな Mac", "371 回、転んだのは 1 回", "336 回で 6 回", "5 回のうち 2 回",
-                  "2 回続けて止まった", "31 回のうち 1 回", "unitree_guide", "gazebo_objects_e2e.md", "第 5 部",
-                  "椅子まで 1.28 m", "patch-0005", "第 6 部", "3 回とも止まりの直後に転び", "0005 は 3 回とも一周",
-                  "一周 5/5（一周の動作 192 回で転び 0）", "RTF 0.89", "確かめていません", "0005 の組は電源につないで流していません"):
-        assert words in gazebo, words
-    assert "シミュレーションの時間で数えるパッチは、まだ作っていません" not in gazebo
-    assert "ただし Mac が低電力モードのときに測りました" not in gazebo           # only R1 and L1-L3 were
-    assert "GO2_GAZEBO_IMAGE=go2-voice-ltl-gazebo:patch-0002" in readme and "GO2_GAZEBO_IMAGE=go2-voice-ltl-gazebo:dev" not in readme
-    design = DESIGN.read_text(encoding="utf-8")
-    goal = design[design.index("## 2. ゴール"):design.index("## 3. やらないこと")]
-    assert "**Gazebo での状態（2026-11-11、§12）：満たした。**" in goal and "patch-0004" in goal
-    assert "一周 4/5" in goal and "10 回のうち 1 回" in goal
-    assert "patch-0005" in goal and "3/3（0005 の前は 0/3）" in goal and "RTF 0.89" in goal
-    results = design[design.index("**確かめた結果**"):]
-    for words in ("§2 の合格の条件は、Gazebo で満たした", "一周 5/5", "一周 4/5", "一周は 2 組で 9/10", "椅子まで 3/3",
-                  "低電力モード", "patch-0004", "07:08:34", "RTF 0.99", "動作 371 回で転び 1", "一周 2/5", "25 回", "終えたのは 1 回", "10 回のうち 7 回合格", "unitree_guide",
-                  "決めたこと（利用者の判断、C4）"):
-        assert words in results, words
-    assert "Gazebo ではまだ満たせていない" not in results
-    assert "**0005 の後も §2 を満たした（第 6 部、C5）。**" in results and "0004 が 0/3、0005 が 3/3" in results
-    assert "最大 0.117" in results and "確かめていない" in results
-    assert "シミュレーションの時間で数えるパッチは作っていない" not in results
-    assert "**C5 歩き方の周期をシミュレーションの時間で数える（2026-11-11、利用者の判断）：**" in design
-    assert "まだ決めていないこと（利用者の判断を待つ）" not in results
-    assert "min(物の半径 + 1.5 m, 1.3 m)" in design and "min(物の半径 + 1.5 m, 1.4 m)" not in design
-    record = (ROOT / "docs" / "reference" / "gazebo_objects_e2e.md").read_text(encoding="utf-8")
-    assert (record.index("## 第 6 部") < record.index("## 第 5 部") < record.index("## 第 4 部")
-            < record.index("## 第 3 部") < record.index("## 結論"))
-    part6 = record[record.index("## 第 6 部"):record.index("## 第 5 部")]
-    for words in ("**0004 は一周 0/3、0005 は 3/3。**", "| R1 | 11:02:52 | — | — | RTF **0.89** | — |",
-                  "一周の動作（立つは数えない）は 192 回で転び 0", "0.333 → 0.516 m", "#### 歩き出しの傾き（椅子・挨拶つき）",
-                  "`lowpowermode` は 0", "0005 のせいかどうかは確かめていない", "1.131 m・23.5°", "id `39fd601dc2a3`",
-                  "GO2_GAZEBO_IMAGE=go2-voice-ltl-gazebo:patch-0004 docker compose --profile gazebo up", "`INVALID`"):
-        assert words in part6, words
-    part5 = record[record.index("## 第 5 部"):record.index("## 第 4 部")]
-    assert "§2 の合格の条件（一周 3 回・椅子 3 回、転ばない）を Gazebo で満たした。" in part5
-    assert "一周 5/5" in part5 and "低電力モード" in part5 and "RTF は R1 で 1 回だけ測った（0.87" in part5
-    assert "07:08:34" in part5 and "loadavg は、回の前と走っている間（30 秒ごと）で 3.9〜23" in part5
-    assert "### 電源での 2 組目（2026-11-11 08:03〜08:22）" in part5 and "#### L1 の転び方" in part5
-    assert "| **9/10**（どちらの組も 3 回以上続けて転ばない） |" in part5 and "371 / 1" in part5
-    assert "| R1 | 08:03:44 | — | — | RTF **0.99** | — |" in part5
-    assert "測る間はつながらなかった" not in record and "loadavg は 5〜9" not in part5
-    assert "一周の動作（立つは数えない）192 回で転び 0" in part5 and "336 回で 6 回転んだ" in part5
-    assert "roll −0.323" in part5 and "一時停止：前進" in part5 and "約 0.14 秒遅れ" in part5
-    assert "go2-voice-ltl-gazebo:patch-0002" in part5
-    assert "## 結論（第 1 部・第 2 部）" in record
-    summary = record[record.index("## まとめ：一周・椅子・RTF の全部"):record.index("## 気づいたこと")]
-    assert "第 4 部の `a2fe140`" in summary and "第 5 部の 1 組目、`go2-voice-ltl-gazebo:patch-0004`" in summary
-    assert "第 5 部の 2 組目、電源" in summary and "10 回で 9 回" in summary
-    assert "第 6 部の受け入れの組、`patch-0005`、バッテリー" in summary and "| 第 6 部、`patch-0005`" in summary
-    assert "**最後のコード（`a2fe140`）で一周 2/5・椅子 3/3・挨拶つき 0/1、操作画面の一周 1/3 とそこからの椅子まで 1/1。**" in record
-    assert "終わって 1 秒（`TAIL_S`）しか見ない" not in record                  # TAIL_S is 3 s since 6bf599c
 
 
 def test_the_gazebo_image_carries_the_controller_patches():

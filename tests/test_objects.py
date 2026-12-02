@@ -7,9 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from voice_ltl import grammar, objects
+from voice_ltl import objects
 from voice_ltl.objects import (
-    DEFAULT_LAYOUT, DEFAULT_SIZE, KEYWORDS, Obj, Scene, around_cw_prop, around_prop, describe,
+    DEFAULT_LAYOUT, DEFAULT_SIZE, Obj, Scene, around_cw_prop, around_prop, describe,
     edge_distance, format_message, formula_atoms, formula_object_props, label_in, msg_ambiguous,
     msg_not_found, msg_too_far, near_prop, parse, parse_rows, snapshot_rows, split_prop, where,
     winding_number, wrap_rad,
@@ -28,10 +28,6 @@ def test_prop_names_and_split():
 def test_formula_atoms():
     assert formula_atoms("F(near_chair_1 & X F hello) & G !last") == {"near_chair_1", "hello"}
     assert formula_object_props("F around_box_1 & F near_chair_1 & F hello") == {"around_box_1", "near_chair_1"}
-
-
-def test_keywords_are_the_grammar_keywords():
-    assert KEYWORDS == grammar.KEYWORDS
 
 
 def test_parse_keeps_only_valid_rows():
@@ -102,7 +98,7 @@ def test_where_is_relative_to_the_pose():
 
 @pytest.mark.parametrize("pose", [(float("nan"), 0.0, 0.0), (0.0, float("nan"), 0.0), (0.0, 0.0, float("nan")),
                                   (float("inf"), 0.0, 0.0), (0.0, float("-inf"), 0.0), (0.0, 0.0, float("inf"))])
-def test_where_without_a_finite_pose_is_none(pose):   # Session.snapshot() calls it at 5 Hz: never raises
+def test_where_without_a_finite_pose_is_none(pose):   # the voice page called it at 5 Hz: never raises
     box = DEFAULT_LAYOUT[0]
     assert where(box, pose) is None
     assert describe(box, pose) == "box_1（箱）"

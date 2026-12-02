@@ -1,5 +1,7 @@
 # Gazebo での物の確認：箱の一周と椅子まで（Task I）
 
+> この記録は、声のページ（ブランチ `backup/main-with-voice-page`）で測ったものです。controller のパッチ 0003〜0005 の根拠として残しています（`docker/Dockerfile.gazebo`・`docker/patches/`）。文中のドキュメントや道具（設計書、`run_formula`、`objects_check.py` など）の多くは、main にはありません。
+
 設計書 `docs/superpowers/specs/2026-11-05-go2-objects-design.md` の §2 の合格の条件を Gazebo で測り、操作画面を本物の Claude で動かした記録。6 つに分かれる：
 
 - **第 1 部**（計画の Task I の手順 4〜6）：`objects/i` のフォルダで、LLM を通さずに、物の一覧・RTF・箱の一周・椅子までを測った。実行器と橋渡しを調整したのもここ。

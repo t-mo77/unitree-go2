@@ -1,15 +1,18 @@
 """実機の LiDAR を確かめる道具（docs/real_robot.md）。
 
-RosLink で /utlidar/cloud（と /sportmodestate）を受け、アプリと同じ判定（Sensing）の
+RosLink で /utlidar/cloud（と /sportmodestate）を受け、追尾と同じ判定（Sensing）の
 前方・後方の「あり / なし / 途切れ」と一番近い距離を、0.5 秒ごとに 1 行ずつ出す。Ctrl+C で終わる。
 
 Go2 には何も送らない。RosLink は /api/sport/request の送り手を作るが、このツールは一度も送らず、
-終わるときも close(0) で StopMove を送らない。送り手が 1 つ見えるので、動かしている間は
-サーバー（voice_ltl.server）を起動しない（起動を断られる）。
+終わるときも close(0) で StopMove を送らない。送り手が 1 つ見えるので、追尾（voice_ltl.follow）と
+同時には動かさない（後から起動したほうが断られる）。
 
-使い方（Go2 と有線でつないだ Linux PC で。サーバーを起動する前に）:
-    docker compose -f compose.robot.yaml run --rm --no-deps app python3 -m voice_ltl.sensor_check
-取り付けの値を試すとき（合ったら nl_control/go2_nl_control/perception.py の既定値に書く）:
+使い方（Go2 と有線でつないだ Linux PC で。追尾を起動する前に）:
+    bash scripts/run_local.sh sensors
+    （Go2 の取り付け GO2_LIDAR_PROFILE=go2 と、点群を受ける GO2_OBSTACLE_AUTHORITY=pc で流す）
+PC に ROS 2 が無いときは Docker で（compose.robot.yaml。実機ではまだ確かめていない）:
+    docker compose -f compose.robot.yaml run --rm --no-deps -e GO2_OBSTACLE_AUTHORITY=pc follow python3 -m voice_ltl.sensor_check
+取り付けの値を試すとき（合ったら voice_ltl/perception_config.py の go2 の値に書く。追尾もそれを使う）:
     ... python3 -m voice_ltl.sensor_check --lidar-x 0.29 --lidar-z -0.05 --lidar-pitch 2.88
 """
 
@@ -27,7 +30,7 @@ from voice_ltl.sensing import Reading
 PERIOD_S = 0.5   # 1 行を出す間隔 [s]
 SPIN_S = 0.05    # 受信を処理する間隔 [s]
 
-# 画面（static/app.js の SENSE_JA）と同じ言葉
+# 前方・後方の判定の言葉
 SENSE_JA = {CLEAR: "なし", BLOCKED: "あり", SENSOR_LOST: "途切れ"}
 
 _print = functools.partial(print, flush=True)
@@ -56,7 +59,7 @@ def header(cfg: PerceptionConfig) -> list[str]:
 
 
 def config_from_args(argv: Optional[Iterable[str]] = None) -> PerceptionConfig:
-    """既定は PerceptionConfig()（サーバーと同じ）。取り付けの 3 つだけ変えて試せる。"""
+    """既定は perception_config()（追尾と同じ。GO2_LIDAR_PROFILE=go2 なら Go2 の取り付け）。取り付けの 3 つだけ変えて試せる。"""
     from voice_ltl.perception_config import perception_config
     base = perception_config()
     p = argparse.ArgumentParser(prog="python3 -m voice_ltl.sensor_check",
@@ -97,7 +100,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     from voice_ltl.ros_link import RosLink   # rclpy は道具を動かすときだけ読み込む
     try:
         link = RosLink(cfg, node_name="go2_sensor_check")
-    except RuntimeError as exc:   # 同じコンテナでサーバーなどが動いている
+    except RuntimeError as exc:   # 同じ PC（コンテナ）で追尾などが動いている
         _print(exc)
         return 1
     for line in header(cfg):
