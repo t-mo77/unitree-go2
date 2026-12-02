@@ -100,3 +100,54 @@ def test_camera_endpoint():
     assert response.headers["cache-control"] == "no-store"
     cam.latest.return_value = None
     assert client.get("/api/camera").status_code == 204
+
+
+# ---------------- 見守り用：決まった画像を返す偽のカメラ ----------------
+
+def test_placeholder_images_are_three_pngs():
+    imgs = camera.placeholder_images()
+    assert tuple(imgs) == camera.PLACEHOLDER_NAMES
+    for ctype, data in imgs.values():
+        assert ctype == "image/png" and data[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_placeholder_images_are_320x240_and_differ():
+    pixels = {name: decode_png(data) for name, (_, data) in camera.placeholder_images().items()}
+    for arr in pixels.values():
+        assert arr.shape[:2] == (240, 320)
+    a, b, c = (pixels[n] for n in camera.PLACEHOLDER_NAMES)
+    assert not np.array_equal(a, b) and not np.array_equal(a, c) and not np.array_equal(b, c)
+
+
+@pytest.mark.parametrize("name,expect", [
+    ("a.png", "image/png"), ("a.PNG", "image/png"), ("a.jpg", "image/jpeg"),
+    ("a.JPEG", "image/jpeg"), ("a.txt", None), ("a", None),
+])
+def test_image_content_type(name, expect):
+    from pathlib import Path
+    assert camera.image_content_type(Path(name)) == expect
+
+
+def test_load_still_images_reads_jpeg_and_png(tmp_path):
+    (tmp_path / "fallen_kitchen.JPG").write_bytes(b"\xff\xd8jpeg")
+    (tmp_path / "note.txt").write_text("x")
+    assert camera.load_still_images(tmp_path) == {"fallen_kitchen": ("image/jpeg", b"\xff\xd8jpeg")}
+    assert camera.load_still_images(tmp_path / "missing") == {}
+
+
+def test_still_camera_select_and_latest(monkeypatch):
+    cam = camera.StillCamera({"a": ("image/png", b"A"), "b": ("image/jpeg", b"B")}, "a")
+    monkeypatch.setattr(camera.time, "monotonic", lambda: 12.5)
+    assert cam.latest() == (12.5, "image/png", b"A")
+    assert cam.names() == ["a", "b"]
+    cam.select("b")
+    assert cam.current() == "b" and cam.latest()[1:] == ("image/jpeg", b"B")
+    with pytest.raises(KeyError):
+        cam.select("zzz")
+    assert cam.current() == "b"
+    cam.close()
+
+
+def test_still_camera_unknown_start_name():
+    with pytest.raises(KeyError):
+        camera.StillCamera({"a": ("image/png", b"A")}, "b")
