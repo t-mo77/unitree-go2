@@ -6,11 +6,16 @@ let currentSocket = null;
 let simulating = false;
 let standing = false;
 let stopping = false;
+// 最後に開始ボタンが押せなかった時刻（押せるようになった時刻）か、止めた時刻（performance.now()）。
+// 「来て」は、言い始めてから答えが来るまでずっと開始ボタンが押せて、止めてもいないときだけ始める。
+let startBlockedAt = -Infinity;
 
 function updateButtons() {
+  const wasDisabled = startButton.disabled;
   startButton.disabled = standing || stopping || currentSocket !== null;
   standButton.disabled = startButton.disabled;
   stopButton.disabled = stopping;
+  if (wasDisabled || startButton.disabled) startBlockedAt = performance.now();
 }
 
 async function loadConfig() {
@@ -82,6 +87,7 @@ function startFollowing() {
 
 // 停止ボタンと「止まって」（声の操作）の中身
 async function stopFollowing() {
+  startBlockedAt = performance.now();
   const socket = currentSocket;
   currentSocket = null;
   stopping = true;
@@ -103,13 +109,16 @@ async function stopFollowing() {
 startButton.addEventListener("click", () => startFollowing());
 stopButton.addEventListener("click", () => stopFollowing());
 
-window.addEventListener("pagehide", () => currentSocket?.close());
+window.addEventListener("pagehide", () => {
+  startBlockedAt = performance.now();
+  currentSocket?.close();
+});
 
 // 声の操作（「来て」「止まって」）：ページを開いたらすぐマイクを聞く（スイッチは無い）。声の区切りの
 // 切り出しと WAV は follow_voice.js（FollowVoice）、文字にして言葉を決めるのは PC（POST /api/voice）。
 // 「止まって」は PC がその場で止め、ページも停止ボタンと同じことをする。「来て」は開始ボタンが
-// 押せるときだけ、開始ボタンと同じことをする。声の失敗はこの欄に出すだけで、追尾のボタンは
-// そのまま使える。
+// 押せるときだけ、開始ボタンと同じことをする（言い始めてから答えが来るまでに止めたか、開始ボタンが
+// 押せない間があったら始めない）。声の失敗はこの欄に出すだけで、追尾のボタンはそのまま使える。
 const voiceArea = document.getElementById("voice-area");
 const voiceStatus = document.getElementById("voice-status");
 const voiceHeard = document.getElementById("voice-heard");
@@ -175,14 +184,19 @@ async function startListening() {
     showVoiceStatus(`マイクが使えません：${microphoneProblem(error)}`, "error");
     return;
   }
+  let context = null;
   try {
-    const context = new AudioContext();
+    context = new AudioContext();
     await context.audioWorklet.addModule("/static/follow_voice_worklet.js");
     const capture = new AudioWorkletNode(context, "follow-voice-capture",
                                          { numberOfInputs: 1, numberOfOutputs: 0 });
+    const rate = context.sampleRate;
     const segmenter = new FollowVoice.VoiceSegmenter({
-      sampleRate: context.sampleRate,
-      onSegment: (samples) => queueVoice({ samples, rate: context.sampleRate, endedAt: performance.now() }),
+      sampleRate: rate,
+      onSegment: (samples) => {
+        const endedAt = performance.now();
+        queueVoice({ samples, rate, endedAt, startedAt: endedAt - samples.length / rate * 1000 });
+      },
     });
     capture.port.onmessage = (event) => segmenter.push(event.data);
     context.createMediaStreamSource(stream).connect(capture);
@@ -203,6 +217,7 @@ async function startListening() {
     });
   } catch (error) {
     for (const track of stream.getTracks()) track.stop();
+    context?.close().catch(() => {});
     showVoiceStatus(`マイクが使えません：音の処理を始められません（${error?.message || error}）`, "error");
   }
 }
@@ -216,7 +231,7 @@ function queueVoice(segment) {
   sendVoice(segment);
 }
 
-async function sendVoice({ samples, rate, endedAt }) {
+async function sendVoice({ samples, rate, endedAt, startedAt }) {
   voiceSending = true;
   voiceHeard.textContent = "聞き取った声を確かめています…";
   try {
@@ -224,7 +239,7 @@ async function sendVoice({ samples, rate, endedAt }) {
     const body = FollowVoice.encodeWav(FollowVoice.downsample(samples, rate, target), target);
     const response = await fetch("/api/voice", { method: "POST", headers: { "Content-Type": "audio/wav" }, body });
     const result = await response.json().catch(() => ({}));
-    if (response.ok) actOnVoice(result, performance.now() - endedAt);
+    if (response.ok) actOnVoice(result, performance.now() - endedAt, startBlockedAt >= startedAt);
     else voiceHeard.textContent = `声を確かめられませんでした（${result.message ?? response.status}）`;
   } catch {
     voiceHeard.textContent = "声を PC に送れませんでした";
@@ -236,16 +251,20 @@ async function sendVoice({ samples, rate, endedAt }) {
   }
 }
 
-function actOnVoice(result, ageMs) {
+// blockedSince：言い始めてから今までに、止めたか開始ボタンが押せない間があったか
+function actOnVoice(result, ageMs, blockedSince) {
   const heard = result.text ? `「${result.text}」` : "（言葉なし）";
   let did = result.message ?? "反応する言葉ではありませんでした";
-  switch (FollowVoice.voiceAction(result.command, !startButton.disabled, ageMs)) {
+  switch (FollowVoice.voiceAction(result.command, !startButton.disabled, ageMs, blockedSince)) {
     case "stop":   // PC はもう止めている。ページも停止ボタンと同じことをする
       stopFollowing();
       break;
-    case "start":
-      did = "追尾を開始します";
+    case "start":   // 伏せているときは PC が断り、その文が上の状態の欄に出る
+      did = "追尾の開始を指示しました";
       startFollowing();
+      break;
+    case "blocked":
+      did = "言っている間か答えを待つ間に、止めたか追尾中・立ち上がり中だったので、追尾は始めませんでした";
       break;
     case "busy": {   // 5 秒だけ出し、前の表示に戻す
       did = "追尾は始めませんでした";

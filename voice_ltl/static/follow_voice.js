@@ -186,12 +186,16 @@
   }
 
   /** PC の答えの command から、ページがすること："stop"（停止ボタンと同じ）・"start"（開始ボタン
-      と同じ）・"busy"（開始ボタンが押せない：追尾中・立ち上がり中・止めている間）・"late"（「来て」
-      の答えが遅すぎた）・"none"。canStart は開始ボタンが押せるか、ageMs は言い終わりからの時間。 */
-  function voiceAction(command, canStart, ageMs = 0) {
+      と同じ）・"busy"（開始ボタンが押せない：追尾中・立ち上がり中・止めている間）・"blocked"（言い
+      始めてから答えが来るまでに、止めたか、開始ボタンが押せない間があった）・"late"（「来て」の答えが
+      遅すぎた）・"none"。canStart は開始ボタンがいま押せるか、ageMs は言い終わりからの時間、
+      blockedSince は言い始めてから今までに止めたか開始ボタンが押せない間があったか。追尾中や
+      立ち上がり中に言った「来て」が、止めたあとや立ち終わったあとに届いても始めない。 */
+  function voiceAction(command, canStart, ageMs = 0, blockedSince = false) {
     if (command === "stop") return "stop";
     if (command !== "come") return "none";
     if (!canStart) return "busy";
+    if (blockedSince) return "blocked";
     return ageMs > COME_MAX_AGE_MS ? "late" : "start";
   }
 

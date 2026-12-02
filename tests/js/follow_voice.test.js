@@ -168,3 +168,14 @@ test("a come heard too late does not start", () => {
   assert.equal(voiceAction("come", true, COME_MAX_AGE_MS + 1), "late");
   assert.equal(voiceAction("stop", true, COME_MAX_AGE_MS + 1), "stop");   // 止めるのは遅くても止める
 });
+
+test("a come said before a stop does not start, even when its answer comes after", () => {
+  // 言い始めてから答えが来るまでに止めた（停止ボタン・「止まって」・ページを閉じた）か、開始ボタンが
+  // 押せない間（追尾中・立ち上がり中）があった → いまは押せても始めない
+  assert.equal(voiceAction("come", true, 1500, true), "blocked");
+  assert.equal(voiceAction("come", false, 1500, true), "busy");
+  assert.equal(voiceAction("come", true, COME_MAX_AGE_MS + 1, true), "blocked");
+  assert.equal(voiceAction("stop", true, 1500, true), "stop");               // 止めるのはいつでも止める
+  assert.equal(voiceAction("come", true, 1500, false), "start");
+  assert.equal(voiceAction("come", true, 1500), "start");                    // 既定は「何もなかった」
+});
