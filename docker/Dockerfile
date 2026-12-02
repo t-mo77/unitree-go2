@@ -1,5 +1,6 @@
 # Shared image for `follow` (the UWB tracking page) and `sim` (fake Go2): go2-voice-ltl:dev
-# (the name is kept so the commands and the older images keep working)
+# (the tag name is kept so the commands keep working; rebuilding it here drops the voice page's tools,
+# so the branch backup/main-with-voice-page needs its own `docker compose build`)
 # Ubuntu 22.04 + ROS 2 Humble, like the PC Unitree recommends for a real Go2.
 # Builds on arm64 (Apple Silicon Mac) and x86_64 (Linux PC).
 FROM ros:humble-ros-base-jammy

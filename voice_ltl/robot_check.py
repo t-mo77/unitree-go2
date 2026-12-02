@@ -170,8 +170,8 @@ def check_topics(seconds: float, n_state: int, n_cloud: int, error_code: Optiona
         state = state_from_error_code(error_code)
         text = f"error_code {error_code}（{POSTURE_JA[state]}）"
         if state == UNKNOWN:
-            out.append(Check(WARN, f"{text}。追尾のページは、伏せと Standing Lock（1002）からだけ立たせます。"
-                                   "リモコンで伏せさせてから、もう一度見ます（docs/real_robot.md の error_code の表）"))
+            out.append(Check(WARN, f"{text}。追尾のページの「Go2 を立たせる」は、伏せと Standing Lock（1002）から立たせられます。"
+                                   "それ以外の姿勢なら、リモコンで伏せさせてから、もう一度見ます（docs/real_robot.md の error_code の表）"))
         else:
             out.append(Check(OK, text))
     if n_cloud:

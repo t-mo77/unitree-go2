@@ -5,7 +5,7 @@
 # Ubuntu 24.04 + ROS 2 Jazzy + Gazebo Harmonic + legubiao/quadruped_ros2_control
 # (unitree_guide controller, Go2 model, gz_quadruped_playground with a LiDAR).
 # Gazebo Classic 11 has no arm64 build for Ubuntu 22.04, so only this container moves to
-# Jazzy + Harmonic (both have arm64 packages). The app container stays on Humble and talks
+# Jazzy + Harmonic (both have arm64 packages). The follow and sim containers stay on Humble and talk
 # to this one over DDS (CycloneDDS) with the same unitree_go / unitree_api messages.
 # Gazebo's screen runs on a virtual display (Xvfb :1) and is seen in the browser through
 # noVNC (http://localhost:6080/vnc.html). Docker on a Mac has no GPU, so OpenGL is

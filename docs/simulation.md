@@ -67,7 +67,7 @@ docker compose --profile gazebo down                     # 全部止める
 - 念のための別の方法：2 段に分けて起動することもできます。先に `docker compose --profile gazebo up -d gazebo` で Gazebo だけを起動し、Go2 と controller が用意できるまで 40 秒ほど待ってから、`SIM_KIND=gazebo docker compose --profile gazebo up -d follow` で追尾のページを起動します。
 - 追尾のページ：<http://localhost:8810>。使い方は偽の Go2 と同じです。
 - Gazebo の画面：<http://localhost:6080/vnc.html?autoconnect=1>（noVNC）。GPU が無いのでソフトウェアで描き、カクつきます。右下の % が実時間に対する速さ（real-time factor）です。この Mac では 0.68〜0.88 でした（`/clock` の進み ÷ 実際の時間。[gazebo_turn_fix.md](reference/gazebo_turn_fix.md)）。
-- 追尾のページの標準エラーに `serdata.cpp:384` のエラーが出続けますが、データは届いています（Humble と Jazzy で、ノードの名前を伝える型が違うため）。
+- 追尾のページが Gazebo を見つけるときに、標準エラーに `serdata.cpp:384` のエラーが出ますが、データは届いています（Humble と Jazzy で、ノードの名前を伝える型が違うため）。
 - `SIM_KIND=gazebo` は、Go2 を待つ秒数の既定を 90 秒にするだけです。動かし方は偽の Go2 と同じです。
 - 起動するときに `GO2_SIM_CAMERA=1` を付けると、Go2 の前のカメラ（480×270・5 Hz）が付き、追尾のページに映像が出ます（例：`GO2_SIM_CAMERA=1 SIM_KIND=gazebo docker compose --profile gazebo up -d`）。描画の分だけシミュレーションが遅くなります（手元の Mac で RTF 0.78 → 0.6 程度）。
 

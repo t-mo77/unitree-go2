@@ -214,7 +214,7 @@ docker compose run --rm --no-deps follow python3 -m pytest -q -m "not slow" test
 `voice_ltl/stt.py`（faster-whisper の書き起こし）は残しています。これから追尾のページに入れる「来て」「止まって」の声の指示に使います。
 今の追尾のページは、まだ声を使いません。
 
-- モデルの大きさは `env.txt` の `WHISPER_MODEL` です（既定は `small`）。
+- モデルの大きさは `env.txt` の `WHISPER_MODEL` で決めます（既定は `small`）。読むのは声の指示を入れてからです。今はテストだけが読みます。
 - Docker では、モデルを Docker のボリューム `hf-cache` に置きます。
 - Linux PC（Docker なし）では、`../.models/whisper` があれば、そのモデルを使います。既定で CPU を使うので（`WHISPER_DEVICE=cpu`）、CUDA 12 を入れる必要はありません。
 

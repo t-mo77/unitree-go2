@@ -48,7 +48,7 @@ class ActionSpec:
 # 歩ける姿勢でだけできるジェスチャー
 _G = {STANDING: STANDING}
 CLASSIC_WAIT_S = 2.0   # ClassicWalk を送ってから次まで待つ秒数（切り替えの知らせは無い）
-TO_CLASSIC = ((CLASSIC_WALK, CLASSIC_WAIT_S),)   # 立ったら ClassicWalk に入れる（声と追従のページで共通）
+TO_CLASSIC = ((CLASSIC_WALK, CLASSIC_WAIT_S),)   # 立ったら ClassicWalk に入れる（追尾のページの「立つ」が使う）
 
 ACTIONS: Dict[str, ActionSpec] = {
     "stand": ActionSpec(

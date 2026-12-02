@@ -437,7 +437,7 @@ def test_boxes_follow_heading_and_collision():
     assert w.clear() == [name] and w.world(1.0, 3.0) == {"boxes": [], "collided": False}
 
 
-# ---- controller の状態の切り替え（2026-11-11：「立って」が終わったのに伏せたまま） ----
+# ---- controller の状態の切り替え（2026-11-11：「Go2 を立たせる」の後も伏せたまま） ----
 CYCLE = 0.005                                   # controller の 1 周期（シミュレーションの時間）
 _FSM = {PASSIVE: {2: FIXED_DOWN},               # 各状態の checkChange（unitree_guide controller）
         FIXED_DOWN: {1: PASSIVE, 2: FIXED_STAND},
