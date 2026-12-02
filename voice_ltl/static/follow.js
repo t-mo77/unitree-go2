@@ -125,8 +125,6 @@ const voiceHeard = document.getElementById("voice-heard");
 const VOICE_LISTENING = "聞いています";
 const VOICE_PRESS = "画面のどこかを押すと声の操作が始まります";
 const VOICE_BUSY = "いまは始められません（追尾中か、立ち上がり中です）";
-let voiceSending = false;
-let voiceWaiting = null;   // 送っている間に来た区切りの、最新の 1 つ
 let voiceBusyTimer = null;
 let voiceBusyBefore = null;   // 「いまは始められません」の前の [表示, 状態]
 let voiceResumeArmed = false;
@@ -222,17 +220,16 @@ async function startListening() {
   }
 }
 
-// 送るのは 1 つずつ。送っている間に来た区切りは、最新の 1 つだけ残して次に送る
+// 送るのは 1 つずつ。送っている間に来た区切りは、順に待たせて送る（3 つまで。それより来たら、待って
+// いる中のいちばん新しいものと入れ替える。先に言った「止まって」を、あとの物音で捨てない）
+let voiceQueue = null;
+
 function queueVoice(segment) {
-  if (voiceSending) {
-    voiceWaiting = segment;
-    return;
-  }
-  sendVoice(segment);
+  voiceQueue ??= new FollowVoice.VoiceQueue(sendVoice, 3);
+  voiceQueue.push(segment);
 }
 
 async function sendVoice({ samples, rate, endedAt, startedAt }) {
-  voiceSending = true;
   voiceHeard.textContent = "聞き取った声を確かめています…";
   try {
     const target = Math.min(16000, rate);
@@ -243,11 +240,6 @@ async function sendVoice({ samples, rate, endedAt, startedAt }) {
     else voiceHeard.textContent = `声を確かめられませんでした（${result.message ?? response.status}）`;
   } catch {
     voiceHeard.textContent = "声を PC に送れませんでした";
-  } finally {
-    voiceSending = false;
-    const next = voiceWaiting;
-    voiceWaiting = null;
-    if (next) sendVoice(next);
   }
 }
 

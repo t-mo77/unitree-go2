@@ -4,7 +4,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const {
-  VoiceSegmenter, downsample, encodeWav, voiceAction, COME_MAX_AGE_MS,
+  VoiceSegmenter, VoiceQueue, downsample, encodeWav, voiceAction, COME_MAX_AGE_MS,
 } = require("../../voice_ltl/static/follow_voice.js");
 
 const RATE = 48000;
@@ -83,11 +83,37 @@ test("a 0.1 s click is dropped", () => {
   assert.deepEqual(segments(join(quiet(1), voice(0.1), quiet(1.5))), []);
 });
 
-test("a short 来て is kept", () => {
-  // 「来て」の「き」は声にならないことが多く、大きいのは「て」の 0.12 s ほど（Kyoko の読み上げを
-  // Chromium の偽のマイクで聞かせて測った）。その前の小さい「き」も区切りに入る
-  const found = segments(join(quiet(1), voice(0.08, 0.01), quiet(0.04), voice(0.12), quiet(1.5)));
+// 20 ms ごとの RMS の並びから音を作る（塊ごとに、その RMS の hum）
+function shaped(levels) {
+  return join(...levels.map((level, i) => hum(0.02, level, 3 + i)));
+}
+
+// ふつうの速さの「来て」（say -v Kyoko "来て"）を Chrome の偽のマイクで聞かせ、自動の音量調整（AGC）が
+// 落ち着いたあとにページの区切りが受けた 20 ms ごとの RMS。小さい「き」（0.06 s、0.009〜0.010）、
+// ほぼ無音（0.06 s）、大きい「て」。測った「て」は 0.12 s（6 塊）だったが、塊の切れ目がずれると 0.10 s
+// （5 塊）になるので、最後の 0.0245 の塊を抜いて 0.10 s にしてある（0.1 s の物音と同じ長さ）
+const KITE = [0.0036, 0.0086, 0.0097, 0.0104, 0.0029, 0, 0.0025,
+              0.0364, 0.1108, 0.1233, 0.1127, 0.0708, 0.0021, 0.0011, 0.0004];
+
+test("a quick 来て is kept", () => {
+  // 大きい部分は物音と同じ 0.1 s でも、前の小さい「き」があるので話した長さは 0.22 s
+  const found = segments(join(quiet(1), shaped(KITE), quiet(1.5)));
   assert.equal(found.length, 1, `segments: ${found}`);
+});
+
+test("a quick 来て is kept with the frames cut anywhere", () => {
+  for (const shift of [0.005, 0.01, 0.015]) {
+    const found = segments(join(quiet(1 + shift), shaped(KITE), quiet(1.5)));
+    assert.equal(found.length, 1, `shift ${shift} s: ${found}`);
+  }
+});
+
+test("the small sounds around a voice do not lengthen the segment", () => {
+  // 小さい音（しきい値の半分を越える）は話した長さに入れるだけで、区切りの始めと終わりは変えない
+  const plain = segments(join(quiet(1), voice(0.8), quiet(1.5)));
+  const soft = segments(join(quiet(1), voice(0.8), hum(0.3, 0.01), quiet(1.5)));
+  assert.equal(soft.length, 1);
+  near(soft[0], plain[0], 0.001, "segment length");
 });
 
 test("segmenter cuts at the max length", () => {
@@ -185,4 +211,63 @@ test("a come said before a stop does not start, even when its answer comes after
   assert.equal(voiceAction("stop", true, 1500, true), "stop");               // 止めるのはいつでも止める
   assert.equal(voiceAction("come", true, 1500, false), "start");
   assert.equal(voiceAction("come", true, 1500), "start");                    // 既定は「何もなかった」
+});
+
+// 送るのを確かめるための VoiceQueue。send は送った区切りを覚え、done() で 1 つ目を送り終える
+function sender() {
+  const sent = [];
+  const pending = [];
+  const send = (segment) => new Promise((resolve, reject) => {
+    sent.push(segment);
+    pending.push({ resolve, reject });
+  });
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const done = async (error = null) => {
+    const next = pending.shift();
+    if (error) next.reject(error);
+    else next.resolve();
+    await settle();
+  };
+  return { sent, send, done, settle };
+}
+
+test("segments heard while one is sent wait and go in order", async () => {
+  const { sent, send, done } = sender();
+  const queue = new VoiceQueue(send);
+  queue.push("a");
+  queue.push("b");
+  queue.push("c");
+  assert.deepEqual(sent, ["a"]);   // 1 つずつ
+  await done();
+  assert.deepEqual(sent, ["a", "b"]);
+  await done();
+  await done();
+  assert.deepEqual(sent, ["a", "b", "c"]);
+  queue.push("d");                 // 空いたら、すぐ送る
+  assert.deepEqual(sent, ["a", "b", "c", "d"]);
+});
+
+test("a stop heard while sending is not dropped by later short sounds", async () => {
+  // 送っている間（small で約 1.5 s）に言った「止まって」のあとに、咳や「あっ」が続いても捨てない
+  const { sent, send, done } = sender();
+  const queue = new VoiceQueue(send, 3);
+  queue.push("来て");
+  queue.push("止まって");
+  queue.push("あっ");
+  queue.push("咳");
+  queue.push("拍手");   // 待てるのは 3 つまで。いちばん新しい「咳」と入れ替え、先に来たものは残す
+  for (let i = 0; i < 4; i++) await done();
+  assert.deepEqual(sent, ["来て", "止まって", "あっ", "拍手"]);
+});
+
+test("a failed send does not stop the queue", async () => {
+  const { sent, send, done } = sender();
+  const queue = new VoiceQueue(send);
+  queue.push("a");
+  queue.push("b");
+  await done(new Error("network"));
+  assert.deepEqual(sent, ["a", "b"]);
+  await done();
+  queue.push("c");
+  assert.deepEqual(sent, ["a", "b", "c"]);
 });
