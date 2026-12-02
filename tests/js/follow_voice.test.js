@@ -4,7 +4,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const {
-  VoiceSegmenter, VoiceQueue, downsample, encodeWav, voiceAction, COME_MAX_AGE_MS,
+  VoiceSegmenter, VoiceQueue, StartGate, downsample, encodeWav, voiceAction, COME_MAX_AGE_MS,
 } = require("../../voice_ltl/static/follow_voice.js");
 
 const RATE = 48000;
@@ -277,6 +277,89 @@ test("a come said before a stop does not start, even when its answer comes after
   assert.equal(voiceAction("stop", true, 1500, true), "stop");               // 止めるのはいつでも止める
   assert.equal(voiceAction("come", true, 1500, false), "start");
   assert.equal(voiceAction("come", true, 1500), "start");                    // 既定は「何もなかった」
+});
+
+// ページの StartGate：時計は手で進める（ms）。「来て」は 100〜900 ms に言い、答えはそのあとに来る
+function gate() {
+  const clock = { now: 0 };
+  return { clock, gate: new StartGate(() => clock.now) };
+}
+
+test("a come starts when the start button could be pressed all along", () => {
+  const { clock, gate: g } = gate();
+  clock.now = 50;
+  g.update(true);                 // 押せるまま（何度伝えても同じ）
+  clock.now = 1600;
+  g.update(true);
+  assert.equal(g.canStart, true);
+  assert.equal(g.action("come", 100, 900), "start");
+  assert.equal(g.action(null, 100, 900), "none");
+});
+
+test("a start button blocked before the come was said does not matter", () => {
+  const { clock, gate: g } = gate();
+  clock.now = 10;
+  g.update(false);                // 立ち上がり中
+  clock.now = 60;
+  g.update(true);                 // 立ち終わった（言い始めの前）
+  clock.now = 1600;
+  assert.equal(g.action("come", 100, 900), "start");
+});
+
+test("a come said while following does not start after a stop", () => {
+  const { clock, gate: g } = gate();
+  clock.now = 50;
+  g.update(false);                // 追尾中に「来て」と言う
+  clock.now = 1200;
+  g.stopped();                    // 停止ボタン
+  g.update(false);                // 止めている間
+  clock.now = 1500;
+  g.update(true);                 // 止め終わった
+  clock.now = 1600;
+  assert.equal(g.action("come", 100, 900), "blocked");
+});
+
+test("a come said before the stop button or a page hide does not start", () => {
+  const { clock, gate: g } = gate();
+  clock.now = 500;
+  g.stopped();                    // 言っている間に停止ボタン（開始ボタンは押せたまま）
+  clock.now = 1600;
+  assert.equal(g.action("come", 100, 900), "blocked");
+  clock.now = 2000;               // 次に言った「来て」は始める
+  assert.equal(g.action("come", 1700, 1900), "start");
+});
+
+test("a come said while the Go2 stands up does not start after it stood up", () => {
+  const { clock, gate: g } = gate();
+  clock.now = 200;
+  g.update(false);                // 「立たせる」を押した
+  clock.now = 700;
+  g.update(true);                 // 立った
+  clock.now = 1600;
+  assert.equal(g.action("come", 100, 900), "blocked");
+});
+
+test("a come is busy while the start button cannot be pressed, and late when its answer is slow", () => {
+  const { clock, gate: g } = gate();
+  clock.now = 1000;
+  g.update(false);
+  assert.equal(g.canStart, false);
+  clock.now = 1600;
+  assert.equal(g.action("come", 1100, 1500), "busy");
+  clock.now = 2000;
+  g.update(true);
+  clock.now = 2100 + COME_MAX_AGE_MS + 1;
+  assert.equal(g.action("come", 2100, 2100), "late");
+});
+
+test("a stop always stops, whatever the start button", () => {
+  const { clock, gate: g } = gate();
+  clock.now = 50;
+  g.update(false);
+  clock.now = 1600;
+  assert.equal(g.action("stop", 100, 900), "stop");
+  g.stopped();
+  assert.equal(g.action("stop", 100, 900), "stop");
 });
 
 // 送るのを確かめるための VoiceQueue。send は送った区切りを覚え、done() で 1 つ目を送り終える

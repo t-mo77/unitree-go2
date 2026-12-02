@@ -22,7 +22,10 @@
    - VoiceQueue：区切りを 1 つずつ PC に送る。送っている間に来た区切りは、順に待たせる（新しい
      3 つまで）。
    - downsample・encodeWav：区切りを 16 kHz・16 bit・mono の WAV にする（POST /api/voice）。
-   - voiceAction：PC の答え（command）から、ページがすることを決める。 */
+   - voiceAction：PC の答え（command）から、ページがすることを決める。
+   - StartGate：開始ボタンが押せるかと、最後に押せなかった時刻（か止めた時刻）を覚え、voiceAction に
+     渡す（「来て」は、言い始めてから答えが来るまでずっと開始ボタンが押せて、止めてもいないときだけ
+     始める）。 */
 (function (root, factory) {
   const api = factory();
   if (typeof module === "object" && module.exports) module.exports = api;
@@ -274,5 +277,33 @@
     return ageMs > COME_MAX_AGE_MS ? "late" : "start";
   }
 
-  return { VoiceSegmenter, VoiceQueue, downsample, encodeWav, voiceAction, COME_MAX_AGE_MS };
+  /** 開始ボタンが押せるか（canStart）と、最後に押せなかった時刻、または止めた時刻（blockedAt）を
+      覚える。ページは開始ボタンの押せる・押せないが変わりうるたびに update を、止めたとき（停止
+      ボタン・「止まって」・ページを閉じる）に stopped を呼ぶ。now は時刻 [ms]（ページでは
+      performance.now()）。 */
+  class StartGate {
+    constructor(now = () => performance.now()) {
+      this.now = now;
+      this.canStart = true;
+      this.blockedAt = -Infinity;
+    }
+
+    /** 開始ボタンがいま押せるか。押せない間と、押せるようになった時刻を blockedAt に残す。 */
+    update(canStart) {
+      if (!this.canStart || !canStart) this.blockedAt = this.now();
+      this.canStart = canStart;
+    }
+
+    stopped() {
+      this.blockedAt = this.now();
+    }
+
+    /** PC の答えの command から、ページがすること（voiceAction）。区切りは startedAt に始まり
+        endedAt に終わった（時刻は now と同じ ms）。 */
+    action(command, startedAt, endedAt) {
+      return voiceAction(command, this.canStart, this.now() - endedAt, this.blockedAt >= startedAt);
+    }
+  }
+
+  return { VoiceSegmenter, VoiceQueue, StartGate, downsample, encodeWav, voiceAction, COME_MAX_AGE_MS };
 }));

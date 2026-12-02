@@ -6,16 +6,15 @@ let currentSocket = null;
 let simulating = false;
 let standing = false;
 let stopping = false;
-// 最後に開始ボタンが押せなかった時刻（押せるようになった時刻）か、止めた時刻（performance.now()）。
+// 開始ボタンが押せるかと、最後に押せなかった時刻か止めた時刻（follow_voice.js の StartGate）。
 // 「来て」は、言い始めてから答えが来るまでずっと開始ボタンが押せて、止めてもいないときだけ始める。
-let startBlockedAt = -Infinity;
+const startGate = new FollowVoice.StartGate();
 
 function updateButtons() {
-  const wasDisabled = startButton.disabled;
   startButton.disabled = standing || stopping || currentSocket !== null;
   standButton.disabled = startButton.disabled;
   stopButton.disabled = stopping;
-  if (wasDisabled || startButton.disabled) startBlockedAt = performance.now();
+  startGate.update(!startButton.disabled);
 }
 
 async function loadConfig() {
@@ -87,7 +86,7 @@ function startFollowing() {
 
 // 停止ボタンと「止まって」（声の操作）の中身
 async function stopFollowing() {
-  startBlockedAt = performance.now();
+  startGate.stopped();
   const socket = currentSocket;
   currentSocket = null;
   stopping = true;
@@ -110,7 +109,7 @@ startButton.addEventListener("click", () => startFollowing());
 stopButton.addEventListener("click", () => stopFollowing());
 
 window.addEventListener("pagehide", () => {
-  startBlockedAt = performance.now();
+  startGate.stopped();
   currentSocket?.close();
 });
 
@@ -236,18 +235,18 @@ async function sendVoice({ samples, rate, endedAt, startedAt }) {
     const body = FollowVoice.encodeWav(FollowVoice.downsample(samples, rate, target), target);
     const response = await fetch("/api/voice", { method: "POST", headers: { "Content-Type": "audio/wav" }, body });
     const result = await response.json().catch(() => ({}));
-    if (response.ok) actOnVoice(result, performance.now() - endedAt, startBlockedAt >= startedAt);
+    if (response.ok) actOnVoice(result, startGate.action(result.command, startedAt, endedAt));
     else voiceHeard.textContent = `声を確かめられませんでした（${result.message ?? response.status}）`;
   } catch {
     voiceHeard.textContent = "声を PC に送れませんでした";
   }
 }
 
-// blockedSince：言い始めてから今までに、止めたか開始ボタンが押せない間があったか
-function actOnVoice(result, ageMs, blockedSince) {
+// action：startGate.action（FollowVoice.voiceAction）が決めた、ページがすること
+function actOnVoice(result, action) {
   const heard = result.text ? `「${result.text}」` : "（言葉なし）";
   let did = result.message ?? "反応する言葉ではありませんでした";
-  switch (FollowVoice.voiceAction(result.command, !startButton.disabled, ageMs, blockedSince)) {
+  switch (action) {
     case "stop":   // PC はもう止めている。ページも停止ボタンと同じことをする
       stopFollowing();
       break;
