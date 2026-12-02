@@ -708,3 +708,6 @@ details > summary:focus-visible { border-radius: 8px; }
   *, *::before, *::after { animation: none !important; transition: none !important; }
   .talk[data-state="recording"] .talk-ring { opacity: 0.5; transform: scale(1.15); }
 }
+
+/* 追尾ページ：聞き取りがオフのときの話すボタン */
+.talk-button[aria-pressed="false"] { background: var(--muted); box-shadow: none; }

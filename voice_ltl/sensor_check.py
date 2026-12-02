@@ -44,6 +44,7 @@ def format_line(r: Reading) -> str:
 
 
 def header(cfg: PerceptionConfig) -> list[str]:
+    reflection_note = ["左前の反射範囲を除いて表示します（診断用）。"] if cfg.ignore_left_front_reflection else []
     return [
         f"LiDAR の判定を {PERIOD_S} 秒ごとに 1 行出します。Go2 には何も送りません。Ctrl+C で終わります。",
         f"取り付け: lidar_x {cfg.lidar_x:.3f} m・lidar_z {cfg.lidar_z:.3f} m・"
@@ -52,11 +53,12 @@ def header(cfg: PerceptionConfig) -> list[str]:
         f"{cfg.resume_distance:.2f} m より遠いと「なし」に戻ります（その間は前の判定のまま）。",
         "Go2 はリモコンで立たせてから見てください。"
         "「途切れ」は /utlidar/cloud か /sportmodestate が 0.5 秒届いていないことです。",
+        *reflection_note,
     ]
 
 
 def config_from_args(argv: Optional[Iterable[str]] = None) -> PerceptionConfig:
-    """既定は PerceptionConfig()（サーバーと同じ）。取り付けの 3 つだけ変えて試せる。"""
+    """サーバーと同じ設定を基に、診断用の設定を適用する。"""
     from voice_ltl.perception_config import perception_config
     base = perception_config()
     p = argparse.ArgumentParser(prog="python3 -m voice_ltl.sensor_check",
@@ -65,8 +67,11 @@ def config_from_args(argv: Optional[Iterable[str]] = None) -> PerceptionConfig:
     p.add_argument("--lidar-z", type=float, default=base.lidar_z, help="高さのずれ [m]")
     p.add_argument("--lidar-pitch", type=float, default=base.lidar_pitch,
                    help="y 軸まわりの下向きの傾き [rad]")
+    p.add_argument("--ignore-left-front-reflection", action="store_true",
+                   help="今回の左前の誤検知と重なる点を除いて表示する（診断用）")
     a = p.parse_args(None if argv is None else list(argv))
-    return replace(base, lidar_x=a.lidar_x, lidar_z=a.lidar_z, lidar_pitch=a.lidar_pitch)
+    return replace(base, lidar_x=a.lidar_x, lidar_z=a.lidar_z, lidar_pitch=a.lidar_pitch,
+                   ignore_left_front_reflection=a.ignore_left_front_reflection)
 
 
 def run(link, out: Callable[[str], None] = _print, clock: Callable[[], float] = time.time,

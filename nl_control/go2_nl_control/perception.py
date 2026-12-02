@@ -31,6 +31,15 @@ class PerceptionConfig:
     lidar_pitch: float = 0.0
     lidar_yaw: float = 0.0
     remove_ground: bool = False    # 実機用。広く支持された、機体より下の床平面だけを除く
+    ignore_left_front_reflection: bool = False  # この実機で採取した左前の反射を除く
+
+
+def remove_left_front_reflection(body: np.ndarray) -> np.ndarray:
+    """この実機で採取した左前の反射範囲を、機体座標の点群から除く。"""
+    x, y, z = body.T
+    reflection = ((0.27 <= x) & (x <= 0.35) & (0.23 <= y) & (y <= 0.30)
+                  & (-0.25 <= z) & (z <= -0.08))
+    return body[~reflection]
 
 
 class ObstacleMonitor:
@@ -60,6 +69,8 @@ class ObstacleMonitor:
         body = self._to_body(pts) if len(pts) else pts
         if c.remove_ground:
             body = remove_ground(body)
+        if c.ignore_left_front_reflection:
+            body = remove_left_front_reflection(body)
         if len(body):
             m = ((body[:, 0] > 0.0) & (np.abs(body[:, 1]) <= c.half_width)
                  & (body[:, 2] >= c.z_min) & (body[:, 2] <= c.z_max))
