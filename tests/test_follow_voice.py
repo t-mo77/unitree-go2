@@ -316,6 +316,48 @@ def test_voice_before_any_warm_up_starts_the_load_and_does_not_wait():
     assert model.loads == 1
 
 
+def test_listener_state_follows_the_model_load(caplog):
+    assert VoiceListener(lambda audio: "").state == "ready"   # load の無い transcriber はすぐ使える
+    model = FlakyModel()
+    listener = VoiceListener(model)
+    assert listener.state == "loading"                         # まだ読んでいない（起動で読み始める）
+    listener.warm_up()
+    assert listener.state == "failed"
+    try:
+        listener.hear(AUDIO)                                   # 裏で読み直し始める
+        assert listener.state == "loading"
+    finally:
+        model.release.set()
+    assert _until(lambda: listener.state == "ready")
+
+
+def test_voice_state_says_whether_the_model_can_be_used():
+    model = FlakyModel(fail_first=False)
+    listener = VoiceListener(model)
+    client = _client(Mock(), listener)
+    response = client.get("/api/voice/state")
+    assert response.status_code == 200
+    assert response.json() == {"state": "loading"}
+    assert response.headers["cache-control"] == "no-store"
+    model.release.set()
+    listener.warm_up()
+    assert client.get("/api/voice/state").json() == {"state": "ready"}
+
+    broken = VoiceListener(FlakyModel())
+    broken.warm_up()
+    assert _client(Mock(), broken).get("/api/voice/state").json() == {"state": "failed"}
+
+    off = _client(Mock(), None).get("/api/voice/state")
+    assert off.status_code == 503
+    assert off.json() == {"message": "声の操作は使えません"}
+
+
+def test_voice_state_is_for_the_page_only():
+    client = _client(Mock(), _hearing(""))
+    assert client.get("/api/voice/state", headers={"host": "evil.example:8810"}).status_code == 403
+    assert client.get("/api/voice/state", headers={"host": "localhost:9999"}).status_code == 403
+
+
 def test_transcriber_load_is_idempotent(monkeypatch):
     faster_whisper = pytest.importorskip("faster_whisper")
     made = []

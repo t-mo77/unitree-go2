@@ -642,6 +642,13 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, voice=
             return JSONResponse({"message": str(exc)}, status_code=503)
         return {"message": "Go2 の停止を確認しました"}
 
+    @app.get("/api/voice/state")
+    def voice_state():
+        """声の操作のモデルが使えるか（"loading"・"ready"・"failed"）。ページが声の欄に出す。"""
+        if voice is None:
+            return JSONResponse({"message": VOICE_OFF}, status_code=503)
+        return JSONResponse({"state": voice.state}, headers={"Cache-Control": "no-store"})
+
     @app.post("/api/voice")
     async def hear_voice(request: Request):
         """ページが切り出した声の区切り 1 つ（audio/wav）を文字にし、言葉を決める。

@@ -18,6 +18,7 @@ VoiceListener は、ページが送る声の区切り（POST /api/voice）を 1 
 MODEL_LOADING（読めなかったあとは HEAR_FAILED）の文を返す。待たせると、読み終わってから
 「止まって」を実行し、その間にボタンで始めた追尾を止めてしまうため。読み終わっていないときに
 届いた区切りは、まだ誰も読んでいなければ、裏で読み始める（読めなかったあとの読み直し）。
+state（"loading"・"ready"・"failed"）で、モデルが使えるかをページに見せる（GET /api/voice/state）。
 """
 
 import logging
@@ -93,6 +94,12 @@ class VoiceListener:
         self._load = load if callable(load) else None
         # idle（まだ誰も読んでいない）・loading・ready・failed
         self._state = "idle" if self._load is not None else "ready"
+
+    @property
+    def state(self) -> str:
+        """モデルが使えるか："loading"（読み込み中か、まだ読んでいない）・"ready"・"failed"。"""
+        with self._state_lock:
+            return "loading" if self._state == "idle" else self._state
 
     def hear(self, audio: bytes) -> dict:
         """{"text": 文字, "command": "stop"・"come"・None}。文字にできなければ "error" も付ける。
