@@ -188,7 +188,7 @@ docker compose run --rm --no-deps app python3 -m pytest -q -m "not slow" tests n
 
 ## 6. 見守り（倒れた人に気づいて家族に知らせる）
 
-Go2 がその場で左に回りながら前のカメラで写真を撮り、画像を読める AI に「床に倒れている人がいるか」を聞きます。倒れていそうなら 30 秒後に撮り直して確かめ、まだ倒れていれば家族に連絡します。**連絡は今はモックです**（「【ここで送信処理】家族へ連絡: …」と画面とログに出すだけ）。設計は [docs/superpowers/specs/2026-12-02-fall-alert-design.md](docs/superpowers/specs/2026-12-02-fall-alert-design.md)。
+Go2 がその場で左に回りながら前のカメラで写真を撮り、画像を読める AI に「床に倒れている人がいるか」を聞きます。倒れていそうなら 30 秒後に撮り直して確かめ、まだ倒れていれば画面とログに「ここで家族にメールを送ります（モック）」と出します。設計は [docs/superpowers/specs/2026-12-02-fall-alert-design.md](docs/superpowers/specs/2026-12-02-fall-alert-design.md)。
 
 偽の Go2 で試す（声の操作と同じサーバーで、画面は `/watch`）：
 
@@ -219,6 +219,14 @@ VISION_MODEL=                            # 空なら google/gemini-3-flash-previ
 ```bash
 docker compose run --rm --no-deps app python3 -m voice_ltl.watch_check watch_samples/a.jpg watch_samples/b.png
 ```
+
+実機の前カメラから取得した1枚を、Go2 を動かさずに OpenRouter に送って確かめる（Linux 直接実行）:
+
+```bash
+bash scripts/run_local.sh watch-photo
+```
+
+`OPENROUTER_API_KEY` は `env.txt` または `.env` で設定できます。写真はファイルに保存せず、判定を端末に表示します。
 
 実機（班の Linux PC）で確かめる。**まだ実機で試していません。** 安全の約束は [docs/real_robot.md](docs/real_robot.md) のとおりです（前方 1 m と周りを空ける、リモコンを持った人がそばにいる）。
 

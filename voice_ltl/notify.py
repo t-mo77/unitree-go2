@@ -28,7 +28,7 @@ class Notifier(Protocol):
 
 
 class MockNotifier:
-    """送らない。「ここで送信処理」とログに出し、sent に覚える。"""
+    """メールを送るタイミングをログに出し、sent に覚える。"""
 
     def __init__(self):
         self.sent: list[Alert] = []
@@ -36,4 +36,5 @@ class MockNotifier:
     def send(self, alert: Alert) -> None:
         self.sent.append(alert)
         at = time.strftime("%H:%M:%S", time.localtime(alert.at))
-        log.info("【ここで送信処理】家族へ連絡: %s %s（見込み %.2f）", at, alert.description, alert.likelihood)
+        log.info("%s ここで家族にメールを送ります（モック）: %s（見込み %.2f）",
+                 at, alert.description, alert.likelihood)

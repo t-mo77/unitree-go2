@@ -6,7 +6,7 @@ const STATE_TEXT = {
   waiting: "待っている",
   scanning: "見回し中",
   confirming: "確かめ待ち",
-  alerted: "知らせた",
+  alerted: "転倒を検知",
 };
 const SESSION_TEXT = {
   idle: "空いている", done: "空いている", error: "空いている",
@@ -81,7 +81,7 @@ function alertItem(alert) {
   img.src = `/api/watch/shot/${alert.shot_id}`;
   const body = el("div");
   body.append(
-    el("div", "mock", `${clock(alert.at)}【ここで送信処理】家族へ連絡`),
+    el("div", "mock", `${clock(alert.at)}　ここで家族にメールを送ります（モック）`),
     el("div", "", `${alert.description}（見込み ${alert.likelihood.toFixed(2)}）`),
   );
   item.append(img, body);

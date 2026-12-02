@@ -51,3 +51,29 @@ def test_missing_key_without_judge(monkeypatch, tmp_path, capsys):
     (tmp_path / "a.jpg").write_bytes(b"\xff\xd8x")
     assert watch_check.main([str(tmp_path / "a.jpg")]) == 1
     assert "env.txt の OPENROUTER_API_KEY が空です" in capsys.readouterr().out
+
+
+def test_camera_sends_one_jpeg_to_the_judge(monkeypatch, capsys):
+    photo = b"\xff\xd8frame"
+    monkeypatch.setattr(watch_check, "_capture_camera", lambda: ("image/jpeg", photo))
+    seen = []
+
+    def judge(data, kind):
+        seen.append((data, kind))
+        return Verdict(True, 0.1, "立っています")
+
+    assert watch_check.main(["--camera"], judge=judge) == 0
+    assert seen == [(photo, "image/jpeg")]
+    assert "Go2 前カメラ\t人: あり\t見込み 0.10" in capsys.readouterr().out
+
+
+def test_camera_failure_skips_judgment(monkeypatch, capsys):
+    def capture():
+        raise RuntimeError("画像が届きませんでした")
+
+    def judge(*args):
+        raise AssertionError("カメラの画像が無ければ送らない")
+
+    monkeypatch.setattr(watch_check, "_capture_camera", capture)
+    assert watch_check.main(["--camera"], judge=judge) == 1
+    assert "画像が届きませんでした" in capsys.readouterr().out

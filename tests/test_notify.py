@@ -14,7 +14,7 @@ def test_mock_notifier_logs_one_line_without_image(caplog, monkeypatch):
         n.send(a)
     assert n.sent == [a]
     assert [r.getMessage() for r in caplog.records] == [
-        "【ここで送信処理】家族へ連絡: 12:03:45 台所の床に倒れています（見込み 0.82）"]
+        "12:03:45 ここで家族にメールを送ります（モック）: 台所の床に倒れています（見込み 0.82）"]
 
 
 def test_mock_notifier_keeps_every_alert_in_order():
