@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 
 from voice_ltl import follow, stt
 from voice_ltl.stt import Transcriber
-from voice_ltl.voice_command import MAX_VOICE_BYTES, MODEL_LOADING, VoiceListener
+from voice_ltl.voice_command import HEAR_FAILED, MAX_VOICE_BYTES, MODEL_LOADING, VoiceListener
 
 PAGE = "http://localhost:8810"
 AUDIO = b"RIFF....WAVE"  # 中身は見ない（transcriber が偽物）
@@ -235,6 +235,85 @@ def test_voice_heard_while_the_model_loads_is_answered_at_once():
         warm.join(5)
     assert _post(client).json()["command"] == "stop"   # 読み終わったら聞く
     track.stop.assert_called_once_with(confirm=True)
+
+
+class FlakyModel:
+    """Transcriber の代わり。1 回目の load は失敗し（初回にネットが無い）、2 回目からは release まで
+    止まる（ダウンロード）。Transcriber と同じく、文字にするときも読んでいなければ読む。"""
+
+    def __init__(self, fail_first=True):
+        self.loads = 0
+        self.loaded = False
+        self.fail_first = fail_first
+        self.downloading = threading.Event()
+        self.release = threading.Event()
+
+    def load(self):
+        if self.loaded:
+            return
+        self.loads += 1
+        if self.fail_first and self.loads == 1:
+            raise OSError("ネットがありません")
+        self.downloading.set()
+        self.release.wait(10)
+        self.loaded = True
+
+    def __call__(self, audio):
+        self.load()
+        return "止まって"
+
+
+def _hear_within(listener, seconds):
+    """listener.hear を別のスレッドで呼び、seconds 以内に返った答え（返らなければ None）。"""
+    answers = []
+    thread = threading.Thread(target=lambda: answers.append(listener.hear(AUDIO)), daemon=True)
+    thread.start()
+    thread.join(seconds)
+    return answers[0] if answers else None
+
+
+def _until(check, seconds=5.0):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if check():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def test_voice_after_a_failed_warm_up_does_not_wait_for_the_download(caplog):
+    """先読みが失敗したあとの声は、モデルを読み直す（初回はダウンロードで数分）のを待たない。
+    待たせると、読み終わってから「止まって」を実行し、その間にボタンで始めた追尾を止めてしまう。
+    すぐに文を返し、読み直しは裏でする。"""
+    model = FlakyModel()
+    listener = VoiceListener(model)
+    listener.warm_up()                                  # 失敗（ログだけ）
+    assert "ネットがありません" in caplog.text
+    try:
+        first = _hear_within(listener, 1)
+        assert first == {"text": "", "command": None, "error": HEAR_FAILED}
+        assert model.downloading.wait(5)                # 読み直しは裏で
+        again = _hear_within(listener, 1)               # 読み直している間も待たない
+        assert again == {"text": "", "command": None, "error": MODEL_LOADING}
+        assert model.loads == 2                         # 読み直しは 1 つだけ
+    finally:
+        model.release.set()
+    assert _until(lambda: listener.hear(AUDIO)["command"] == "stop")   # 読み終わったら聞く
+    assert model.loads == 2
+
+
+def test_voice_before_any_warm_up_starts_the_load_and_does_not_wait():
+    model = FlakyModel(fail_first=False)
+    listener = VoiceListener(model)
+    try:
+        assert _hear_within(listener, 1) == {"text": "", "command": None, "error": MODEL_LOADING}
+        assert model.downloading.wait(5)
+        listener.warm_up()                              # 読んでいる間は、もう 1 つ読まない
+        assert model.loads == 1
+    finally:
+        model.release.set()
+    assert _until(lambda: listener.hear(AUDIO)["command"] == "stop")
+    assert model.loads == 1
 
 
 def test_transcriber_load_is_idempotent(monkeypatch):

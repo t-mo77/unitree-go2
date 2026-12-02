@@ -13,9 +13,11 @@
 
 VoiceListener は、ページが送る声の区切り（POST /api/voice）を 1 つずつ文字にして決める。
 文字にできないとき（モデルが読めない・文字起こしの例外）は、例外を出さずに error の文を返す
-（声の失敗は追尾に影響させない）。warm_up でモデルを先に読んでいる間（初回はダウンロードで
-数分かかる）に届いた区切りは、待たせずに MODEL_LOADING の文を返す。待たせると、読み終わって
-から「止まって」を実行し、その間にボタンで始めた追尾を止めてしまうため。
+（声の失敗は追尾に影響させない）。モデルを読むのは warm_up か裏のスレッドだけで、hear は
+モデルを読まない（初回はダウンロードで数分かかる）。読み終わる前に届いた区切りは、待たせずに
+MODEL_LOADING（読めなかったあとは HEAR_FAILED）の文を返す。待たせると、読み終わってから
+「止まって」を実行し、その間にボタンで始めた追尾を止めてしまうため。読み終わっていないときに
+届いた区切りは、まだ誰も読んでいなければ、裏で読み始める（読めなかったあとの読み直し）。
 """
 
 import logging
@@ -78,41 +80,62 @@ def decide(text: str) -> str | None:
 
 
 class VoiceListener:
-    """声の区切りを transcriber で文字にし、decide で決める。同時には 1 つだけ文字にする。"""
+    """声の区切りを transcriber で文字にし、decide で決める。同時には 1 つだけ文字にする。
+
+    transcriber に load があれば、モデルを読む（warm_up か裏のスレッド）。読み終わるまで hear は
+    文字にせず、すぐに MODEL_LOADING か HEAR_FAILED を返す。load の無い transcriber はすぐ使える。"""
 
     def __init__(self, transcriber: Callable[[bytes], str]):
         self._transcriber = transcriber
-        self._lock = threading.Lock()
-        self._loading = threading.Event()   # warm_up がモデルを読んでいる間
+        self._lock = threading.Lock()        # 文字にするのは 1 つずつ
+        self._state_lock = threading.Lock()  # _state を見る・変える
+        load = getattr(transcriber, "load", None)
+        self._load = load if callable(load) else None
+        # idle（まだ誰も読んでいない）・loading・ready・failed
+        self._state = "idle" if self._load is not None else "ready"
 
     def hear(self, audio: bytes) -> dict:
         """{"text": 文字, "command": "stop"・"come"・None}。文字にできなければ "error" も付ける。
-        warm_up がモデルを読んでいる間は、待たずに MODEL_LOADING を返す。"""
-        if self._loading.is_set():
-            return {"text": "", "command": None, "error": MODEL_LOADING}
+        モデルを読み終わる前は待たずに、読み込み中なら MODEL_LOADING、読めなかったなら
+        HEAR_FAILED を返す。まだ誰も読んでいなければ（読めなかったあとも）、裏で読み始める。"""
+        with self._state_lock:
+            state = self._state
+            if state in ("idle", "failed"):
+                self._state = "loading"
+        if state != "ready":
+            if state in ("idle", "failed"):
+                threading.Thread(target=self._load_model, name="whisper-load", daemon=True).start()
+            return {"text": "", "command": None, "error": HEAR_FAILED if state == "failed" else MODEL_LOADING}
         with self._lock:
             try:
                 text = self._transcriber(audio)
             except Exception:
-                # 意図: モデルが読めない（初回にネットが無い等）・文字起こしの例外は、どれも
-                # 「聞き取れませんでした」の文にする。受け口は 200 で返し、追尾はそのまま続く。
+                # 意図: 文字起こしの例外は「聞き取れませんでした」の文にする。受け口は 200 で返し、
+                # 追尾はそのまま続く。
                 log.exception("声を文字にできません")
                 return {"text": "", "command": None, "error": HEAR_FAILED}
         return {"text": text, "command": decide(text)}
 
     def warm_up(self) -> None:
-        """transcriber に load があれば、先に呼んでモデルを読んでおく（例外はログだけ）。"""
-        load = getattr(self._transcriber, "load", None)
-        if not callable(load):
+        """transcriber に load があれば、先に呼んでモデルを読んでおく（例外はログだけ）。
+        ほかが読んでいる間は何もしない。"""
+        if self._load is None:
             return
-        self._loading.set()
+        with self._state_lock:
+            if self._state == "loading":
+                return
+            self._state = "loading"
+        self._load_model()
+
+    def _load_model(self) -> None:
         try:
-            with self._lock:
-                try:
-                    load()
-                except Exception:
-                    # 意図: 先読みの失敗は起動を止めない。最初の hear がもう一度読みにいき、
-                    # 読めなければ HEAR_FAILED の文になる。
-                    log.exception("音声認識のモデルを先に読めませんでした")
-        finally:
-            self._loading.clear()
+            self._load()
+        except Exception:
+            # 意図: モデルを読めない（初回にネットが無い等）ことは起動も追尾も止めない。
+            # failed にして、次に届いた区切りが裏で読み直す（それまでは HEAR_FAILED の文）。
+            log.exception("音声認識のモデルを読めませんでした")
+            state = "failed"
+        else:
+            state = "ready"
+        with self._state_lock:
+            self._state = state

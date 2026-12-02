@@ -173,3 +173,4 @@ test("downsample 48k to 16k keeps the length ratio")
 - T2 の `voice_listener(env)` は、`voice_ltl.stt` を読めない・`Transcriber` を作れないなど、どんな失敗でもログに出して `None` を返す（声なしで追尾のページを動かす）。`ImportError` で追尾のページが起動しなかった（最終レビュー）。
 - T2 の `POST /api/voice` は、「止まって」で `track.stop` が `RuntimeError` 以外の例外を出しても、ログに出して停止を確かめられない文を 200 で返す（500 にしない。最終レビュー）。`/api/stop` は変えない。
 - T2 の `MAX_VOICE_BYTES` は 1,000,000 ではなく 262,144（256 KiB）。ページが送るのは最長 4 s（WAV で 128,044 byte）なので（最終レビュー）。
+- T2 の `VoiceListener` は、モデルを `warm_up` か裏のスレッドでだけ読み、`hear` では読まない。先読みが失敗したあとの `hear` が錠を持ったままモデルを読み（ダウンロード）、そのあいだ届いた「止まって」が数分後に実行されていた（最終レビュー）。読み終わる前の区切りには、すぐ `MODEL_LOADING`（読めなかったあとは `HEAR_FAILED`）を返し、読めなかったあとは裏で読み直す。
