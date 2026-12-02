@@ -10,6 +10,7 @@ has no_speech_prob 0.68, so no_speech_prob alone would drop a stop word.
 
 import io
 import os
+import threading
 import time
 import unicodedata
 
@@ -54,8 +55,20 @@ class Transcriber:
     def __init__(self, model_size: str = "small", compute_type: str = "int8"):
         self.model_size = model_size
         self.compute_type = compute_type
-        self._model = None  # loaded on first real use
+        self._model = None  # loaded on first real use, or by load()
+        self._load_lock = threading.Lock()
         self.last_load_seconds: float | None = None  # model load of the latest call; None if none
+
+    def load(self) -> float:
+        """Load the model now (it is otherwise loaded on first use). Returns the seconds it took."""
+        loading = time.monotonic()
+        with self._load_lock:   # a call during a background load waits for it
+            if self._model is None:
+                from faster_whisper import WhisperModel
+
+                self._model = WhisperModel(self.model_size, compute_type=self.compute_type,
+                                           device=os.environ.get("WHISPER_DEVICE", "auto"))
+        return time.monotonic() - loading
 
     @staticmethod
     def is_silent(audio: bytes) -> bool:
@@ -85,12 +98,7 @@ class Transcriber:
         if self.is_silent(audio):
             return ""
         if self._model is None:
-            from faster_whisper import WhisperModel
-
-            loading = time.monotonic()
-            self._model = WhisperModel(self.model_size, compute_type=self.compute_type,
-                                      device=os.environ.get("WHISPER_DEVICE", "auto"))
-            self.last_load_seconds = time.monotonic() - loading
+            self.last_load_seconds = self.load()
         segments, _ = self._model.transcribe(
             io.BytesIO(audio), language="ja", vad_filter=False, beam_size=5
         )

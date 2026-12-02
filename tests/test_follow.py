@@ -7,7 +7,8 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from go2_nl_control.actions import BALANCE_STAND, LYING, STAND_UP, STANDING
+from go2_nl_control.actions import (BALANCE_STAND, LYING, RISE_SIT, SIT, SITTING, STAND_DOWN, STAND_UP,
+                                   STANDING)
 from go2_nl_control.executor import STOP
 from go2_nl_control.supervisor import CLEAR
 from voice_ltl import follow
@@ -45,6 +46,7 @@ def test_positions_are_available_before_start_and_expire(monkeypatch):
     positions.on_pose(pose)
     track = Mock(spec=follow.WalkToUwb)
     track.plan.return_value = None
+    track.goal_position.return_value = None
     app = follow.create_follow_app(track, 8810, positions)
     client = TestClient(app, base_url=PAGE)
     response = client.get("/api/position")
@@ -102,7 +104,8 @@ def walker():
     positions = Mock()
     positions.measurement.return_value = (3.0, 0.0)
     positions.obstacles.return_value = np.empty((0, 2))
-    return follow.WalkToUwb(link, positions)
+    # 既存のテストは後ろからついていく動き。横に並ぶ動きは beside_walker で確かめる。
+    return follow.WalkToUwb(link, positions, side=follow.SideConfig(side=0))
 
 
 def test_walker_sends_ramped_moves_and_stops_when_uwb_is_lost(walker):
@@ -246,9 +249,110 @@ def test_fails_when_rotating_without_progress(walker):
     walker.positions.measurement.return_value = (3.0, math.pi / 2)
     walker.turn_budget_used = follow.MAX_TURN_WITHOUT_PROGRESS
     walker.progress_distance = 3.0
-    with pytest.raises(RuntimeError, match="旋回"):
+    with pytest.raises(RuntimeError, match="1.5 周"):
         walker._tick(0.1)
     walker.link.send.assert_not_called()
+
+
+def test_rotating_in_place_stops_only_after_one_and_a_half_turns(walker):
+    walker.positions.measurement.return_value = (3.0, math.pi / 2)
+    walker.positions.obstacles.return_value = np.array([(0.6, y) for y in np.arange(-3, 3, 0.05)])
+    walker.link.reading.return_value = SimpleNamespace(front=CLEAR, front_blocked=True)
+    turned = 0.0
+    with pytest.raises(RuntimeError, match="1.5 周"):
+        for _ in range(1000):
+            walker._tick(0.1)
+            turned += abs(walker.velocity[2]) * 0.1
+    assert turned >= math.radians(530)
+
+
+def test_moving_resets_the_rotation_count(walker):
+    walker.positions.measurement.return_value = (3.0, math.pi / 2)
+    walker.turn_budget_used = follow.MAX_TURN_WITHOUT_PROGRESS - 0.01
+    walker.progress_distance = 3.0
+    walker.moved_from = (0.0, 0.0, 0.0)
+    walker.link.pose.return_value = (0.5, 0.0, 0.0)    # 旋回しながらも 0.5 m 動いた
+    walker._tick(0.1)
+    assert walker.turn_budget_used == 0.0
+
+
+def test_person_tracker_learns_the_walking_direction():
+    tracker = follow.PersonTracker()
+    for i in range(40):
+        tracker.update(i * 0.1, (0.05 * i, 2.0 + 0.05 * i))   # 左斜め前へ 0.7 m/s
+    assert tracker.heading == pytest.approx(math.pi / 4, abs=0.1)
+    assert tracker.speed_along(math.pi / 4) == pytest.approx(math.hypot(0.5, 0.5), rel=0.15)
+    assert tracker.speed_along(-3 * math.pi / 4) == 0.0
+
+
+def test_side_config_from_env():
+    assert follow.side_config({}).auto and follow.side_config({}).side != 0
+    assert not follow.side_config({"FOLLOW_SIDE": "left"}).auto
+    assert follow.side_config({"FOLLOW_SIDE": "right"}).side == -1
+    assert follow.side_config({"FOLLOW_SIDE": "behind"}).side == 0
+    with pytest.raises(ValueError):
+        follow.side_config({"FOLLOW_SIDE": "front"})
+    assert follow.side_config({}).lead == 0.4
+    assert follow.side_config({"FOLLOW_LEAD": "0"}).lead == 0.0
+    for bad in ("-0.1", "2", "abc", "nan"):
+        with pytest.raises(ValueError):
+            follow.side_config({"FOLLOW_LEAD": bad})
+
+
+def _simulate(walker, monkeypatch, person_at, robot, seconds, on_tick=None):
+    """人を person_at(t) で動かし、Go2 を指令どおり動かす小さなシミュレーション。"""
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(follow, "time", SimpleNamespace(monotonic=lambda: clock.now, time=lambda: clock.now,
+                                                       sleep=lambda s: None))
+    state = list(robot)
+    walker.link.pose.side_effect = lambda: tuple(state)
+    walker.link.reading.return_value = SimpleNamespace(front=CLEAR, front_blocked=False)
+
+    def measure():
+        px, py = person_at(clock.now - 100.0)
+        dx, dy = px - state[0], py - state[1]
+        bearing = math.atan2(dy, dx) - state[2]
+        return math.hypot(dx, dy), math.atan2(math.sin(bearing), math.cos(bearing))
+    walker.positions.measurement.side_effect = measure
+    closest = math.inf
+    for _ in range(int(seconds / 0.1)):
+        walker._tick(0.1)
+        vx, vy, wz = walker.velocity
+        c, s = math.cos(state[2]), math.sin(state[2])
+        state[0] += (c * vx - s * vy) * 0.1
+        state[1] += (s * vx + c * vy) * 0.1
+        state[2] += wz * 0.1
+        clock.now += 0.1
+        px, py = person_at(clock.now - 100.0)
+        closest = min(closest, math.hypot(px - state[0], py - state[1]))
+    return state, closest
+
+
+@pytest.mark.parametrize("side", [1, -1])
+def test_walks_beside_a_person_walking_away(walker, monkeypatch, side):
+    walker.side_cfg = follow.SideConfig(side=side, auto=False)
+    walker.person = follow.PersonTracker(walker.side_cfg)
+    # Go2 は人の 2 m 後ろ。人は +x へ 0.3 m/s で歩く。
+    state, closest = _simulate(walker, monkeypatch, lambda t: (2.0 + 0.3 * t, 0.0), (0.0, 0.0, 0.0), 40.0)
+    px = 2.0 + 0.3 * 40.0
+    assert state[0] == pytest.approx(px + 0.4, abs=0.3)    # 人の横の、少し（0.4 m）前
+    assert state[1] == pytest.approx(side * 1.0, abs=0.3)  # 選んだ側に 1 m 離れて
+    assert abs(state[2]) < math.radians(15)               # 人と同じ向き
+    assert closest > 0.6
+    assert ("左" if side > 0 else "右") + "横を歩いています" in walker.message
+
+
+def test_waits_beside_a_person_who_stopped(walker, monkeypatch):
+    walker.side_cfg = follow.SideConfig()
+    walker.person = follow.PersonTracker(walker.side_cfg)
+    state, _ = _simulate(walker, monkeypatch, lambda t: (2.0 + 0.3 * min(t, 10.0), 0.0), (0.0, 0.0, 0.0), 40.0)
+    assert state[0] == pytest.approx(5.4, abs=0.4) and state[1] == pytest.approx(1.0, abs=0.3)
+    assert walker.velocity == (0.0, 0.0, 0.0)
+    # 人の方（右）を向いて待つ
+    to_person = math.atan2(0.0 - state[1], 5.0 - state[0])
+    assert math.atan2(math.sin(state[2] - to_person), math.cos(state[2] - to_person)) == pytest.approx(0, abs=0.2)
+    assert "人の方を向いて待っています" in walker.message
+    assert walker.goal_position() is None    # 追尾していなければ地図に出さない
 
 
 def test_stand_uses_stand_up_then_balance_stand(walker, monkeypatch):
@@ -312,13 +416,13 @@ def test_simulation_endpoints():
     track.stand.return_value = "Go2 が立ちました"
     app = follow.create_follow_app(track, 8810, Mock(), sim=sim)
     client = TestClient(app, base_url=PAGE, headers={"origin": PAGE})
-    assert client.get("/api/config").json() == {"control": "own", "sim": True, "camera": False}
+    assert client.get("/api/config").json() == {"control": "own", "sim": True, "camera": False, "voice": False}
     assert client.post("/api/sim/uwb", json={"x": 1, "y": 2}).json() == {"position": [1.0, 2.0]}
     sim.place.side_effect = ValueError("遠すぎます")
     assert client.post("/api/sim/uwb", json={"x": 99, "y": 0}).status_code == 400
     assert client.post("/api/sim/stand").status_code == 200
     real = TestClient(follow.create_follow_app(track, 8810, Mock()), base_url=PAGE, headers={"origin": PAGE})
-    assert real.get("/api/config").json() == {"control": "own", "sim": False, "camera": False}
+    assert real.get("/api/config").json() == {"control": "own", "sim": False, "camera": False, "voice": False}
     assert real.get("/api/camera").status_code == 204
     assert real.post("/api/stand").json() == {"message": "Go2 が立ちました"}
     assert real.post("/api/sim/uwb", json={"x": 1, "y": 2}).status_code in (404, 405)
@@ -394,3 +498,144 @@ def test_walker_reports_its_heading_for_the_map(walker):
     assert walker.plan() < 1.0          # 右へよける向き
     walker._steer(0.5, 0.0, walker.positions.obstacles())             # 着いたら消える
     assert walker.plan() is None
+
+
+def test_walks_on_again_when_the_person_resumes(walker, monkeypatch):
+    walker.side_cfg = follow.SideConfig()
+    walker.person = follow.PersonTracker(walker.side_cfg)
+    # 10 秒歩いて 10 秒止まり、また +x へ歩く
+    path = lambda t: (2.0 + 0.3 * (min(t, 10.0) + max(0.0, t - 20.0)), 0.0)
+    state, closest = _simulate(walker, monkeypatch, path, (0.0, 0.0, 0.0), 60.0)
+    assert not walker.waiting
+    assert state[1] == pytest.approx(1.0, abs=0.3) and abs(state[2]) < math.radians(15)
+    assert closest > 0.6
+
+
+@pytest.mark.parametrize("text, intent", [
+    ("止まって", follow.VOICE_STOP), ("待て！", follow.VOICE_STOP), ("まって", follow.VOICE_STOP),
+    ("ストップ", follow.VOICE_STOP), ("おすわり", follow.VOICE_STOP), ("ｽﾄｯﾌﾟ", follow.VOICE_STOP),
+    ("止まって、こっち来て", follow.VOICE_STOP),          # 両方あれば止める
+    ("ちょっと休憩", follow.VOICE_STOP), ("休もうか", follow.VOICE_STOP), ("今日はおしまい", follow.VOICE_STOP),
+    ("さあ歩こう", follow.VOICE_COME), ("出発", follow.VOICE_COME), ("行くよ", follow.VOICE_COME),
+    ("動いて", follow.VOICE_COME), ("こっち来て。", follow.VOICE_COME), ("こっちきて", follow.VOICE_COME),
+    ("こっちに来て", follow.VOICE_COME), ("おいで", follow.VOICE_COME), ("ついてきて", follow.VOICE_COME),
+    ("", None), ("こんにちは", None), ("動かないで", None),
+    ("今日は天気がいいので公園まで行こうと思うんだけど", None),   # 長い会話は指示とみなさない
+])
+def test_voice_intent(text, intent):
+    assert follow.voice_intent(text) == intent
+
+
+def test_sit_only_from_standing_and_waits_for_sitting(walker, monkeypatch):
+    monkeypatch.setitem(follow.ACTIONS, "sit", SimpleNamespace(sequence=((SIT, 0),)))
+    walker.link.posture.side_effect = [STANDING, SITTING]
+    assert walker.sit() == "Go2 が座りました"
+    assert walker.link.send.call_args.args[0].api_id == SIT
+    walker.link.posture.side_effect = None
+    walker.link.posture.return_value = SITTING
+    walker.link.send.reset_mock()
+    assert walker.sit() == "Go2 は座っています"
+    walker.link.send.assert_not_called()
+    walker.owner = threading.Event()
+    with pytest.raises(RuntimeError, match="追尾"):
+        walker.sit()
+
+
+def test_stand_rises_from_sitting(walker, monkeypatch):
+    monkeypatch.setitem(follow.ACTIONS, "rise_sit", SimpleNamespace(sequence=((RISE_SIT, 0),)))
+    walker.link.error_code.return_value = 1007
+    walker.link.posture.side_effect = [SITTING, STANDING]
+    assert walker.stand() == "Go2 が立ちました"
+    assert [args.args[0].api_id for args in walker.link.send.call_args_list] == [RISE_SIT]
+
+
+def test_voice_endpoint_stops_and_sits_or_stands():
+    track = Mock()
+    track.owner = None
+    track.sit.return_value = "Go2 が座りました"
+    track.stand.return_value = "Go2 が立ちました"
+    heard = SimpleNamespace(text="止まって")
+    app = follow.create_follow_app(track, 8810, Mock(), transcribe=lambda audio: heard.text)
+    client = TestClient(app, base_url=PAGE, headers={"origin": PAGE})
+    assert client.get("/api/config").json()["voice"] is True
+
+    result = client.post("/api/voice", content=b"audio").json()
+    assert result == {"text": "止まって", "intent": "stop", "message": "Go2 が座りました"}
+    track.stop.assert_called_once_with(confirm=True)
+    track.sit.assert_called_once()
+
+    heard.text = "こっち来て"
+    assert client.post("/api/voice", content=b"audio").json()["message"] == "Go2 が立ちました"
+    track.owner = threading.Event()                       # 追尾中なら立たせ直さない
+    assert client.post("/api/voice", content=b"audio").json()["message"] == "もう追尾しています"
+    assert track.stand.call_count == 1
+
+    heard.text = "こんにちは"
+    result = client.post("/api/voice", content=b"audio").json()
+    assert result["intent"] is None and "追尾の指示ではありません" in result["message"]
+
+    heard.text = "止まって"
+    track.stop.side_effect = RuntimeError(follow.STOP_UNCONFIRMED)
+    response = client.post("/api/voice", content=b"audio")
+    assert response.status_code == 409 and response.json()["message"] == follow.STOP_UNCONFIRMED
+
+    no_voice = TestClient(follow.create_follow_app(track, 8810, Mock()), base_url=PAGE, headers={"origin": PAGE})
+    assert no_voice.post("/api/voice", content=b"audio").status_code == 503
+
+
+def test_lie_down_from_standing_or_sitting(walker, monkeypatch):
+    monkeypatch.setitem(follow.ACTIONS, "lie_down", SimpleNamespace(sequence=((STAND_DOWN, 0),)))
+    monkeypatch.setitem(follow.ACTIONS, "rise_sit", SimpleNamespace(sequence=((RISE_SIT, 0),)))
+    walker.link.posture.side_effect = [STANDING, LYING]
+    assert walker.lie_down() == "Go2 が伏せました"
+    walker.link.posture.side_effect = [SITTING, LYING]
+    assert walker.lie_down() == "Go2 が伏せました"
+    assert [a.args[0].api_id for a in walker.link.send.call_args_list] == [STAND_DOWN, RISE_SIT, STAND_DOWN]
+    walker.link.posture.side_effect = None
+    walker.link.posture.return_value = LYING
+    assert walker.lie_down() == "Go2 は伏せています"
+
+
+def test_rest_endpoint_stops_then_lies_down():
+    track = Mock()
+    track.lie_down.return_value = "Go2 が伏せました"
+    client = TestClient(follow.create_follow_app(track, 8810, Mock()), base_url=PAGE, headers={"origin": PAGE})
+    assert client.post("/api/rest").json() == {"message": "Go2 が伏せました"}
+    track.stop.assert_called_once_with(confirm=True)
+    track.lie_down.side_effect = RuntimeError("Go2 が伏せたことを確認できません")
+    response = client.post("/api/rest")
+    assert response.status_code == 409 and response.json()["message"].startswith("止まりました。")
+    track.stop.side_effect = RuntimeError(follow.STOP_UNCONFIRMED)
+    response = client.post("/api/rest")
+    assert response.status_code == 503 and response.json()["message"] == follow.STOP_UNCONFIRMED
+    assert track.lie_down.call_count == 2      # 止まったことを確かめられなければ伏せない
+
+
+@pytest.mark.parametrize("start_y, side", [(-1.5, -1), (1.5, 1)])
+def test_takes_the_nearer_side(walker, monkeypatch, start_y, side):
+    walker.side_cfg = follow.SideConfig()
+    walker.person = follow.PersonTracker(walker.side_cfg)
+    # Go2 は人の斜め後ろ。人は +x へ歩く。近い側に並び、人の前を横切らない。
+    path = lambda t: (2.0 + 0.3 * t, 0.0)
+    crossed = []
+    walker_tick = walker._tick
+
+    def tick(dt):
+        walker_tick(dt)
+        crossed.append(walker.beside_side)
+    walker._tick = tick
+    state, closest = _simulate(walker, monkeypatch, path, (0.0, start_y, 0.0), 40.0)
+    assert set(crossed) == {side}
+    assert state[1] == pytest.approx(side * 1.0, abs=0.3)
+    assert closest > 0.6
+
+
+def test_keeps_its_side_when_the_person_turns_back(walker, monkeypatch):
+    walker.side_cfg = follow.SideConfig()
+    walker.person = follow.PersonTracker(walker.side_cfg)
+    # 人は +x へ 15 秒歩いてから引き返す。Go2 は人のまわりを回らず、同じ側（地面の上で）に居続ける。
+    path = lambda t: (2.0 + 0.3 * min(t, 15.0) - 0.3 * max(0.0, t - 15.0), 0.0)
+    state, closest = _simulate(walker, monkeypatch, path, (0.0, -1.5, 0.0), 40.0)
+    assert state[1] < -0.5            # 地面の上では、ずっと人の -y 側
+    assert walker.beside_side == 1     # 引き返した人から見ると左
+    assert closest > 0.6

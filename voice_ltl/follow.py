@@ -11,13 +11,14 @@ import math
 import os
 import threading
 import time
+import unicodedata
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import rclpy
 import uvicorn
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response as HttpResponse
 from fastapi.staticfiles import StaticFiles
 from rclpy.executors import SingleThreadedExecutor
@@ -27,14 +28,15 @@ from sensor_msgs_py import point_cloud2
 from starlette.concurrency import run_in_threadpool
 from unitree_go.msg import SportModeState, UwbState
 
-from go2_nl_control.actions import ACTIONS, LYING, MOVE, STANDING
+from go2_nl_control.actions import ACTIONS, LYING, MOVE, SITTING, STANDING
 from go2_nl_control.executor import STOP, Command
 from go2_nl_control.supervisor import SENSOR_LOST
 from voice_ltl.camera import SimCamera, VideoHubCamera
 from voice_ltl.avoid import AvoidConfig, choose_heading, free_length, obstacle_points
 from voice_ltl.perception_config import perception_config
 from voice_ltl.ros_link import LIDAR_TOPIC, STATE_TIMEOUT, STATE_TOPIC, RosLink
-from voice_ltl.server import STATIC, LocalOnly, listen_address, sim_mode, ui_port, wait_ready_seconds
+from voice_ltl.server import (MAX_AUDIO_BYTES, STATIC, LocalOnly, listen_address, sim_mode, ui_port,
+                              wait_ready_seconds)
 from voice_ltl.session import STAND_LOCK
 
 UWB_STATE_TOPIC = "/uwbstate"
@@ -44,14 +46,42 @@ STOPPED = "この画面からの追尾は停止しています"
 STOP_FAILED = "Go2 に停止指令を送れません。純正リモコンで非常停止してください"
 STOP_UNCONFIRMED = "Go2 の停止を確認できません。純正リモコンで非常停止してください"
 STOP_CONFIRM_S = 0.3
-MAX_TURN_WITHOUT_PROGRESS = math.radians(210)
-TURN_PROGRESS_M = 0.15
+MAX_TURN_WITHOUT_PROGRESS = math.radians(540)  # 進めないまま回ってよい角度（1.5 周）
+TURN_PROGRESS_M = 0.15   # 目標までの距離がこれだけ縮んだら、回った量を数え直す [m]
+MOVED_PROGRESS_M = 0.3   # Go2 がこれだけ動いても、回った量を数え直す [m]
 UWB_FRESH_S = 0.5     # 自前の制御は、これより古い UWB の測定では動かない [s]
 CLOUD_FRESH_S = 0.5   # これより古い点群では、よける向きを選ばない [s]
 MAP_GRID = 0.1        # 地図に出す点の間引きの格子 [m]
 MAP_MAX_POINTS = 3000  # 地図に出す点の数の上限
 CONTROL_PERIOD = 0.1  # 自前の制御が Move を送る間隔 [s]（Move は 1 秒で切れる）
 log = logging.getLogger(__name__)
+
+
+# 音声の指示。書き起こしを NFKC にし、空白と句読点を除いてから、言葉が含まれるかで決める。
+# 止める言葉を先に調べる（「止まって、こっち来て」のように両方あれば止める）。
+VOICE_STOP = "stop"    # 追尾を止めて座る
+VOICE_COME = "come"    # 立って追尾を始める
+VOICE_MAX_CHARS = 15   # これより長い文は指示とみなさない（会話を拾って動かないように）
+STOP_PHRASES = ("止まって", "止まれ", "とまって", "とまれ", "止まろう", "とまろう", "停止", "ストップ", "stop",
+                "待て", "待って", "まて", "まって", "やめて", "おすわり", "お座り", "座って", "すわって",
+                "休憩", "きゅうけい", "休もう", "やすもう", "一休み", "ひとやすみ", "おしまい", "終わり", "おわり")
+COME_PHRASES = ("動いて", "うごいて", "こっち来て", "こっちきて", "こっちに来て", "こっちにきて",
+                "来て", "おいで", "ついてきて", "ついて来て", "付いてきて", "付いて来て",
+                "追いかけて", "追尾開始", "スタート", "行こう", "いこう", "行くよ", "いくよ",
+                "歩こう", "あるこう", "歩くよ", "あるくよ", "出発", "しゅっぱつ")
+
+
+def voice_intent(text):
+    """書き起こした文から VOICE_STOP・VOICE_COME・None（追尾の指示ではない）を決める。"""
+    t = "".join(ch for ch in unicodedata.normalize("NFKC", text).lower()
+                if not (ch.isspace() or unicodedata.category(ch)[0] in "PSZ"))
+    if not t or len(t) > VOICE_MAX_CHARS:
+        return None
+    if any(word in t for word in STOP_PHRASES):
+        return VOICE_STOP
+    if any(word in t for word in COME_PHRASES):
+        return VOICE_COME
+    return None
 
 
 def check_robot_state(link):
@@ -214,6 +244,89 @@ class WalkConfig:
     turn_acc: float = 2.0               # 旋回の加速度の上限 [rad/s^2]
 
 
+@dataclass(frozen=True)
+class SideConfig:
+    """人（リモコン）の横に並んで歩くときの設定。"""
+    side: int = 1                 # 1: 人の左、-1: 人の右、0: 後ろからついていく（以前の動き）
+    auto: bool = True             # 左右のうち Go2 に近い側に並ぶ（side が 0 でないとき。False なら side の側だけ）
+    switch_margin: float = 0.5    # 反対側がこれだけ近くなるまで、並ぶ側を変えない [m]
+    offset: float = 1.0           # 人の横へ離れる距離 [m]
+    lead: float = 0.4             # 人より前に出る距離 [m]（横だが少し前を歩き、ペースメーカーになる）
+    near: float = 0.8             # 横の位置までこれより近づいたら並んで歩く [m]
+    far: float = 1.5              # 並んでいて、横の位置からこれより離れたら回り込み直す [m]
+    hold: float = 0.25            # 人が止まっていて、横の位置までこれより近ければ止まる [m]
+    min_person: float = 0.6       # 人にこれより近いときは、人へ近づく向きに動かない [m]
+    gain: float = 0.8             # 横の位置とのずれを詰める速さ [1/s]
+    max_lateral: float = 0.25     # 横歩きの速さの上限 [m/s]
+    lateral_free: float = 0.3     # 並んで歩く向きにこれだけ空きがなければ動かない [m]
+    heading_step: float = 0.4     # 人がこれだけ動いたら、その向きを人の進む向きとする [m]
+    smooth: float = 0.3           # 人の位置・速さのならし（新しい測定の重み）
+    still_speed: float = 0.1      # 人がこれより遅ければ止まっているとみなす [m/s]
+    person_radius: float = 0.3    # 回り込むとき、人を障害物としてよける半径 [m]
+
+
+def side_config(env):
+    """FOLLOW_SIDE（auto・left・right・behind、空なら auto：近い側）と FOLLOW_LEAD（人より前に出る
+    距離 [m]、空なら 0.4）から SideConfig を作る。"""
+    value = (env.get("FOLLOW_SIDE") or "").strip().lower() or "auto"
+    sides = {"auto": 1, "left": 1, "right": -1, "behind": 0}
+    if value not in sides:
+        raise ValueError("FOLLOW_SIDE は auto・left・right・behind のどれかにしてください")
+    auto = value == "auto"
+    lead = (env.get("FOLLOW_LEAD") or "").strip()
+    if not lead:
+        return SideConfig(side=sides[value], auto=auto)
+    try:
+        lead_m = float(lead)
+    except ValueError:
+        lead_m = math.nan
+    if not 0.0 <= lead_m <= 1.0:
+        raise ValueError("FOLLOW_LEAD は 0 から 1 までの数（m）にしてください")
+    return SideConfig(side=sides[value], auto=auto, lead=lead_m)
+
+
+class PersonTracker:
+    """UWB の測定から、人（リモコン）のオドメトリ座標の位置・進む向き・速さを推定する。ROS に依存しない。
+
+    向きは、人が heading_step 以上動いたときの移動の向き。まだ動いていなければ None。
+    """
+
+    def __init__(self, cfg=SideConfig()):
+        self.cfg = cfg
+        self.reset()
+
+    def reset(self):
+        self.position = None
+        self.heading = None
+        self.velocity = (0.0, 0.0)
+        self.anchor = None
+        self.time = None
+
+    def update(self, now, position):
+        a = self.cfg.smooth
+        if self.position is None:
+            self.position = self.anchor = position
+            self.velocity = (0.0, 0.0)
+        else:
+            px, py = self.position
+            x, y = px + a * (position[0] - px), py + a * (position[1] - py)
+            dt = now - self.time
+            if dt > 0:
+                vx, vy = (x - px) / dt, (y - py) / dt
+                self.velocity = (self.velocity[0] + a * (vx - self.velocity[0]),
+                                 self.velocity[1] + a * (vy - self.velocity[1]))
+            self.position = (x, y)
+            dx, dy = x - self.anchor[0], y - self.anchor[1]
+            if math.hypot(dx, dy) >= self.cfg.heading_step:
+                self.heading = math.atan2(dy, dx)
+                self.anchor = self.position
+        self.time = now
+
+    def speed_along(self, heading):
+        """人の速さのうち、向き heading の成分（後ろ向きは 0）[m/s]。"""
+        return max(0.0, self.velocity[0] * math.cos(heading) + self.velocity[1] * math.sin(heading))
+
+
 def _clamp(value, limit):
     return max(-limit, min(limit, value))
 
@@ -245,14 +358,22 @@ def _ramp_up(current, target, step):
 class WalkToUwb:
     """このプログラムが UWB の位置へ Go2 を歩かせる。"""
 
-    def __init__(self, link, positions, cfg=WalkConfig(), avoid=AvoidConfig()):
+    def __init__(self, link, positions, cfg=WalkConfig(), avoid=AvoidConfig(), side=SideConfig()):
         self.link = link
         self.positions = positions
+        self.side_cfg = side
+        self.person = PersonTracker(side)
+        self.beside = False   # 人の横に並んで歩いているか（回り込んでいる間は False）
+        self.facing_guess = None  # 人がまだ動いていないときに仮に使う人の向き
+        self.waiting = False      # 人の横で止まり、人の方を向いているか
+        self.beside_side = None   # いま並んでいる側（1: 人の左、-1: 右）。追尾を始めてから決める
+        self.moved_from = None  # 回った量を数え始めたときの Go2 の位置
         self.use_pc_lidar = link.obstacle_authority == "pc"
         self.cfg = cfg
         self.avoid = avoid
         self.side = 0   # 障害物をよけている側（choose_heading）
         self.heading = None  # 地図用：いま進もうとしている向き（オドメトリ座標の角度）
+        self.goal = None     # 地図用：並ぼうとしている人の横の位置（オドメトリ座標）
         self.lock = threading.Lock()
         self.command_lock = threading.Lock()
         self.halt = threading.Event()
@@ -263,7 +384,7 @@ class WalkToUwb:
         self.thread = None
         self.fault = None
         self.message = ""
-        self.velocity = (0.0, 0.0)
+        self.velocity = (0.0, 0.0, 0.0)
         self.walking = False
         self.turn_budget_used = 0.0
         self.progress_distance = math.inf
@@ -288,11 +409,17 @@ class WalkToUwb:
             self.owner = owner
             self.fault = None
             self.message = "追尾を始めます"
-            self.velocity = (0.0, 0.0)
+            self.velocity = (0.0, 0.0, 0.0)
             self.walking = False
             self.side = 0
             self.turn_budget_used = 0.0
             self.progress_distance = math.inf
+            self.moved_from = None
+            self.person.reset()
+            self.beside = False
+            self.facing_guess = None
+            self.waiting = False
+            self.beside_side = None
             self.halt.clear()
             self.thread = threading.Thread(target=self._run, name="go2-walk-to-uwb", daemon=True)
             self.thread.start()
@@ -310,6 +437,8 @@ class WalkToUwb:
             steps = ACTIONS["stand"].sequence
             if self.link.error_code() == STAND_LOCK:
                 steps = steps[1:]
+            elif posture == SITTING:
+                steps = ACTIONS["rise_sit"].sequence
             elif posture != LYING:
                 raise RuntimeError("リモコンで Go2 を伏せさせてから立たせてください")
             self.halt.clear()
@@ -321,6 +450,64 @@ class WalkToUwb:
                     raise RuntimeError("立ち上がりの指令を中断しました")
             check_robot(self.link)
             return "Go2 が立ちました"
+        finally:
+            with self.lock:
+                self.standing_up = False
+
+    def sit(self):
+        """追尾していない、立った Go2 を座らせる（おすわり）。"""
+        with self.lock:
+            if self.stop_unconfirmed:
+                raise RuntimeError(STOP_UNCONFIRMED)
+            if self.owner is not None or self.standing_up:
+                raise RuntimeError("追尾や立ち上がりが終わってから操作してください")
+            check_robot_state(self.link)
+            posture = self.link.posture()
+            if posture in (SITTING, LYING):
+                return "Go2 は座っています" if posture == SITTING else "Go2 は伏せています"
+            if posture != STANDING:
+                raise RuntimeError("Go2 の姿勢がわからないため座らせません")
+            self.halt.clear()
+            self.standing_up = True
+        try:
+            for api, delay in ACTIONS["sit"].sequence:
+                if not self._send_motion(Command(api)) or self.halt.wait(delay):
+                    raise RuntimeError("座る指令を中断しました")
+            check_robot_state(self.link)
+            if self.link.posture() != SITTING:
+                raise RuntimeError("Go2 が座ったことを確認できません")
+            return "Go2 が座りました"
+        finally:
+            with self.lock:
+                self.standing_up = False
+
+    def lie_down(self):
+        """追尾していない Go2 を伏せさせる（座っていれば、立ってから伏せる）。"""
+        with self.lock:
+            if self.stop_unconfirmed:
+                raise RuntimeError(STOP_UNCONFIRMED)
+            if self.owner is not None or self.standing_up:
+                raise RuntimeError("追尾や立ち上がりが終わってから操作してください")
+            check_robot_state(self.link)
+            posture = self.link.posture()
+            if posture == LYING:
+                return "Go2 は伏せています"
+            if posture == SITTING:
+                steps = ACTIONS["rise_sit"].sequence + ACTIONS["lie_down"].sequence
+            elif posture == STANDING:
+                steps = ACTIONS["lie_down"].sequence
+            else:
+                raise RuntimeError("Go2 の姿勢がわからないため伏せさせません")
+            self.halt.clear()
+            self.standing_up = True
+        try:
+            for api, delay in steps:
+                if not self._send_motion(Command(api)) or self.halt.wait(delay):
+                    raise RuntimeError("伏せる指令を中断しました")
+            check_robot_state(self.link)
+            if self.link.posture() != LYING:
+                raise RuntimeError("Go2 が伏せたことを確認できません")
+            return "Go2 が伏せました"
         finally:
             with self.lock:
                 self.standing_up = False
@@ -357,32 +544,53 @@ class WalkToUwb:
                 target = (0.0, 0.0)
             else:
                 distance, bearing = measured
-                target = self._steer(distance, bearing, points)
-                if self.progress_distance - distance >= TURN_PROGRESS_M:
-                    self.progress_distance = distance
-                    self.turn_budget_used = 0.0
-                self.turn_budget_used += abs(target[1]) * dt
-                if self.turn_budget_used >= MAX_TURN_WITHOUT_PROGRESS:
-                    raise RuntimeError("リモコンに近づけないまま旋回が続いたため追尾を中止しました")
+                pose = self.link.pose()
+                if self.side_cfg.side and pose is not None:
+                    target, progress = self._steer_beside(distance, bearing, pose, points)
+                else:
+                    target = self._steer(distance, bearing, points)
+                    progress = distance
+                    target = (target[0], 0.0, target[1])
+                self._count_turn(progress, pose, abs(target[2]) * dt)
+        if len(target) == 2:
+            target = (target[0], 0.0, target[1])
         previous = self.velocity
         self.velocity = (_ramp_up(previous[0], target[0], self.cfg.acc * dt),
-                         _ramp_up(previous[1], target[1], self.cfg.turn_acc * dt))
-        if self.velocity != (0.0, 0.0):
-            self._send_motion(Command(MOVE, {"x": round(self.velocity[0], 3), "y": 0.0,
-                                              "z": round(self.velocity[1], 3)}))
-        elif previous != (0.0, 0.0):
+                         _ramp_up(previous[1], target[1], self.cfg.acc * dt),
+                         _ramp_up(previous[2], target[2], self.cfg.turn_acc * dt))
+        if any(self.velocity):
+            self._send_motion(Command(MOVE, {"x": round(self.velocity[0], 3), "y": round(self.velocity[1], 3),
+                                              "z": round(self.velocity[2], 3)}))
+        elif any(previous):
             self._send_stop()
+
+    def _count_turn(self, progress, pose, turned):
+        """近づけない・動けないまま回り続けたら止める。progress は目標までの距離（None なら着いている）。"""
+        moved = (pose is not None and self.moved_from is not None
+                 and math.hypot(pose[0] - self.moved_from[0], pose[1] - self.moved_from[1]) >= MOVED_PROGRESS_M)
+        if progress is None or moved or self.progress_distance - progress >= TURN_PROGRESS_M:
+            self.progress_distance = math.inf if progress is None else progress
+            self.turn_budget_used = 0.0
+            self.moved_from = pose
+            return
+        if self.moved_from is None:
+            self.moved_from = pose
+        self.progress_distance = min(self.progress_distance, progress)
+        self.turn_budget_used += turned
+        if self.turn_budget_used >= MAX_TURN_WITHOUT_PROGRESS:
+            raise RuntimeError("進む方向が見つからないまま 1.5 周回ったため追尾を中止しました")
 
     def _pc_obstacles(self):
         if self.link.reading(time.time()).front == SENSOR_LOST:
             return None
         return self.positions.obstacles()
 
-    def _steer(self, distance, bearing, points):
-        """リモコンの距離・方向から前進と旋回の速度を決める。"""
+    def _steer(self, distance, bearing, points, cfg=None, goal="リモコン"):
+        """目標（既定はリモコン）の距離・方向から前進と旋回の速度を決める。"""
+        cfg = cfg or self.cfg
         self.heading = None
         blocked = self.use_pc_lidar and self.link.reading(time.time()).front_blocked
-        forward, turn, self.walking = walk_velocity(distance, bearing, blocked, self.walking, self.cfg)
+        forward, turn, self.walking = walk_velocity(distance, bearing, blocked, self.walking, cfg)
         if not self.walking:
             self.side = 0
             self.message = f"リモコンのそばで待っています（{distance:.1f} m）"
@@ -390,28 +598,139 @@ class WalkToUwb:
 
         heading = bearing
         if self.use_pc_lidar:
-            travel = distance - self.cfg.stop_distance
+            travel = distance - cfg.stop_distance
             heading, free, self.side = choose_heading(points, bearing, travel, self.side, self.avoid)
             if heading is None:
-                self.message = f"回り込める道が見つかりません。止まっています（リモコンまで {distance:.1f} m）"
+                self.message = f"回り込める道が見つかりません。止まっています（{goal}まで {distance:.1f} m）"
                 return 0.0, 0.0
-            forward, turn, self.walking = walk_velocity(distance, heading, blocked, True, self.cfg)
+            forward, turn, self.walking = walk_velocity(distance, heading, blocked, True, cfg)
             # 空きが少ないほど遅く進む（空きの手前 0.1 m で止まる速さ）。
-            forward = min(forward, max(0.0, self.cfg.speed_gain * (free - 0.1)))
+            forward = min(forward, max(0.0, cfg.speed_gain * (free - 0.1)))
 
         pose = self.link.pose()
         if pose is not None:
             self.heading = pose[2] + heading
         if not self.use_pc_lidar:
-            self.message = f"追尾指令を送っています（リモコンまで {distance:.1f} m、障害物判定は Go2 本体）"
+            self.message = f"追尾指令を送っています（{goal}まで {distance:.1f} m、障害物判定は Go2 本体）"
         elif blocked:
-            self.message = f"前に障害物があるため、向きを変えています（リモコンまで {distance:.1f} m）"
+            self.message = f"前に障害物があるため、向きを変えています（{goal}まで {distance:.1f} m）"
         elif self.side:
             self.message = (f"障害物を{'左' if self.side > 0 else '右'}によけて、"
-                            f"リモコンへ向かっています（{distance:.1f} m）")
+                            f"{goal}へ向かっています（{distance:.1f} m）")
         else:
-            self.message = f"リモコンへ歩いています（{distance:.1f} m）"
+            self.message = f"{goal}へ歩いています（{distance:.1f} m）"
         return forward, turn
+
+    def _steer_beside(self, distance, bearing, pose, points):
+        """人（リモコン）の横に並ぶ速度 (前進, 横, 旋回) と、横の位置までの距離（並んでいれば None）。
+
+        人の位置と進む向きをオドメトリ座標で推定し、その横 offset [m] の位置を目標にする。
+        遠ければ、その位置へ向きを変えてから歩いて回り込む（障害物と人をよける）。
+        近ければ、人の進む向きを向き、人の速さに合わせて前・横へ歩いてずれを詰める。
+        人が止まって横に着いたら、人の方を向いて待つ（前のカメラに人を映す）。
+        """
+        sc = self.side_cfg
+        x, y, yaw = pose
+        person = (x + distance * math.cos(yaw + bearing), y + distance * math.sin(yaw + bearing))
+        self.person.update(time.monotonic(), person)
+        px, py = self.person.position
+        # 人がまだ動いていなければ、追尾を始めたときの Go2 から人へ向かう向きを人の向きとみなす
+        # （毎回求め直すと、Go2 が動くたびに目標が人のまわりを回ってしまう）。
+        if self.facing_guess is None:
+            self.facing_guess = math.atan2(py - y, px - x)
+        facing = self.person.heading if self.person.heading is not None else self.facing_guess
+
+        def goal(side):
+            return (px - side * sc.offset * math.sin(facing) + sc.lead * math.cos(facing),
+                    py + side * sc.offset * math.cos(facing) + sc.lead * math.sin(facing))
+
+        # 並ぶ側：近いほう。決めた側は、反対側が switch_margin 以上近くなるまで変えない
+        # （人のまわりを回り込まない・左右に迷わない）。横に並んでいる間は変えない。
+        if not sc.auto:
+            self.beside_side = sc.side
+        else:
+            gaps = {side: math.hypot(goal(side)[0] - x, goal(side)[1] - y) for side in (1, -1)}
+            if self.beside_side is None:
+                self.beside_side = min(gaps, key=gaps.get)
+            elif not self.beside and gaps[-self.beside_side] < gaps[self.beside_side] - sc.switch_margin:
+                self.beside_side = -self.beside_side
+        gx, gy = goal(self.beside_side)
+        ex, ey = gx - x, gy - y
+        gap = math.hypot(ex, ey)
+        c, s = math.cos(yaw), math.sin(yaw)
+        self.goal = (gx, gy)
+        where = "左" if self.beside_side > 0 else "右"
+
+        if self.beside and gap > sc.far:
+            self.beside = self.waiting = False
+        elif not self.beside and gap < sc.near:
+            self.beside = True
+        if not self.beside:
+            gap_bearing = math.atan2(-s * ex + c * ey, c * ex + s * ey)
+            body_points = self._with_person(points, distance, bearing)
+            # 横の位置の手前（near の半分）で並ぶ動きに切り替わるので、そこまでは止まらずに歩く。
+            approach = replace(self.cfg, stop_distance=sc.near / 2, resume_margin=0.0)
+            self.walking = True
+            forward, turn = self._steer(gap, gap_bearing, body_points, approach, goal=f"人の{where}横")
+            return self._keep_off_person((forward, 0.0, turn), distance, bearing), gap
+
+        self.side = 0
+        speed = self.person.speed_along(facing)
+        wx = speed * math.cos(facing) + sc.gain * ex
+        wy = speed * math.sin(facing) + sc.gain * ey
+        forward = max(0.0, min(self.cfg.max_speed, c * wx + s * wy))
+        lateral = _clamp(-s * wx + c * wy, sc.max_lateral)
+        turn_error = math.atan2(math.sin(facing - yaw), math.cos(facing - yaw))
+        turn = 0.0 if abs(turn_error) < self.cfg.face_deadband else _clamp(
+            self.cfg.turn_gain * turn_error, self.cfg.max_turn)
+        self.heading = facing
+        self.walking = True
+        # 人が止まり、横に着いたら、人の方を向いて待つ（前のカメラに人を映す）。
+        # 人が歩き出すか、横の位置から離れたら、また人と同じ向きで並んで歩く。
+        if self.waiting:
+            self.waiting = speed < 2 * sc.still_speed and gap < 2 * sc.hold
+        else:
+            self.waiting = speed < sc.still_speed and gap < sc.hold
+        if self.waiting:
+            self.heading = yaw + bearing
+            turn = 0.0 if abs(bearing) < self.cfg.face_deadband else _clamp(
+                self.cfg.turn_gain * bearing, self.cfg.max_turn)
+            self.walking = turn != 0.0
+            self.message = (f"人の{where}横で止まり、人の方を向いています。カメラの映像で確認してください"
+                            if turn else
+                            f"人の{where}横で、人の方を向いて待っています（リモコンまで {distance:.1f} m）")
+            return (0.0, 0.0, turn), None
+        if self.use_pc_lidar:
+            if self.link.reading(time.time()).front_blocked:
+                forward = 0.0
+            if (forward or lateral) and free_length(points, math.atan2(lateral, forward)) < sc.lateral_free:
+                self.message = f"並んで歩く向きに障害物があるため止まっています（リモコンまで {distance:.1f} m）"
+                return (0.0, 0.0, turn), None
+        self.message = f"人の{where}横を歩いています（リモコンまで {distance:.1f} m）"
+        return self._keep_off_person((forward, lateral, turn), distance, bearing), None
+
+    def _with_person(self, points, distance, bearing):
+        """機体座標の障害物の点に、人のまわりの輪を足す（回り込むとき人にぶつからないように）。"""
+        if points is None:
+            return None
+        r = self.side_cfg.person_radius
+        angles = np.linspace(0, 2 * math.pi, 16, endpoint=False)
+        ring = np.column_stack([distance * math.cos(bearing) + r * np.cos(angles),
+                                distance * math.sin(bearing) + r * np.sin(angles)])
+        return np.vstack([points, ring]) if len(points) else ring
+
+    def _keep_off_person(self, velocity, distance, bearing):
+        """人に min_person より近いときは、人へ近づく向きの動きを除く。"""
+        forward, lateral, turn = velocity
+        if distance >= self.side_cfg.min_person:
+            return velocity
+        ux, uy = math.cos(bearing), math.sin(bearing)
+        toward = forward * ux + lateral * uy
+        if toward > 0:
+            forward, lateral = forward - toward * ux, lateral - toward * uy
+            forward = max(0.0, forward)
+            lateral = _clamp(lateral, self.side_cfg.max_lateral)
+        return forward, lateral, turn
 
     def _send_motion(self, command):
         with self.command_lock:
@@ -438,6 +757,10 @@ class WalkToUwb:
     def plan(self):
         """地図用：追尾中に進もうとしている向き（オドメトリ座標の角度）。無ければ None。"""
         return self.heading if self.owner is not None else None
+
+    def goal_position(self):
+        """地図用：追尾中に並ぼうとしている人の横の位置。無ければ None。"""
+        return self.goal if self.owner is not None else None
 
     def status(self, owner):
         with self.lock:
@@ -468,7 +791,8 @@ class WalkToUwb:
                     self.thread = None
                 self.owner = None
                 self.heading = None
-                self.velocity = (0.0, 0.0)
+                self.goal = None
+                self.velocity = (0.0, 0.0, 0.0)
             if confirm:
                 deadline = stopped_at + 2.0
                 while not self.positions.stationary_after(stopped_at):
@@ -533,10 +857,18 @@ class SimTools:
         return self.tag.place(x, y)
 
 
-def create_follow_app(track, page_port, positions, sim=None, camera=None):
+def create_follow_app(track, page_port, positions, sim=None, camera=None, transcribe=None):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(LocalOnly, page_port=page_port)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+    @app.middleware("http")
+    async def revalidate_static(request, call_next):
+        # 画面を直したあと、ブラウザに残った古い JS・CSS と新しい HTML が混ざらないよう、毎回確かめさせる。
+        response = await call_next(request)
+        if request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
 
     @app.get("/")
     def index():
@@ -544,7 +876,8 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None):
 
     @app.get("/api/config")
     def config():
-        return {"control": "own", "sim": sim is not None, "camera": camera is not None}
+        return {"control": "own", "sim": sim is not None, "camera": camera is not None,
+                "voice": transcribe is not None}
 
     @app.get("/api/camera")
     def camera_image():
@@ -553,6 +886,39 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None):
             return HttpResponse(status_code=204, headers={"Cache-Control": "no-store"})
         _, kind, data = frame
         return HttpResponse(content=data, media_type=kind, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/voice")
+    async def voice(request: Request):
+        """押して話した音声を書き起こし、止める（座る）か、立って追尾を始めるかを決める。
+
+        止める指示は、ここで追尾を止めて座らせる。始める指示は、ここで立たせるだけで、
+        追尾はページが /ws/follow で始める（ブラウザが見ている間だけ動くように）。
+        """
+        if transcribe is None:
+            return JSONResponse({"message": "音声認識が使えません"}, status_code=503)
+        body = bytearray()
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > MAX_AUDIO_BYTES:
+                raise HTTPException(413, f"音声が大きすぎます（{MAX_AUDIO_BYTES // 2**20} MB まで）")
+        text = await run_in_threadpool(transcribe, bytes(body))
+        intent = voice_intent(text)
+        result = {"text": text, "intent": intent}
+        try:
+            if intent == VOICE_STOP:
+                await run_in_threadpool(track.stop, confirm=True)
+                result["message"] = await run_in_threadpool(track.sit)
+            elif intent == VOICE_COME and track.owner is not None:
+                result["message"] = "もう追尾しています"
+            elif intent == VOICE_COME:
+                result["message"] = await run_in_threadpool(track.stand)
+            else:
+                result["message"] = (f"「{text}」は追尾の指示ではありません" if text
+                                     else "声が聞き取れませんでした")
+        except RuntimeError as exc:
+            result["message"] = str(exc)
+            return JSONResponse(result, status_code=409)
+        return result
 
     @app.post("/api/stand")
     def stand():
@@ -577,6 +943,9 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None):
         plan = getattr(track, "plan", None)
         if callable(plan):
             data["heading"] = plan()
+        goal = getattr(track, "goal_position", None)
+        if callable(goal):
+            data["goal"] = goal()
         return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/stop")
@@ -586,6 +955,18 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None):
         except RuntimeError as exc:
             return JSONResponse({"message": str(exc)}, status_code=503)
         return {"message": "Go2 の停止を確認しました"}
+
+    @app.post("/api/rest")
+    def rest():
+        """画面の「止まる」：追尾を止め、止まったことを確かめてから伏せる。"""
+        try:
+            track.stop(confirm=True)
+        except RuntimeError as exc:
+            return JSONResponse({"message": str(exc)}, status_code=503)
+        try:
+            return {"message": track.lie_down()}
+        except RuntimeError as exc:
+            return JSONResponse({"message": f"止まりました。{exc}"}, status_code=409)
 
     @app.websocket("/ws/follow")
     async def follow(socket: WebSocket):
@@ -638,6 +1019,13 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None):
     return app
 
 
+def _preload(transcriber):
+    try:
+        log.info("音声認識のモデルを読み込みました（%.1f 秒）", transcriber.load())
+    except Exception:
+        log.exception("音声認識のモデルを読み込めません")
+
+
 def main():
     logging.basicConfig(level=logging.INFO)
     try:
@@ -646,6 +1034,11 @@ def main():
         wait_s = wait_ready_seconds(os.environ)
         simulating = sim_mode(os.environ)
         perception = perception_config()
+        side = side_config(os.environ)
+        from voice_ltl.stt import Transcriber
+        transcriber = Transcriber((os.environ.get("WHISPER_MODEL") or "").strip() or "small")
+        # 最初の「止まって」が遅れないよう、裏でモデルを読み込んでおく。
+        threading.Thread(target=_preload, args=(transcriber,), name="go2-follow-stt", daemon=True).start()
         link = RosLink(perception, obstacle_authority="pc" if simulating else "go2")
     except (ValueError, RuntimeError) as exc:
         raise SystemExit(str(exc)) from None
@@ -656,11 +1049,11 @@ def main():
         stop_times = 3
         with (closing(FollowPositions(simulate_uwb=simulating, perception=perception)) as positions,
               closing(SpinningLink(link)) as spinning):
-            with (closing(WalkToUwb(spinning, positions)) as track,
+            with (closing(WalkToUwb(spinning, positions, side=side)) as track,
                   closing(SimCamera(positions.node) if simulating else VideoHubCamera()) as camera):
                 sim = SimTools(positions.fake.tag) if simulating else None
                 log.info("UWB 追尾のページ: http://localhost:%d", page_port)
-                uvicorn.run(create_follow_app(track, page_port, positions, sim, camera),
+                uvicorn.run(create_follow_app(track, page_port, positions, sim, camera, transcriber),
                             host=host, port=port, timeout_graceful_shutdown=2)
     except RuntimeError as exc:
         raise SystemExit(str(exc)) from None

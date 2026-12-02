@@ -1,0 +1,158 @@
+/* UWB 追尾のページ：1 画面に収める。主役は地図とカメラ。色は style.css のトークンを使う。 */
+body.follow {
+  height: 100dvh;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+/* ---------------- 上のバー ---------------- */
+.fbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--topbar);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  backdrop-filter: saturate(180%) blur(20px);
+  min-height: 52px;
+  box-sizing: border-box;
+}
+.fbar-brand { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+.fbar-name { font-size: 16px; font-weight: 600; letter-spacing: -0.01em; white-space: nowrap; }
+.fstatus {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fbar-controls { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+
+.fchip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--text-2);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.fchip-dark { background: rgba(0, 0, 0, 0.55); border-color: transparent; color: #fff; }
+
+.fbtn {
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.fbtn:hover { background: var(--surface-2); }
+.fbtn:disabled { opacity: 0.45; cursor: default; }
+.fbtn-primary { background: var(--accent); border-color: transparent; color: var(--on-fill); }
+.fbtn-primary:hover { background: var(--accent); filter: brightness(1.08); }
+.fbtn-stop { background: var(--stop); border-color: transparent; color: var(--on-fill); font-weight: 600; }
+.fbtn-stop:hover { background: var(--stop); filter: brightness(1.08); }
+.fbtn:focus-visible, .fmic-button:focus-visible { outline: none; box-shadow: var(--focus); }
+
+/* マイク：小さな丸いボタンと、状態・聞こえた言葉 */
+.fmic { display: flex; align-items: center; gap: 8px; padding-right: 4px; }
+.fmic-button {
+  width: 36px;
+  height: 36px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  border: none;
+  display: grid;
+  place-items: center;
+  background: var(--neutral-soft);
+  color: var(--muted);
+  cursor: pointer;
+  transition: background-color 0.2s, color 0.2s;
+}
+.fmic-button[aria-pressed="true"] { background: var(--accent); color: var(--on-fill); }
+.fmic[data-state="recording"] .fmic-button { background: var(--stop); color: var(--on-fill); animation: fpulse 1.2s ease-out infinite; }
+.fmic[data-state="thinking"] .fmic-button { background: var(--thinking); color: var(--text-2); }
+/* 文字の長さでボタンの位置が動かないよう、幅を決めておく */
+.fmic-text { display: flex; flex-direction: column; width: 160px; flex: 0 0 160px; line-height: 1.25; }
+.fmic-title { font-size: 12px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fmic-sub { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fmic-sub:empty::before { content: "\00a0"; }
+@keyframes fpulse { 0% { box-shadow: 0 0 0 0 var(--stop-ring); } 100% { box-shadow: 0 0 0 10px transparent; } }
+
+/* ---------------- 地図とカメラ ---------------- */
+.fmain {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
+  grid-auto-flow: column;
+  gap: 12px;
+  padding: 12px;
+}
+.fpane {
+  position: relative;
+  min-height: 0;
+  border-radius: var(--r-md);
+  overflow: hidden;
+  border: 1px solid var(--line);
+}
+.fpane[hidden] { display: none; }
+.fpane-map { background: var(--surface-3); }
+.fpane-camera { background: #0B0B0C; display: grid; place-items: center; }
+.fmap { display: block; width: 100%; height: 100%; }
+.fmap.sim-drag { cursor: crosshair; touch-action: none; }
+.fcamera { width: 100%; height: 100%; object-fit: contain; }
+.fcamera-empty { margin: 0; padding: 16px; font-size: 13px; color: #A1A1A6; text-align: center; }
+
+.foverlay { position: absolute; left: 10px; right: 10px; display: flex; flex-wrap: wrap; gap: 6px; pointer-events: none; }
+.ftop { top: 10px; }
+.fbottom { bottom: 10px; left: 64px; justify-content: flex-end; }
+.fkey { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+.fkey-uwb { background: var(--accent); }
+.fkey-goal { background: var(--ok); }
+.fkey-obstacle { background: var(--warn); border-radius: 2px; }
+
+.ffacts { margin: 0; }
+.ffacts div {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  font-size: 12px;
+}
+.ffacts div[hidden] { display: none; }
+.ffacts dt { color: var(--muted); }
+.ffacts dd { margin: 0; color: var(--text); font-variant-numeric: tabular-nums; }
+
+/* 縦長・狭い画面：上下に並べる。ボタンの文字は詰める */
+@media (max-width: 860px), (orientation: portrait) {
+  .fmain { grid-auto-flow: row; grid-template-columns: 1fr; grid-template-rows: repeat(auto-fit, minmax(0, 1fr)); }
+}
+@media (max-width: 640px) {
+  .fbar { flex-wrap: wrap; padding: 8px 12px; gap: 8px; }
+  .fstatus { order: 3; flex-basis: 100%; }
+  .fbar-controls { margin-left: auto; }
+  .fmic-text { display: none; }
+  .fbtn { padding: 0 12px; }
+  .fmain { padding: 8px; gap: 8px; }
+}

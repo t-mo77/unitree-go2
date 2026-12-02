@@ -4,53 +4,54 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>Go2 UWB リモコン追尾</title>
+  <title>Go2 追尾</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/follow.css">
   <script src="/static/follow.js" defer></script>
 </head>
-<body>
-  <header class="topbar">
-    <div class="topbar-inner">
-      <h1 class="brand-name">Go2 UWB リモコン追尾</h1>
-      <button id="follow-stop" type="button" class="stop-button">歩行・旋回を止める</button>
+<body class="follow">
+  <header class="fbar">
+    <div class="fbar-brand">
+      <span class="fbar-name">Go2 追尾</span>
+      <span id="follow-mode" class="fchip">…</span>
+    </div>
+    <p id="follow-status" class="fstatus" role="status">待機中</p>
+    <div class="fbar-controls">
+      <div id="talk" class="fmic" data-state="idle" hidden>
+        <button id="talk-button" type="button" class="fmic-button" aria-pressed="false" aria-label="聞き取りのオン・オフ">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/></svg>
+        </button>
+        <span class="fmic-text">
+          <span id="talk-title" class="fmic-title">オフ</span>
+          <span id="talk-sub" class="fmic-sub"></span>
+        </span>
+      </div>
+      <button id="follow-start" type="button" class="fbtn fbtn-primary">追尾開始</button>
+      <button id="follow-stop" type="button" class="fbtn fbtn-stop">止まる</button>
     </div>
   </header>
-  <main class="page">
-    <section class="card" aria-label="UWB リモコン追尾の操作">
-      <p id="follow-mode" class="label">追尾のやり方: 確認中…</p>
-      <p id="follow-intro" class="empty-text">Go2 を立たせ、ペアリング済みの UWB 追従用リモコンを身につけてください。周囲を空け、すぐにリモコンで停止できる状態で始めてください。</p>
-      <div class="follow-buttons">
-        <button id="follow-stand" type="button" class="button">Go2 を立たせる</button>
-        <button id="follow-start" type="button" class="button">リモコン追尾を開始</button>
+
+  <main class="fmain">
+    <section class="fpane fpane-map" aria-label="Go2 とリモコンの位置">
+      <canvas id="follow-map" class="fmap" role="img" aria-label="Go2 とリモコンの位置を上から見た図"></canvas>
+      <div class="foverlay ftop">
+        <span class="fchip"><i class="fkey fkey-uwb"></i>リモコン</span>
+        <span class="fchip"><i class="fkey fkey-goal"></i>目標</span>
+        <span id="cloud-hint" class="fchip" hidden><i class="fkey fkey-obstacle"></i>障害物</span>
+        <span id="sim-hint" class="fchip" hidden>クリックでリモコンを移動</span>
       </div>
-      <p id="follow-status" class="empty-text" role="status">追尾待機中</p>
-    </section>
-    <section class="card" aria-labelledby="follow-map-title">
-      <h2 id="follow-map-title" class="label">Go2 と UWB リモコンの位置</h2>
-      <figure class="map-figure">
-        <div class="map-box">
-          <canvas id="follow-map" class="map follow-map" role="img" aria-label="Go2 とリモコンの位置を上から見た図"></canvas>
-        </div>
-        <figcaption>矢印は Go2 の向き、青い点は UWB の推定位置です。座標は Go2 のオドメトリ基準です。<span id="cloud-hint" hidden>小さな四角は LiDAR の点群で見つけた障害物です（赤: Go2 から 0.9 m 以内、橙: 1.5 m 以内、灰: それより遠い）。緑の矢印は、追尾中に Go2 が進もうとしている向きです。</span><span id="sim-hint" hidden>シミュレーションでは、地図をクリックするかドラッグするとリモコンが動きます（白い丸が本当の位置）。</span></figcaption>
-      </figure>
-      <dl class="facts">
-        <div><dt>Go2</dt><dd id="go2-position">待機中</dd></div>
-        <div><dt>リモコン</dt><dd id="uwb-position">待機中</dd></div>
-        <div><dt>距離・相対方向</dt><dd id="uwb-relative">—</dd></div>
-        <div><dt>UWB チャンネル</dt><dd id="uwb-channel">—</dd></div>
-        <div id="obstacle-row" hidden><dt id="obstacle-label">LiDAR 点群</dt><dd id="obstacle-info">—</dd></div>
+      <dl class="foverlay fbottom ffacts">
+        <div><dt>Go2</dt><dd id="go2-position">—</dd></div>
+        <div><dt>リモコン</dt><dd id="uwb-position">—</dd></div>
+        <div><dt>距離</dt><dd id="uwb-relative">—</dd></div>
+        <div id="obstacle-row" hidden><dt id="obstacle-label">LiDAR</dt><dd id="obstacle-info">—</dd></div>
       </dl>
     </section>
-    <section id="camera-card" class="card" aria-labelledby="camera-title" hidden>
-      <h2 id="camera-title" class="label">Go2 の前のカメラ</h2>
-      <figure class="map-figure">
-        <div class="map-box camera-box">
-          <img id="camera-view" class="camera-view" alt="Go2 の前のカメラの映像" hidden>
-          <p id="camera-empty" class="camera-empty">映像を待っています…</p>
-        </div>
-        <figcaption id="camera-caption">Go2 の前のカメラの最新の映像です。</figcaption>
-      </figure>
+    <section id="camera-card" class="fpane fpane-camera" aria-label="Go2 の前のカメラ" hidden>
+      <img id="camera-view" class="fcamera" alt="Go2 の前のカメラの映像" hidden>
+      <p id="camera-empty" class="fcamera-empty">映像を待っています</p>
+      <div class="foverlay ftop"><span class="fchip fchip-dark">カメラ</span></div>
     </section>
   </main>
 </body>

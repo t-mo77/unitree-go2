@@ -4,7 +4,7 @@
   /gazebo/front_camera/image（sensor_msgs/Image）を受け、PNG にする。偽の Go2 には画像が無い。
 - 実機（VideoHubCamera）：Go2 の動画サービス videohub に GetImageSample（API 1001）を頼み、
   返ってきた JPEG（Response.binary）をそのまま使う。unitree_sdk2 の VideoClient と同じ窓口。
-  **まだ実機で試していない。** ページが画像を見ている間（最後の要求から DEMAND_S 秒）だけ頼む。
+  実機で映ることを確かめた。ページが画像を見ている間（最後の要求から DEMAND_S 秒）だけ頼む。
 
 どちらも latest() で (受けた時刻 time.monotonic(), Content-Type, バイト列) か None を返す。
 """
