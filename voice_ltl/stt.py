@@ -101,6 +101,8 @@ class Transcriber:
         if self.is_silent(audio):
             return ""
         self.load()
+        # beam_size は 5 のまま。beam_size=1 と without_timestamps=True は、small で「止まって」を
+        # 「と待って」と書くことがあり（5 回のうち 1 回）、速さもほとんど変わらなかった（docs/follow_voice.md）
         segments, _ = self._model.transcribe(
             io.BytesIO(audio), language="ja", vad_filter=False, beam_size=5
         )
