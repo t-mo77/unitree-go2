@@ -135,6 +135,71 @@ test("the threshold follows the noise floor", () => {
   assert.equal(segments(noisy).length, 1);
 });
 
+// 歩いている Go2 の足音のような、短く繰り返す大きい音を重ねる（既定：40 ms・振幅 0.05 を 0.24 s ごと。
+// phase で 20 ms の塊の切れ目とのずれを変える。ずれると 40 ms の音が 3 塊にかかり、区切りを始める）
+function withSteps(samples, { length = 0.04, every = 0.24, level = 0.05, phase = 0 } = {}) {
+  const next = random(9);
+  return samples.map((x, i) => {
+    const t = i / RATE - phase;
+    return ((t % every) + every) % every < length ? x + (next() < 0.5 ? -level : level) : x;
+  });
+}
+
+// 区切りの [送った時刻 s, 長さ s] の一覧（20 ms の塊ずつ push する）
+function heard(samples) {
+  const found = [];
+  let now = 0;
+  const segmenter = new VoiceSegmenter({
+    sampleRate: RATE, onSegment: (s) => found.push([now, s.length / RATE]),
+  });
+  for (let i = 0; i < samples.length; i += FRAME) {
+    now = Math.min(i + FRAME, samples.length) / RATE;
+    segmenter.push(samples.subarray(i, i + FRAME));
+  }
+  return found;
+}
+
+test("footsteps alone make no segment", () => {
+  // 40 ms の足音は、塊の切れ目にどうかかっても 3 塊（60 ms）まで。区切りを始めても送らない
+  for (const phase of [0, 0.005, 0.01, 0.015]) {
+    assert.deepEqual(heard(withSteps(quiet(12), { phase })), [], `phase ${phase}`);
+  }
+  assert.deepEqual(heard(withSteps(quiet(12), { length: 0.06 })), [], "60 ms on the frames");
+});
+
+test("a stop said while walking is sent within about 1 s of its end", () => {
+  // 足音が 0.5 s の静かさを途切れさせても、区切りは言い終わりの 0.5 s あとに終わる（4 s まで待たない）
+  for (const phase of [0, 0.01]) {
+    const found = heard(withSteps(join(quiet(3), voice(0.8), quiet(4)), { phase }));
+    assert.equal(found.length, 1, `phase ${phase}: ${JSON.stringify(found)}`);
+    const [at, length] = found[0];
+    assert.ok(at >= 3.8 + 0.5 - 0.02 && at <= 3.8 + 1.0, `phase ${phase}: sent at ${at} s`);
+    assert.ok(length >= 0.8 + 0.5, `phase ${phase}: segment length ${length}`);   // 声が丸ごと入っている
+  }
+});
+
+test("speech after a max-length cut is not lost while walking", () => {
+  // 5 s 話し続けて 4 s で切ったあとも、足音の中で言った「止まって」を聞く
+  for (const phase of [0, 0.01]) {
+    const found = heard(withSteps(join(quiet(1), voice(5), quiet(3), voice(0.8), quiet(3)), { phase }));
+    assert.equal(found.length, 2, `phase ${phase}: ${JSON.stringify(found)}`);
+    near(found[0][1], 4.0, 0.021, `phase ${phase}: cut segment`);
+    const [at] = found[1];
+    assert.ok(at >= 9.8 + 0.5 - 0.02 && at <= 9.8 + 1.0, `phase ${phase}: sent at ${at} s`);
+  }
+});
+
+test("a max-length cut does not leave the segmenter deaf while a beeping sound goes on", () => {
+  // 0.5 s ごとの 0.1 s の音（足音より長い）は、0.5 s の静かさを作らない。区切りは 4 s で切れ、
+  // 切ったあとは 1 s で聞き直す（静かになるのを待ち続けない）
+  const found = heard(withSteps(quiet(14), { length: 0.1, every: 0.5, level: 0.1 }));
+  assert.ok(found.length >= 3, `segments: ${JSON.stringify(found)}`);
+  for (let i = 1; i < found.length; i++) {
+    near(found[i - 1][1], 4.0, 0.021, `segment ${i}`);
+    assert.ok(found[i][0] - found[i - 1][0] <= 4.0 + 1.0 + 0.5 + 0.02, `segments: ${JSON.stringify(found)}`);
+  }
+});
+
 test("reset forgets a half-heard voice", () => {
   const found = [];
   const segmenter = new VoiceSegmenter({ sampleRate: RATE, onSegment: (s) => found.push(s) });

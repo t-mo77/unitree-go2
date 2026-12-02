@@ -219,7 +219,7 @@ docker compose run --rm --no-deps follow python3 -m pytest -q -m "not slow" test
 
 追尾のページは、開いたらすぐ PC のマイクを聞きます。スイッチはありません（最初の 1 回だけ、マイクの許可を聞かれます）。
 「来て」で追尾を始め、「止まって」で止めます。止めるボタンと純正リモコンは、いつでも使えます。
-文字にするのは PC の Whisper（`voice_ltl/stt.py`）です。言い終わりから動くまで約 2 秒です（シミュレーションで測った数）。
+文字にするのは PC の Whisper（`voice_ltl/stt.py`）です。言い終わりから動くまで約 2 秒です（シミュレーションの、足音の無いところで測った数）。
 `env.txt` に `FOLLOW_VOICE=0` と書くと切れます。**実機ではまだ試していません。**
 使い方、言葉と決め方、測った数は [docs/follow_voice.md](docs/follow_voice.md)。
 

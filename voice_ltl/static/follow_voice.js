@@ -9,9 +9,16 @@
      未満のもの（物音）は捨てる。半分で数えるのは、ふつうの速さの「来て」は大きい部分が「て」の
      0.10 s ほどしかなく（Kyoko の読み上げを Chrome の偽のマイクで聞かせて測った）、大きさだけでは
      0.1 s の物音と見分けられないため。前の小さい「き」と、声の消えぎわも長さに入れる（区切りの
-     始めと終わりは、しきい値で決めたまま）。maxMs に届いたら切り、そのあとは
-     静かになるまで次を始めない（その間の音は背景とみなして雑音の下限に入れる。テレビや
-     機械の音が続いても、声の操作がずっと止まったままにならないように）。
+     始めと終わりは、しきい値で決めたまま）。
+     しきい値を続けて越えるのが IMPULSE_MS（60 ms、塊 3 つ）までの大きい音（歩く Go2 の足音・
+     物音）は、話し終わりの待ちを戻さない（その間も静かな時間として数える）。足音が 0.5 s の
+     静かさを途切れさせても、区切りは言い終わりの endSilenceMs あとに終わる。また、塊 3 つより
+     長く続けて越える音が 1 つも無い区切り（足音だけ）は送らない。40 ms の足音は、塊の切れ目に
+     どうかかっても塊 3 つまで。もっと長い足音は区切りを延ばす（maxMs で切れる）。
+     maxMs に届いたら切り、そのあとは静かになるまで、ただし COOLDOWN_MAX_MS（1 s）までは次を
+     始めない（その間の音は背景とみなして雑音の下限に入れる。テレビや機械の音が続いても、声の
+     操作がずっと止まったままにならないように。雑音の下限の 3 倍を越える音がくり返して
+     静かにならなくても、1 s で聞き直す）。
    - VoiceQueue：区切りを 1 つずつ PC に送る。送っている間に来た区切りは、順に待たせる。
    - downsample・encodeWav：区切りを 16 kHz・16 bit・mono の WAV にする（POST /api/voice）。
    - voiceAction：PC の答え（command）から、ページがすることを決める。 */
@@ -25,6 +32,8 @@
   const NOISE_RATE = 0.05;   // 雑音の下限の指数平均の係数（声でない塊ごと）
   const NOISE_FACTOR = 3;    // しきい値は雑音の下限のこの倍（と threshold の大きい方）
   const SOFT_RATIO = 0.5;    // 話した長さは、しきい値のこの倍を越える塊で数える
+  const IMPULSE_MS = 60;     // 大きい音がこれまでしか続かなければ、足音や物音とみなす [ms]
+  const COOLDOWN_MAX_MS = 1000;   // maxMs で切ったあと、次を始めないのはこれまで [ms]
   // 「来て」は、言い終わりから答えが来るまでがこれより長ければ始めない [ms]
   // （モデルの読み込み中などで答えが遅れ、忘れたころに動き出さないように）
   const COME_MAX_AGE_MS = 10000;
@@ -58,6 +67,8 @@
       this.endSilenceFrames = frames(endSilenceMs);
       this.minFrames = frames(minMs);
       this.maxFrames = frames(maxMs);
+      this.impulseFrames = frames(IMPULSE_MS);
+      this.cooldownFrames = frames(COOLDOWN_MAX_MS);
       this.reset();
     }
 
@@ -68,7 +79,10 @@
       this.preRoll = [];     // 話し始めの前の塊（preRollMs 分まで）
       this.pending = [];     // しきい値を越えた塊（startFrames に届くまで）
       this.segment = [];
-      this.silent = 0;       // 続けて下回った塊の数
+      this.silent = 0;       // 声が続かなくなってからの塊の数（足音や物音の塊も数える）
+      this.run = 0;          // しきい値を続けて越えている塊の数
+      this.longest = 0;      // 聞いている区切りの中で、いちばん長く続けて越えた塊の数
+      this.cooled = 0;       // cooldown に入ってからの塊の数
       this.partial = new Float32Array(this.frameSize);
       this.filled = 0;
     }
@@ -93,11 +107,14 @@
       const level = rms(frame);
       const loud = level > Math.max(this.threshold, this.noise * NOISE_FACTOR);
       if (!loud || this.state === "cooldown") this.noise += NOISE_RATE * (level - this.noise);
+      this.run = loud ? this.run + 1 : 0;
+      // 声（や長い音）が続いているか。impulseFrames までの大きい音（足音・物音）は数えない
+      const sounding = this.run > this.impulseFrames;
 
       if (this.state === "cooldown") {
         this.keep([frame]);
-        this.silent = loud ? 0 : this.silent + 1;
-        if (this.silent >= this.endSilenceFrames) {
+        this.silent = sounding ? 0 : this.silent + 1;
+        if (this.silent >= this.endSilenceFrames || ++this.cooled >= this.cooldownFrames) {
           this.state = "idle";
           this.silent = 0;
         }
@@ -112,12 +129,14 @@
         this.state = "speech";
         this.segment = [...this.preRoll, ...this.pending];
         this.silent = 0;
+        this.longest = this.run;
         this.preRoll = [];
         this.pending = [];
         if (this.segment.length >= this.maxFrames) this.finish("cooldown");
       } else {
         this.segment.push(frame);
-        if (loud) {
+        this.longest = Math.max(this.longest, this.run);
+        if (sounding) {
           this.silent = 0;
         } else if (++this.silent >= this.endSilenceFrames) {
           this.finish("idle");
@@ -136,12 +155,15 @@
     finish(next) {
       const { segment } = this;
       const spoken = this.spoken(segment);
+      const voiced = this.longest > this.impulseFrames;   // 足音や物音だけの区切りは送らない
       this.state = next;
       this.segment = [];
       this.silent = 0;
+      this.longest = 0;
+      this.cooled = 0;
       this.preRoll = [];
       this.keep(segment);   // 区切りの終わりが、次の区切りの前の余白になる
-      if (spoken >= this.minFrames) this.onSegment(concat(segment));
+      if (voiced && spoken >= this.minFrames) this.onSegment(concat(segment));
     }
 
     /** 話した長さ [塊]：しきい値の半分を越える最初の塊から最後の塊まで（間の静かな塊も数える）。 */
