@@ -11,7 +11,9 @@
 
 VoiceListener は、ページが送る声の区切り（POST /api/voice）を 1 つずつ文字にして決める。
 文字にできないとき（モデルが読めない・文字起こしの例外）は、例外を出さずに error の文を返す
-（声の失敗は追尾に影響させない）。
+（声の失敗は追尾に影響させない）。warm_up でモデルを先に読んでいる間（初回はダウンロードで
+数分かかる）に届いた区切りは、待たせずに MODEL_LOADING の文を返す。待たせると、読み終わって
+から「止まって」を実行し、その間にボタンで始めた追尾を止めてしまうため。
 """
 
 import logging
@@ -23,6 +25,7 @@ log = logging.getLogger(__name__)
 
 MAX_VOICE_BYTES = 1_000_000  # 声の区切り 1 つの上限 [byte]（16 kHz・16 bit・mono で約 31 s）
 HEAR_FAILED = "聞き取れませんでした（音声認識を準備できません）"
+MODEL_LOADING = "音声認識のモデルを読み込んでいます（読み終わるまで、声では操作できません）"
 
 # normalize した後の形で書く（部分一致）
 STOP_WORDS: tuple[str, ...] = ("止まって", "とまって", "止まれ", "とまれ", "すとっぷ", "止めて", "とめて", "停止")
@@ -71,9 +74,13 @@ class VoiceListener:
     def __init__(self, transcriber: Callable[[bytes], str]):
         self._transcriber = transcriber
         self._lock = threading.Lock()
+        self._loading = threading.Event()   # warm_up がモデルを読んでいる間
 
     def hear(self, audio: bytes) -> dict:
-        """{"text": 文字, "command": "stop"・"come"・None}。文字にできなければ "error" も付ける。"""
+        """{"text": 文字, "command": "stop"・"come"・None}。文字にできなければ "error" も付ける。
+        warm_up がモデルを読んでいる間は、待たずに MODEL_LOADING を返す。"""
+        if self._loading.is_set():
+            return {"text": "", "command": None, "error": MODEL_LOADING}
         with self._lock:
             try:
                 text = self._transcriber(audio)
@@ -89,10 +96,14 @@ class VoiceListener:
         load = getattr(self._transcriber, "load", None)
         if not callable(load):
             return
-        with self._lock:
-            try:
-                load()
-            except Exception:
-                # 意図: 先読みの失敗は起動を止めない。最初の hear がもう一度読みにいき、
-                # 読めなければ HEAR_FAILED の文になる。
-                log.exception("音声認識のモデルを先に読めませんでした")
+        self._loading.set()
+        try:
+            with self._lock:
+                try:
+                    load()
+                except Exception:
+                    # 意図: 先読みの失敗は起動を止めない。最初の hear がもう一度読みにいき、
+                    # 読めなければ HEAR_FAILED の文になる。
+                    log.exception("音声認識のモデルを先に読めませんでした")
+        finally:
+            self._loading.clear()

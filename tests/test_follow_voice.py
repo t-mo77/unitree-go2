@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 from voice_ltl import follow
 from voice_ltl.stt import Transcriber
-from voice_ltl.voice_command import MAX_VOICE_BYTES, VoiceListener
+from voice_ltl.voice_command import MAX_VOICE_BYTES, MODEL_LOADING, VoiceListener
 
 PAGE = "http://localhost:8810"
 AUDIO = b"RIFF....WAVE"  # 中身は見ない（transcriber が偽物）
@@ -155,6 +155,41 @@ def test_listener_warm_up_loads_once_and_keeps_errors_in_the_log(caplog):
     listener.warm_up()                     # 例外は外に出さない
     assert "ネットがありません" in caplog.text
     VoiceListener(lambda audio: "").warm_up()   # load の無い transcriber は何もしない
+
+
+def test_voice_heard_while_the_model_loads_is_answered_at_once():
+    """先読み（warm_up）でモデルを読んでいる間（初回はダウンロードで数分）に届いた声は、待たせずに
+    読み込み中の文を返す。待たせると、読み終わってから「止まって」を実行し、その間にボタンで
+    始めた追尾を止めてしまう。"""
+    loading = threading.Event()
+    release = threading.Event()
+
+    class SlowToLoad:
+        def load(self):
+            loading.set()
+            release.wait(5)
+
+        def __call__(self, audio):
+            return "止まって"
+
+    listener = VoiceListener(SlowToLoad())
+    warm = threading.Thread(target=listener.warm_up)
+    warm.start()
+    try:
+        assert loading.wait(5)
+        track = Mock()
+        client = _client(track, listener)
+        response = _post(client)
+        assert response.status_code == 200
+        assert response.json() == {"text": "", "command": None, "error": MODEL_LOADING,
+                                   "message": MODEL_LOADING}
+        assert "読み込んでいます" in MODEL_LOADING
+        track.stop.assert_not_called()
+    finally:
+        release.set()
+        warm.join(5)
+    assert _post(client).json()["command"] == "stop"   # 読み終わったら聞く
+    track.stop.assert_called_once_with(confirm=True)
 
 
 def test_transcriber_load_is_idempotent(monkeypatch):
