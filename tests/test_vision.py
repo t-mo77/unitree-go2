@@ -116,9 +116,26 @@ def test_connection_error_keeps_its_message():
         judge(IMAGE, "image/jpeg")
 
 
+@pytest.mark.parametrize("status,reply,shape", [(500, GOOD, "500"), (200, "not json", "unreadable"),
+                                                (200, {"person_visible": True}, "wrong shape")])
+def test_errors_never_log_image_or_key(caplog, status, reply, shape):
+    # 相手が送った本文（画像の data URL とキー）をそのまま返してきても、ログには出さない。
+    # キーは「秘密らしい言葉」を含まない形にし、どれもログに出る先頭 300 字の中の別々の行に置く
+    # （_redacted_head が行ごと伏せるだけでは守れないことを確かめるため）。
+    key = "k9Zq7Lp2"
+    echo = f"upstream said:\nkey {key}\ndata:image/jpeg;base64,{B64}\n"
+    judge = OpenRouterVision(key, "m", post=fake_post({}, reply=reply, status=status, text=echo))
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(VisionError):
+            judge(IMAGE, "image/jpeg")
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    assert caplog.records                      # 何かは出している
+    assert B64[:40] not in logged
+    assert key not in logged
+
+
 @pytest.mark.parametrize("status,reply", [(500, GOOD), (200, "not json")])
-def test_errors_never_log_image_or_key(caplog, status, reply):
-    # 相手が送った本文（画像の data URL とキー）をそのまま返してきても、ログには出さない
+def test_errors_never_log_a_secretish_key(caplog, status, reply):
     echo = f'{{"echo": "data:image/jpeg;base64,{B64}", "auth": "secret-key-123"}}'
     judge = OpenRouterVision("secret-key-123", "m", post=fake_post({}, reply=reply, status=status, text=echo))
     with caplog.at_level(logging.DEBUG):

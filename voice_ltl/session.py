@@ -416,13 +416,14 @@ class Session:
             n = self._transcribing = self._arrive()
         self._dispatch(("audio", n, audio))
 
-    def submit_formula(self, formula: str, label: str) -> int | None:
+    def submit_formula(self, formula: str, label: str, expect_gen: int | None = None) -> int | None:
         """A formula without the LLM (the watch's turns): the same check, supervisor and executor
         as an instruction, as run_formula does. `label` is the instruction's text in the log.
-        Refused (None) while status() is BUSY, so it never cuts into a voice instruction.
-        Returns the generation it runs as."""
+        Refused (None) while status() is BUSY, so it never cuts into a voice instruction, and,
+        given expect_gen, unless the generation is still that one (a stop or an instruction since
+        then refuses it, under the same lock). Returns the generation it runs as."""
         with self._lock:
-            if self.status() in BUSY:
+            if self.status() in BUSY or (expect_gen is not None and expect_gen != self._gen):
                 return None
             gen = self._accept_text(label, None, self._arrive())
             scene = self._scene

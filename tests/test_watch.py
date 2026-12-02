@@ -36,8 +36,8 @@ class FakeDriver:
     def generation(self):
         return self.gen
 
-    def submit_formula(self, formula, label):
-        if self._status in BUSY:
+    def submit_formula(self, formula, label, expect_gen=None):
+        if self._status in BUSY or (expect_gen is not None and expect_gen != self.gen):
             return None
         self.gen += 1
         self.formulas.append((formula, label))
@@ -405,3 +405,71 @@ def test_end_to_end_with_fake_go2_still_camera_and_fake_vision(tmp_path):
     session.stop()                                # 止めると見守りも止まる
     drive(0.2)
     assert watch.snapshot(link.now)["state"] == "off"
+
+
+# ---------------- 最終レビューで見つかった穴 ----------------
+
+def test_stop_while_the_ai_answers_a_confirm_sends_nothing():
+    rig = Rig([0.9], WatchConfig(confirm_s=1.0))
+    rig.watch.start(0.0)
+    rig.run(0.2)
+    assert rig.state() == "confirming"
+
+    def judge(img, ct):
+        rig.watch.on_session_stop()               # 「止まって」が AI の返事を待つ間に来た
+        return Verdict(True, 0.9, "x")
+    rig.watch.judge = judge
+    rig.run(1.5)
+    assert rig.notifier.sent == [] and rig.state() == "off"
+
+
+def test_stop_while_the_ai_answers_a_scan_shot_turns_nothing():
+    rig = Rig()
+
+    def judge(img, ct):
+        rig.watch.on_session_stop()
+        return Verdict(False, 0.0, "x")
+    rig.watch.judge = judge
+    rig.watch.start(0.0)
+    rig.run(1)
+    assert rig.driver.formulas == [] and rig.state() == "off"
+
+
+def test_turn_is_refused_when_the_session_moved_on():
+    # Session の stop（generation が進む）が、止めの合図より先に旋回の頼みとぶつかっても受け付けない
+    rig = Rig([0.0] * 4)
+    rig.watch.start(0.0)
+    rig.run(0.1)                                  # 1 枚目のあと、次は旋回
+    rig.driver.gen += 1
+    rig.run(0.1)
+    assert rig.driver.formulas == []
+
+
+def test_start_does_not_swallow_a_session_stop():
+    rig = Rig([0.0] * 4)
+    rig.driver.set_status("executing")
+    rig.watch.start(0.0)
+    rig.run(0.1, finish_turns=False)
+    assert rig.state() == "waiting"
+    rig.watch.on_session_stop()
+    rig.watch.start(rig.t)                        # 別のタブから「始める」
+    rig.run(0.1, finish_turns=False)
+    assert rig.state() == "off"
+
+
+def test_confirm_waits_while_busy_and_rescans_if_the_go2_moved():
+    rig = Rig([0.9, 0.0, 0.0, 0.0, 0.0], WatchConfig(confirm_s=1.0))
+    rig.watch.start(0.0)
+    rig.run(0.2)
+    assert rig.state() == "confirming"
+    rig.driver.set_status("executing")            # 声の指示で Go2 が動いている
+    rig.driver.gen += 1
+    rig.run(2, finish_turns=False)
+    assert rig.state() == "confirming" and len(rig.judge.calls) == 1   # 動いている間は撮らない
+    rig.driver.set_status("done")
+    rig.run(0.1)
+    snap = rig.snap()
+    assert snap["state"] == "waiting" and snap["next_scan_in"] == 0.0
+    assert "やり直します" in snap["message"]
+    rig.run(0.1)
+    assert len(rig.judge.calls) == 2 and rig.notifier.sent == []

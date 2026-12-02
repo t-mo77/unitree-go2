@@ -222,8 +222,8 @@ docker compose run --rm --no-deps app python3 -m voice_ltl.watch_check watch_sam
 
 実機（班の Linux PC）で確かめる。**まだ実機で試していません。** 安全の約束は [docs/real_robot.md](docs/real_robot.md) のとおりです（前方 1 m と周りを空ける、リモコンを持った人がそばにいる）。
 
-1. `env.txt` を本物の AI にします（実機では偽の AI は使えず、「見守りを始める」が断られます）。
-2. `docker compose -f compose.robot.yaml up`（Docker なしなら `bash scripts/run_local.sh robot`）で起動します。ログに「見守り: http://localhost:8810/watch」と出ます。「見守りは使えません」と出たら、カメラが使えていません。
+1. `env.txt` を本物の AI にします（Gazebo と実機では偽の AI は使えず、「見守りを始める」が断られます）。
+2. `docker compose -f compose.robot.yaml up`（Docker なしなら `bash scripts/run_local.sh robot`）で起動します。ログに「見守り: http://localhost:8810/watch」と出ます（「見守りは使えません」と出たら、見守りを作れていません）。始めたあとに「カメラから写真が来ません」と出たら、実機のカメラから写真が届いていません。
 3. <http://localhost:8810/watch> で「見守りを始める」を押し、最初の写真が出るか（実機のカメラ）、Go2 が左に 3 回回って 4 枚撮るかを見ます。
 
 ## 詳しい説明

@@ -93,3 +93,11 @@ def test_new_voice_instruction_supersedes_formula(tmp_path):
     drive(sess, link, 1)
     sess.submit_text("挨拶して")
     assert sess.generation() != gen
+
+
+def test_submit_formula_refused_for_a_stale_generation(tmp_path):
+    sess, _ = make(tmp_path, FakeLLM([]))
+    g = sess.generation()
+    sess.stop()                                   # 止めると generation が進む
+    assert sess.submit_formula("F turned_left", "（見守り）", expect_gen=g) is None
+    assert sess.submit_formula("F turned_left", "（見守り）", expect_gen=sess.generation()) is not None

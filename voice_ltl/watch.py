@@ -38,6 +38,7 @@ MSG_NOBODY_FALLEN = "見回しました：倒れている人は見つかりま�
 MSG_CONFIRM_NO = "確かめたところ、倒れていませんでした"
 MSG_ALERTED = "家族に連絡しました（モック）"
 MSG_STOPPED = "見守りを止めました"
+MSG_MOVED_RESCAN = "確かめる前に声の指示で Go2 が動いたので、見回しからやり直します"
 CONFIRM_LABEL = "確かめ"
 
 
@@ -117,6 +118,11 @@ class Watch:
         self._after_turn = False         # 撮る段階が旋回の直後か（settle_s を待つ）
         self._index = 0                  # 一周の何枚目か（0 から）
         self._gen: int | None = None     # 頼んだ旋回の generation
+        # Session の generation：この見回しで Go2 の向きが決まったとき（見回しの始め・旋回の終わり）。
+        # 旋回はこの generation のときだけ受け付けさせ（止め・声の指示が間に入ったら断られる）、
+        # 確かめのときに変わっていたら、Go2 が動いたとみなして見回しからやり直す
+        self._scan_gen: int | None = None
+        self._confirm_gen: int | None = None
         self._turn_started = 0.0
         self._shots: list[_Shot] = []    # 最後の見回し（と確かめ）の写真
         self._kept: dict[int, _Shot] = {}   # 連絡に使った写真（画面から引けるように消さない）
@@ -129,9 +135,9 @@ class Watch:
         if self.refuse_start:
             return self.refuse_start
         with self._lock:
-            self._halt.clear()
-            if self._state != "off":
+            if self._state != "off":     # 動いている見守りに届いた止めの合図は消さない
                 return None
+            self._halt.clear()           # 止まっている間に届いた古い合図だけ消す
             self._epoch += 1
             self._message = ""
             self._to_waiting(now, next_scan=now)
@@ -170,6 +176,10 @@ class Watch:
         epoch, kind, data = job
         verdict, error = self._ask(data, kind)    # ロックの外（数秒かかることがある）
         with self._lock:
+            if self._halt.is_set():               # 返事を待つ間に Session が止まった：答えは使わない
+                self._halt.clear()
+                self._to_off(MSG_STOPPED)
+                return
             if epoch == self._epoch and self._phase == "judging":
                 self._judged(now, kind, data, verdict, error)
 
@@ -181,10 +191,18 @@ class Watch:
                 self._state = "scanning"
                 self._shots = []
                 self._index = 0
+                self._scan_gen = self.session.generation()
                 self._begin_capture(now, after_turn=False)
                 return self._capture(now)
         elif s == "confirming" and p is None:
             if now >= self._confirm_at:
+                if self.session.status() in BUSY:      # Go2 が動いている・声が来ている間は撮らない
+                    return None
+                if self.session.generation() != self._confirm_gen:
+                    # 30 秒の間に声の指示で Go2 が動いた：別の向きの写真で確かめず、見回しからやり直す
+                    self._message = MSG_MOVED_RESCAN
+                    self._to_waiting(now, next_scan=now)
+                    return None
                 self._begin_capture(now, after_turn=False)
                 return self._capture(now)
         elif p == "capture":
@@ -244,6 +262,7 @@ class Watch:
         elif likelihood >= self.config.suspect:
             self._state = "confirming"
             self._phase = None
+            self._confirm_gen = self._scan_gen     # この写真を撮った向きのときの generation
             self._confirm_at = now + self.config.confirm_s
             self._message = f"倒れているかもしれません。{self.config.confirm_s:g} 秒後に確かめます"
         elif self._index + 1 >= self.config.shots:
@@ -255,7 +274,7 @@ class Watch:
     def _turn(self, now: float) -> None:
         gen = None
         if self.session.status() not in BUSY:
-            gen = self.session.submit_formula(TURN_FORMULA, TURN_LABEL)
+            gen = self.session.submit_formula(TURN_FORMULA, TURN_LABEL, expect_gen=self._scan_gen)
         if gen is None:
             self._message = MSG_VOICE_FIRST
             self._to_waiting(now)
@@ -272,6 +291,7 @@ class Watch:
         status = self.session.status()
         if status == "done":
             self._index += 1
+            self._scan_gen = self._gen             # 向きが決まった：次の旋回・確かめはこの generation で
             self._begin_capture(now, after_turn=True)
         elif status == "error":
             self._fail(now, MSG_TURN_FAILED)

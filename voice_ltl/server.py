@@ -12,7 +12,7 @@
 
 The watch (voice_ltl/watch.py; only when create_app gets watch=):
 - GET /watch                the watch page (static/watch.html)
-- POST /api/watch/start     204; 409 with the reason when it cannot start (a real Go2 with the fake AI)
+- POST /api/watch/start     204; 409 with the reason when it cannot start (Gazebo or a real Go2 with the fake AI)
 - POST /api/watch/stop | now | ack   204 (stop / look around now / the alert was seen)
 - GET /api/watch/shot/N     a photo of the last look-around (or of an alert); 404 when gone
 - POST /api/watch/camera    {"name": str}: the fake camera's picture; 404 without one, 400 unknown
@@ -74,7 +74,8 @@ REPO = Path(__file__).resolve().parents[1]
 WORKDIR = REPO / "out"
 WATCH_SAMPLES = REPO / "watch_samples"   # the user's own photos for the fake camera (git-ignored)
 WATCH_WS_PERIOD = 0.5  # [s] between two snapshots on /ws/watch
-MSG_ROBOT_FAKE_VISION = "実機では偽の AI は使えません（env.txt の WATCH_VISION=openrouter）"
+# The fake AI answers from the picture's name: only the fake Go2's still camera has names
+MSG_FAKE_VISION_REFUSED = "Gazebo と実機では偽の AI は使えません（env.txt の WATCH_VISION=openrouter）"
 MAX_AUDIO_BYTES = 10 * 1024 * 1024  # [byte] the largest recording /api/audio takes (SEC-2): 413
 # Design §5: shown before motion (README and docs/real_robot.md 「安全の注意」). Logged on start-up; the page has it too.
 SAFETY_CAUTION = "前方 1 m と周りを空けてください。リモコンを持った人が、必ずそばにいてください。"
@@ -411,7 +412,7 @@ def make_watch(env: Mapping[str, str], kind: str, link: "RosLink", session: Sess
     except ValueError:
         camera.close()
         raise
-    refuse = MSG_ROBOT_FAKE_VISION if kind == "robot" and label == FAKE_LABEL else None
+    refuse = MSG_FAKE_VISION_REFUSED if kind != "fake" and label == FAKE_LABEL else None
     watch = Watch(session, camera, judge, MockNotifier(), config, label, refuse)
     session.add_stop_listener(watch.on_session_stop)
     return watch
