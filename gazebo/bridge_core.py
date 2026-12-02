@@ -54,10 +54,10 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
-from go2_nl_control.actions import (BALANCE_STAND, CONTENT, DANCE1, HEART, HELLO, LYING, MOVE,
+from go2_nl_control.actions import (BALANCE_STAND, CLASSIC_WALK, CONTENT, DANCE1, HEART, HELLO, LYING, MOVE,
                                     RISE_SIT, SCRAPE, SIT, STAND_DOWN, STAND_UP, STANDING,
                                     STOP_MOVE, STRETCH, state_from_error_code)
-from sim.sim_core import BOX_HEIGHT, FOOTPRINT, Box
+from sim.sim_core import BOX_HEIGHT, FOOTPRINT, GAIT_S, Box, ClassicWalkState
 from voice_ltl.objects import DEFAULT_SIZE, ID_RE, MAX_SIZE, Obj, format_message
 
 # ---- /control_input の command（unitree_guide controller） ----
@@ -156,6 +156,7 @@ _API_NAMES = {
     BALANCE_STAND: "BalanceStand", STOP_MOVE: "StopMove", STAND_UP: "StandUp",
     STAND_DOWN: "StandDown", MOVE: "Move", SIT: "Sit", RISE_SIT: "RiseSit", HELLO: "Hello",
     STRETCH: "Stretch", CONTENT: "Content", DANCE1: "Dance1", SCRAPE: "Scrape", HEART: "Heart",
+    CLASSIC_WALK: "ClassicWalk",
 }
 
 
@@ -229,7 +230,7 @@ def _distance(state: str, goal: str) -> int:
     return n if state == goal else 99
 
 
-class BridgeCore:
+class BridgeCore(ClassicWalkState):
     """指令を受けて、controller に送る入力と error_code を決める。"""
 
     def __init__(self, now: float, sim_now: Optional[float] = None,
@@ -319,9 +320,10 @@ class BridgeCore:
             self._go(TROTTING, sim + RISE_WALK_S)
             self._finish(now, STAND_S, 1013)
             self._note(f"{name}（Gazebo では伏せからの立ち上がりで代用）")
-        elif api_id in GESTURES and posture == STANDING:
+        elif api_id in GESTURES and posture == STANDING or self.takes_classic_walk(api_id, parameter, posture):
             self._stop(sim)
-            self._finish(now, GESTURE_S, 1013)
+            self.classic |= api_id == CLASSIC_WALK
+            self._finish(now, GAIT_S if api_id == CLASSIC_WALK else GESTURE_S, 1013)
             self._note(f"{name}（Gazebo では再現なし）")
         elif api_id == MOVE and code in (1013, 1015):
             self._move(parameter, now, sim)

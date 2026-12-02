@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import pytest
-from go2_nl_control.actions import (BALANCE_STAND, CONTENT, DANCE1, HEART, HELLO, LYING, MOVE,
+from go2_nl_control.actions import (BALANCE_STAND, CLASSIC_WALK, CONTENT, DANCE1, HEART, HELLO, LYING, MOVE,
                                     RISE_SIT, SCRAPE, SIT, SITTING, STAND_DOWN, STAND_UP,
                                     STANDING, STOP_MOVE, STRETCH, UNKNOWN)
 from go2_nl_control.perception import PerceptionConfig
@@ -41,6 +41,8 @@ from voice_ltl.llm import FakeLLM, LLMError
 from voice_ltl.ltlf import holds
 from voice_ltl.session import DirectSimLink, Session
 from voice_ltl.world import PROPOSITIONS
+
+from test_session import STAND_S
 
 DT = 0.1
 TRIAL_S = 120.0
@@ -71,8 +73,8 @@ STOP_WAIT_S = 6.0              # how long such a stop waits at most
 
 # The test's own reading of what the Go2 did (not taken from voice_ltl.world).
 POSTURE_PROP = {LYING: "lying", STANDING: "standing", SITTING: "sitting"}   # UNKNOWN: none
-ACTION_API = {"stand": (STAND_UP, BALANCE_STAND), "lie_down": (STAND_DOWN,), "sit": (SIT,),
-              "rise_sit": (RISE_SIT,), "hello": (HELLO,), "stretch": (STRETCH,),
+ACTION_API = {"stand": (STAND_UP, BALANCE_STAND, CLASSIC_WALK), "lie_down": (STAND_DOWN,), "sit": (SIT,),
+              "rise_sit": (RISE_SIT, CLASSIC_WALK), "hello": (HELLO,), "stretch": (STRETCH,),
               "content": (CONTENT,), "heart": (HEART,), "scrape": (SCRAPE,), "dance": (DANCE1,)}
 ACTION_PROP = {"hello": "hello", "stretch": "stretched", "content": "content", "heart": "heart",
                "scrape": "scraped", "dance": "danced", "forward": "moved_forward",
@@ -572,7 +574,8 @@ def test_fuzz_reaches_the_interesting_cases(trials):
     assert len(trials) >= 30
     assert total["instructions"] >= 250 and total["stops"] >= 60 and total["boxes"] >= 100, total
     assert total["events"] >= 200, total            # the session's "イベント:" lines were read
-    assert total["done"] >= 100 and total["error"] >= 50 and total["waiting"] >= 5, total
+    # waiting: 6 with these seeds before the stand ended in ClassicWalk (2 s longer), 3 since
+    assert total["done"] >= 100 and total["error"] >= 50 and total["waiting"] >= 3, total
     assert total["held_moves"] >= 5 and total["stops_mid_move"] >= 5, total
     assert total["switches_mid_run"] >= 50, total
     done = sum((tr.done_formulas for tr in trials), Counter())
@@ -627,7 +630,7 @@ def drive(session, link, seconds):
 def test_bug_c2_1_command_ignored_by_busy_go2_is_reported_done(tmp_path, first, busy_api,
                                                               second, expected_api):
     sess, link = make(tmp_path, first, second)
-    sess.submit_text("一つ目の指示"); drive(sess, link, 5.0)    # stand ends at 4.1 s, then the action
+    sess.submit_text("一つ目の指示"); drive(sess, link, STAND_S + 1.0)    # just after the stand: the action
     require(link.sim.accepted[-1] == busy_api, f"{busy_api} is running in the Go2: {link.sim.accepted}")
     n = len(link.sim.accepted)
     sess.submit_text("二つ目の指示"); drive(sess, link, 15.0)

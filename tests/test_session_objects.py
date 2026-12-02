@@ -22,6 +22,8 @@ from voice_ltl.objects import (DEFAULT_LAYOUT, MSG_NO_POSE, MSG_POSITION_DRIFT, 
                                winding_number)
 from voice_ltl.session import EXEC_ACTIONS, MSG_NO_PATH, DirectSimLink, Session
 
+from test_session import STAND
+
 BOX, CHAIR = DEFAULT_LAYOUT          # box_1 at (2.5, 1.5), chair_1 at (2.5, -1.5)
 FINAL = ("done", "error")
 
@@ -218,7 +220,7 @@ def test_stand_walk_to_the_chair_and_say_hello(tmp_path):
     snap = run_to_the_end(sess, link)
     assert snap["status"] == "done", snap["message"]
     acc = link.sim.accepted
-    assert acc[:2] == [STAND_UP, BALANCE_STAND] and HELLO in acc
+    assert acc[:len(STAND)] == STAND and HELLO in acc
     assert acc.index(HELLO) > max(i for i, a in enumerate(acc) if a == MOVE)
     distance, angle = to_chair(link.sim)
     assert distance <= 1.5 and angle <= 45
@@ -232,7 +234,7 @@ def test_plain_formulas_keep_the_12_state_plant(tmp_path):
     assert len(sess.synthesis.world.states) == 12
     assert sess._grid is None and sess._exec is sess.executor
     assert snap["grid"] is None and snap["plan_cells"] == []
-    assert link.sim.accepted == [STAND_UP, BALANCE_STAND, HELLO]
+    assert link.sim.accepted == [*STAND, HELLO]
 
 
 def turning(snap):

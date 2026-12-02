@@ -4,8 +4,8 @@ import threading
 import time
 
 import pytest
-from go2_nl_control.actions import (BALANCE_STAND, DANCE1, HELLO, LYING, MOVE, RISE_SIT, SIT,
-                                    STAND_DOWN, STAND_UP, STANDING, STOP_MOVE, STRETCH, UNKNOWN)
+from go2_nl_control.actions import (ACTIONS, BALANCE_STAND, CLASSIC_WALK, DANCE1, HELLO, LYING, MOVE, RISE_SIT,
+                                    SIT, STAND_DOWN, STAND_UP, STANDING, STOP_MOVE, STRETCH, UNKNOWN)
 from go2_nl_control.supervisor import BLOCKED
 
 import voice_ltl.session as session_mod
@@ -14,6 +14,8 @@ from voice_ltl.llm import FakeLLM, LLMError
 from voice_ltl.session import DirectSimLink, Session
 
 MSG_POSTURE_UNKNOWN = "Go2 の姿勢がわかりません。リモコンで伏せさせてから、もう一度話してください"
+STAND = [api for api, _ in ACTIONS["stand"].sequence]         # 伏せから立つときに送る（最後に ClassicWalk）
+STAND_S = sum(wait for _, wait in ACTIONS["stand"].sequence)  # 立ち終わるまで [s]
 
 
 def llm_for(*formulas):
@@ -39,11 +41,11 @@ def gestures(link):
 
 
 @pytest.mark.parametrize("formula,expect", [
-    ("F hello", [STAND_UP, BALANCE_STAND, HELLO]),
-    ("F(hello & F danced)", [STAND_UP, BALANCE_STAND, HELLO, DANCE1]),
-    ("(!sitting U hello) & F sitting", [STAND_UP, BALANCE_STAND, HELLO, SIT]),
-    ("G !danced & F stretched", [STAND_UP, BALANCE_STAND, STRETCH]),
-    ("F(hello & X F(hello & X F hello))", [STAND_UP, BALANCE_STAND, HELLO, HELLO, HELLO]),
+    ("F hello", [*STAND, HELLO]),
+    ("F(hello & F danced)", [*STAND, HELLO, DANCE1]),
+    ("(!sitting U hello) & F sitting", [*STAND, HELLO, SIT]),
+    ("G !danced & F stretched", [*STAND, STRETCH]),
+    ("F(hello & X F(hello & X F hello))", [*STAND, HELLO, HELLO, HELLO]),
 ])
 def test_acceptance_gestures(tmp_path, formula, expect):
     sess, link = make(tmp_path, llm_for(formula))
@@ -69,8 +71,8 @@ def test_box_never_cleared_aborts_after_15s(tmp_path):
     link.sim.place_box("front", 0.6)
     sess.submit_text("前に進んで"); drive(sess, link, 10)
     assert sess.snapshot()["status"] == "waiting"
-    assert link.sim.accepted == [STAND_UP, BALANCE_STAND]
-    drive(sess, link, 10)
+    assert link.sim.accepted == STAND
+    drive(sess, link, STAND_S + 6)
     snap = sess.snapshot()
     assert snap["status"] == "error" and "秒待っても" in snap["message"]
     assert MOVE not in link.sim.accepted
@@ -89,7 +91,7 @@ def test_back_box_holds_backward(tmp_path):
     link.sim.place_box("back", 0.6)
     sess.submit_text("後ろに下がって"); drive(sess, link, 8)
     assert sess.snapshot()["status"] == "waiting"
-    assert link.sim.accepted == [STAND_UP, BALANCE_STAND]             # 立ってから箱を見て（R24）
+    assert link.sim.accepted == STAND             # 立ってから箱を見て（R24）
     assert link.sim.x == 0.0                                           # 後退しない
     link.sim.clear_boxes(); link.sim.place_box("back", 0.9)           # 0.75 m 先：下がり始められる
     drive(sess, link, 8)
@@ -126,20 +128,20 @@ def test_readings_while_not_standing_count_as_clear(tmp_path):
     assert sess.snapshot()["front"] == BLOCKED                         # 伏せたまま「あり」
     sess.submit_text("前に進んで"); drive(sess, link, 10)
     snap = sess.snapshot()
-    assert link.sim.accepted == [STAND_UP, BALANCE_STAND]              # 立ち上がった
+    assert link.sim.accepted == STAND              # 立ち上がった
     assert link.sim.posture == STANDING and snap["status"] == "waiting"  # 物があるので待つ
     assert "センサー: front_blocked" in snap["debug_log"] and "前方に物が出た" in snap["log"]
     link.box = False; drive(sess, link, 10)                            # 物が消えれば進む
     snap = sess.snapshot()
     assert snap["status"] == "done" and "前方の物が消えた" in snap["log"]
-    assert link.sim.accepted[:3] == [STAND_UP, BALANCE_STAND, MOVE]
+    assert link.sim.accepted[:len(STAND) + 1] == [*STAND, MOVE]
     assert link.sim.x == pytest.approx(0.5, abs=0.05)
 
 
 def test_stop_word_stops_immediately(tmp_path):
     llm = llm_for("F(moved_forward & X F moved_forward)")
     sess, link = make(tmp_path, llm)
-    sess.submit_text("1メートル進んで"); drive(sess, link, 5.5)
+    sess.submit_text("1メートル進んで"); drive(sess, link, STAND_S + 1.5)
     assert link.sim.accepted[-1] == MOVE                               # 歩いている
     calls, sent = len(llm.prompts), len(link.sim.accepted)
     sess.submit_text("止まって")
@@ -159,7 +161,7 @@ def test_new_instruction_replaces_plan(tmp_path):
     sess.submit_text("挨拶して"); drive(sess, link, 7.5)
     assert sess.snapshot()["current"] == "hello"                       # 挨拶の途中
     sess.submit_text("伸びをして"); drive(sess, link, 15)
-    assert link.sim.accepted == [STAND_UP, BALANCE_STAND, HELLO, STOP_MOVE, STRETCH]
+    assert link.sim.accepted == [*STAND, HELLO, STOP_MOVE, STRETCH]
     snap = sess.snapshot()
     assert snap["status"] == "done" and snap["formula"] == "F stretched"
 
@@ -222,7 +224,7 @@ def test_newer_instruction_wins_over_slow_translation(tmp_path):
     drive(sess, link, 30)
     snap = sess.snapshot()
     assert len(llm.prompts) == 2 and snap["formula"] == "F hello" and snap["transcript"] == "挨拶して"
-    assert link.sim.accepted == [STAND_UP, BALANCE_STAND, HELLO] and snap["status"] == "done"
+    assert link.sim.accepted == [*STAND, HELLO] and snap["status"] == "done"
 
 
 def test_llm_failure_reports_and_stays_idle(tmp_path):
@@ -238,7 +240,7 @@ def test_posture_mismatch_aborts(tmp_path):
     sess, link = make(tmp_path, llm_for("F(hello & F danced)"))
     sess.submit_text("挨拶してからダンスして")
     drive_until(sess, link, lambda s: [st["status"] for st in s["steps"]][:2] == ["done", "done"])
-    assert link.sim.accepted == [STAND_UP, BALANCE_STAND, HELLO]       # 挨拶は Go2 の中で終わった
+    assert link.sim.accepted == [*STAND, HELLO]       # 挨拶は Go2 の中で終わった
     link.sim.error_code = 1004                                         # 強制的に伏せ
     drive(sess, link, 20)
     snap = sess.snapshot()
@@ -295,7 +297,7 @@ def test_sup_drawing_does_not_block_tick(tmp_path, monkeypatch):
     v_start = session.diagram_version
     drive(session, link, 20)                   # the whole plan, while every SUP redraw is held
     assert session.snapshot()["status"] == "done"
-    assert link.sim.accepted == [STAND_UP, BALANCE_STAND, HELLO]
+    assert link.sim.accepted == [*STAND, HELLO]
     assert drawn_by_tick == [] and session.diagram_version == v_start
     gate.set()                                 # now the held redraws finish, the newest last
     final = ([session.runtime.state], 0)       # the accepting state, no plan arrows left
@@ -375,34 +377,34 @@ def test_a_sup_redraw_requested_while_one_is_taken_is_not_lost(tmp_path, monkeyp
 # ---------------- R28: a posture change or gesture is not cut short ----------------
 @pytest.mark.parametrize("first,busy,second,then", [
     ("F hello", HELLO, "F stretched", [STRETCH]),          # hello: 5 s planned
-    ("F sitting", SIT, "F hello", [RISE_SIT, HELLO]),      # sit: 5 s planned, then the Go2 sits
+    ("F sitting", SIT, "F hello", [RISE_SIT, CLASSIC_WALK, HELLO]),      # sit: 5 s planned, then the Go2 sits
 ])
 def test_new_instruction_during_gesture_or_posture_change_waits_for_it(tmp_path, first, busy,
                                                                      second, then):
     sess, link = make(tmp_path, llm_for(first, second))
-    sess.submit_text("一つ目の指示"); drive(sess, link, 5.0)
-    assert link.sim.accepted == [STAND_UP, BALANCE_STAND, busy]       # sent at 4.2 s
+    sess.submit_text("一つ目の指示"); drive(sess, link, STAND_S + 1.0)
+    assert link.sim.accepted == [*STAND, busy]       # sent just after the stand
     sess.submit_text("二つ目の指示")
     assert link.sim.accepted[-1] == STOP_MOVE                          # StopMove at once
-    drive(sess, link, 4.0)                                             # 9.0 s: its 5 s are not over
+    drive(sess, link, 4.0)                                             # its 5 s are not over
     snap = sess.snapshot()
-    assert link.sim.accepted == [STAND_UP, BALANCE_STAND, busy, STOP_MOVE]
+    assert link.sim.accepted == [*STAND, busy, STOP_MOVE]
     assert snap["status"] == "thinking" and snap["message"] == "前の動作が終わるのを待っています"
     drive(sess, link, 15)
-    assert link.sim.accepted == [STAND_UP, BALANCE_STAND, busy, STOP_MOVE, *then]
+    assert link.sim.accepted == [*STAND, busy, STOP_MOVE, *then]
     assert sess.snapshot()["status"] == "done"
 
 
 def test_stop_during_gesture_then_new_instruction_waits_for_the_gesture(tmp_path):
     sess, link = make(tmp_path, llm_for("F hello", "F stretched"))
-    sess.submit_text("挨拶して"); drive(sess, link, 5.0)
+    sess.submit_text("挨拶して"); drive(sess, link, STAND_S + 1.0)
     sess.submit_text("止まって")
-    assert link.sim.accepted == [STAND_UP, BALANCE_STAND, HELLO, STOP_MOVE]
+    assert link.sim.accepted == [*STAND, HELLO, STOP_MOVE]
     drive(sess, link, 1.0)
-    sess.submit_text("伸びをして"); drive(sess, link, 3.0)               # 9.0 s: hello's 5 s are not over
-    assert link.sim.accepted == [STAND_UP, BALANCE_STAND, HELLO, STOP_MOVE]
+    sess.submit_text("伸びをして"); drive(sess, link, 3.0)               # hello's 5 s are not over
+    assert link.sim.accepted == [*STAND, HELLO, STOP_MOVE]
     drive(sess, link, 10)
-    assert link.sim.accepted == [STAND_UP, BALANCE_STAND, HELLO, STOP_MOVE, STRETCH]
+    assert link.sim.accepted == [*STAND, HELLO, STOP_MOVE, STRETCH]
     assert sess.snapshot()["status"] == "done"
 
 
@@ -502,7 +504,7 @@ def test_unknown_posture_that_settles_within_3s_is_planned_from_there(tmp_path):
     assert link.sim.accepted == [] and sess.snapshot()["status"] == "thinking"
     link.sim.error_code = 1004                                         # now lying
     drive(sess, link, 15)
-    assert link.sim.accepted == [STAND_UP, BALANCE_STAND, HELLO]
+    assert link.sim.accepted == [*STAND, HELLO]
     assert sess.snapshot()["status"] == "done"
 
 
@@ -525,7 +527,7 @@ def test_a_new_instruction_while_waiting_for_the_posture_replaces_it(tmp_path):
 def test_stop_word_variants_stop_without_the_llm(tmp_path, word):
     llm = llm_for("F(moved_forward & X F moved_forward)")
     sess, link = make(tmp_path, llm)
-    sess.submit_text("1メートル進んで"); drive(sess, link, 5.5)
+    sess.submit_text("1メートル進んで"); drive(sess, link, STAND_S + 1.5)
     assert link.sim.accepted[-1] == MOVE
     sent = len(link.sim.accepted)
     sess.submit_text(word)
@@ -592,7 +594,7 @@ def test_log_is_for_people_and_debug_log_keeps_the_details(tmp_path):
 
 def test_stop_word_in_the_log(tmp_path):
     sess, link = make(tmp_path, llm_for("F(moved_forward & X F moved_forward)"))
-    sess.submit_text("1メートル進んで"); drive(sess, link, 5.5)
+    sess.submit_text("1メートル進んで"); drive(sess, link, STAND_S + 1.5)
     sess.submit_text("止まって")
     log = sess.snapshot()["log"]
     assert log[-3:] == ["止める言葉：「止まって」", "中止：前進（止める）", "止めました"]

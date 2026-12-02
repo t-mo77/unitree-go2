@@ -22,6 +22,10 @@ CONTENT = 1020        # 喜ぶ
 DANCE1 = 1022         # ダンス
 SCRAPE = 1029         # おじぎ
 HEART = 1036          # 前足でハートを描く
+# 公式の ClassicWalk（Go2 のソフト V1.1.6 以上）。{"data": true}（Command が付ける）で入り、error_code が Classic になる。
+# このアプリは立つたびに入れて、いつもこの歩き方で歩く（docs/classic_walk.md）
+CLASSIC_WALK = 2049
+CLASSIC = 2010        # ClassicWalk に入っている間の error_code
 
 # ---- 姿勢の状態（監督器の状態） ----
 LYING = "LYING"        # 伏せ・脱力
@@ -43,18 +47,20 @@ class ActionSpec:
 
 # 歩ける姿勢でだけできるジェスチャー
 _G = {STANDING: STANDING}
+CLASSIC_WAIT_S = 2.0   # ClassicWalk を送ってから次まで待つ秒数（切り替えの知らせは無い）
+TO_CLASSIC = ((CLASSIC_WALK, CLASSIC_WAIT_S),)   # 立ったら ClassicWalk に入れる（声と追従のページで共通）
 
 ACTIONS: Dict[str, ActionSpec] = {
     "stand": ActionSpec(
         "stand", "立ち上がって歩ける姿勢になる（伏せ・不明な状態から）",
         {LYING: STANDING, UNKNOWN: STANDING},
-        sequence=((STAND_UP, 3.0), (BALANCE_STAND, 1.0))),
+        sequence=((STAND_UP, 3.0), (BALANCE_STAND, 1.0)) + TO_CLASSIC),
     "lie_down": ActionSpec(
         "lie_down", "伏せる", {STANDING: LYING}, sequence=((STAND_DOWN, 3.0),)),
     "sit": ActionSpec(
         "sit", "おすわりする", {STANDING: SITTING}, sequence=((SIT, 5.0),)),
     "rise_sit": ActionSpec(
-        "rise_sit", "おすわりから立ち上がる", {SITTING: STANDING}, sequence=((RISE_SIT, 3.0),)),
+        "rise_sit", "おすわりから立ち上がる", {SITTING: STANDING}, sequence=((RISE_SIT, 3.0),) + TO_CLASSIC),
 
     "forward": ActionSpec("forward", "distance [m] だけ前へ進む", _G,
                           param="distance", velocity=(1, 0, 0), forward=True),

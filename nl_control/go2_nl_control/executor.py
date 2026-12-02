@@ -14,7 +14,7 @@ import math
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
-from .actions import MOVE, STOP_MOVE, UNKNOWN, ActionSpec
+from .actions import CLASSIC_WALK, MOVE, STOP_MOVE, UNKNOWN, ActionSpec
 from .supervisor import Step, runtime_permits
 
 Pose = Tuple[float, float, float]  # (x [m], y [m], yaw [rad])
@@ -24,6 +24,10 @@ Pose = Tuple[float, float, float]  # (x [m], y [m], yaw [rad])
 class Command:
     api_id: int
     parameter: Optional[dict] = None
+
+    def __post_init__(self):
+        if self.api_id == CLASSIC_WALK and self.parameter is None:   # 入る向き（このアプリはこれだけを送る）
+            self.parameter = {"data": True}
 
     def __str__(self):
         return f"{self.api_id}{'' if self.parameter is None else ' ' + json.dumps(self.parameter)}"
