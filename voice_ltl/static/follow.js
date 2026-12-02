@@ -6,9 +6,13 @@ let currentSocket = null;
 let simulating = false;
 let standing = false;
 let stopping = false;
+// 声の操作の部品（follow_voice.js の FollowVoice）。声は足すもの：読めなかったときは声の操作だけを
+// 止め、追尾のボタンはそのまま使う（ここで例外を出すと、ボタンが 1 つも動かなくなる）。
+const voiceParts = window.FollowVoice ?? null;
 // 開始ボタンが押せるかと、最後に押せなかった時刻か止めた時刻（follow_voice.js の StartGate）。
 // 「来て」は、言い始めてから答えが来るまでずっと開始ボタンが押せて、止めてもいないときだけ始める。
-const startGate = new FollowVoice.StartGate();
+// 部品が無いときは、何も覚えない門（声の操作は動かさない）。
+const startGate = voiceParts ? new voiceParts.StartGate() : { update() {}, stopped() {} };
 
 function updateButtons() {
   startButton.disabled = standing || stopping || currentSocket !== null;
@@ -27,8 +31,9 @@ async function loadConfig() {
     document.getElementById("sim-hint").hidden = !simulating;
     map.classList.toggle("sim-drag", simulating);
     if (config.camera) startCamera(config.sim);
-    if (config.voice) startListening();   // 待たない（マイクの許可を待つ間も位置を出す）
-    else voiceArea.hidden = true;
+    if (!config.voice) voiceArea.hidden = true;
+    else if (!voiceParts) showVoiceStatus(VOICE_NO_PARTS, "error");   // マイクは使わない
+    else startListening();   // 待たない（マイクの許可を待つ間も位置を出す）
   } catch {
     document.getElementById("follow-mode").textContent = "追尾のやり方: 読み取れません";
     showVoiceStatus("声の操作の設定を読み取れません", "error");
@@ -124,6 +129,7 @@ const voiceHeard = document.getElementById("voice-heard");
 const VOICE_LISTENING = "聞いています";
 const VOICE_PRESS = "画面のどこかを押すと声の操作が始まります";
 const VOICE_BUSY = "いまは始められません（追尾中か、立ち上がり中か、停止を確かめている間です）";
+const VOICE_NO_PARTS = "声の操作を使えません（声の部品を読み込めませんでした。ページを読み込み直してください）";
 let voiceBusyTimer = null;
 let voiceBusyBefore = null;   // 「いまは始められません」の前の [表示, 状態]
 let voiceResumeArmed = false;
@@ -188,7 +194,7 @@ async function startListening() {
     const capture = new AudioWorkletNode(context, "follow-voice-capture",
                                          { numberOfInputs: 1, numberOfOutputs: 0 });
     const rate = context.sampleRate;
-    const segmenter = new FollowVoice.VoiceSegmenter({
+    const segmenter = new voiceParts.VoiceSegmenter({
       sampleRate: rate,
       onSegment: (samples) => {
         const endedAt = performance.now();
@@ -224,7 +230,7 @@ async function startListening() {
 let voiceQueue = null;
 
 function queueVoice(segment) {
-  voiceQueue ??= new FollowVoice.VoiceQueue(sendVoice, 3);
+  voiceQueue ??= new voiceParts.VoiceQueue(sendVoice, 3);
   voiceQueue.push(segment);
 }
 
@@ -232,7 +238,7 @@ async function sendVoice({ samples, rate, endedAt, startedAt }) {
   voiceHeard.textContent = "聞き取った声を確かめています…";
   try {
     const target = Math.min(16000, rate);
-    const body = FollowVoice.encodeWav(FollowVoice.downsample(samples, rate, target), target);
+    const body = voiceParts.encodeWav(voiceParts.downsample(samples, rate, target), target);
     const response = await fetch("/api/voice", { method: "POST", headers: { "Content-Type": "audio/wav" }, body });
     const result = await response.json().catch(() => ({}));
     if (response.ok) actOnVoice(result, startGate.action(result.command, startedAt, endedAt));
