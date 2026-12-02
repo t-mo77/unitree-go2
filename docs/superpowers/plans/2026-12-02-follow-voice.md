@@ -158,3 +158,9 @@ test("downsample 48k to 16k keeps the length ratio")
 - [ ] **Step 3: 文書と設定** — `docs/follow_voice.md`（使い方：開いたらすぐ聞くこと、最初の 1 回のマイクの許可、押すまで止められたときのこと、実機の PC で Chrome を `--autoplay-policy=no-user-gesture-required` で開くやり方、`http://localhost` で開くこと、`FOLLOW_VOICE=0` で切れること、言葉の一覧と判定のきまり、止めるボタンとリモコンが優先、実機では未確認（PC のマイク・距離・騒音）、Step 2 の数）。README の追尾の節に 3〜5 行と `docs/follow_voice.md` へのつなぎ。`env.txt.example` に `FOLLOW_VOICE`（既定 1）・`WHISPER_MODEL`（既定 small）・`WHISPER_THREADS`（既定 2）。`scripts/setup_local.sh` の最後で Whisper のモデルを 1 回読み込んでおく（ネットがあるうちに。失敗しても setup は止めず、文を出す）。設計と計画を `docs/superpowers/` に写す。
 - [ ] **Step 4: 全部のテスト** — Docker の全テスト（`-m "not slow"`）と `node --test tests/js/` が PASS。
 - [ ] **Step 5: コミット** — `docs(follow): 声の操作の使い方と、シミュレーションでの確かめ`。
+
+## 実装で計画から変えたこと
+
+- T3 の `VoiceSegmenter` の `minMs` は 300 ではなく 120 ms。長さは「話した長さ」（区切りの中で、しきい値の半分を越える最初の塊から最後の塊まで）で見る。ふつうの速さの「来て」（`say -v Kyoko "来て"`）は大きい部分が 0.10〜0.12 s しかなく、300 ms でも、大きい部分だけを数える 120 ms でも捨てた。設計は区切りの細かい値を「作る人に任せること」にしている。テスト「a 0.1 s click is dropped」はそのまま（塊の切れ目に合った 0.1 s）。
+- T3 の送り方は「最新の 1 つだけ残す」ではなく、`VoiceQueue`（`follow_voice.js`）で順に 3 つまで待たせる（それより来たら、待っている中のいちばん新しいものと入れ替える）。送っている間に言った「止まって」を、あとの短い物音で捨てないため。
+- T4 Step 2 で `small` の中央値（「来て」→ 動き出す）は 2.0 s を超え、`base` の方が速かったが、`WHISPER_MODEL` の既定は `small` のまま。設計の「モデルは環境変数 `WHISPER_MODEL`（既定はいまのまま）」を計画より優先した。数は `docs/follow_voice.md`。

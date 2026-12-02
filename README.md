@@ -223,7 +223,7 @@ docker compose run --rm --no-deps follow python3 -m pytest -q -m "not slow" test
 `env.txt` に `FOLLOW_VOICE=0` と書くと切れます。**実機ではまだ試していません。**
 使い方、言葉と決め方、測った数は [docs/follow_voice.md](docs/follow_voice.md)。
 
-- モデルの大きさは `env.txt` の `WHISPER_MODEL` で決めます（既定は `small`。`base` にすると約 1 秒速くなります）。
+- モデルの大きさは `env.txt` の `WHISPER_MODEL` で決めます（既定は `small`。`base` にすると約 0.8 秒速くなります）。
 - モデルは、初めて使うときにインターネットから落とします。そのあとはネットが要りません。
 - Docker では、モデルを Docker のボリューム `hf-cache` に置きます。
 - Linux PC（Docker なし）では、`setup_local.sh` が落としておきます。`../.models/whisper` があれば、そのモデルを使います。既定で CPU を使うので（`WHISPER_DEVICE=cpu`）、CUDA 12 を入れる必要はありません。

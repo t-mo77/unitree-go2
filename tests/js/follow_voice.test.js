@@ -80,6 +80,7 @@ test("frames of any size give the same segment", () => {
 });
 
 test("a 0.1 s click is dropped", () => {
+  // 塊の切れ目にちょうど合った 0.1 s（5 塊）。切れ目にかかると 6 塊（0.12 s）になって送る（docs/follow_voice.md）
   assert.deepEqual(segments(join(quiet(1), voice(0.1), quiet(1.5))), []);
 });
 
