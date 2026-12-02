@@ -2,8 +2,9 @@
 （モデルの読み込みと state）・Transcriber.load、main() での声の操作の作り方（FOLLOW_VOICE・
 WHISPER_MODEL・WHISPER_THREADS、作れないときは声なし）。
 
-faster-whisper は読み込まない：transcriber は文を返すだけの関数で、Transcriber.load は偽の
-WhisperModel で確かめる。main() の確かめでは、Transcriber を偽物に差し替える。
+Whisper のモデルは読み込まない：transcriber は文を返すだけの関数で、Transcriber.load は偽の
+WhisperModel で確かめる。main() の確かめでは、Transcriber を偽物に差し替える（voice_listener は
+faster-whisper と ctranslate2 を読めるかだけ確かめる。無いときは sys.modules で隠す）。
 """
 
 import asyncio
@@ -425,6 +426,17 @@ def test_voice_that_cannot_be_imported_leaves_the_page_without_voice(monkeypatch
     assert "声の操作を使わずに追尾のページを動かします" in caplog.text
 
 
+@pytest.mark.parametrize("package", ["faster_whisper", "ctranslate2"])
+def test_voice_without_the_whisper_packages_leaves_the_page_without_voice(monkeypatch, caplog, package):
+    # stt は faster-whisper（と ctranslate2）をモデルを読むとき（load）にだけ読むので、voice_listener が
+    # 起動のときに確かめる。無ければ声なしで動かす（モデルの読み込みで失敗して「使えません」にしない）
+    monkeypatch.setattr(stt, "Transcriber", Mock())
+    monkeypatch.setitem(sys.modules, package, None)
+    assert follow.voice_listener({}) is None
+    assert "声の操作を使わずに追尾のページを動かします" in caplog.text
+    assert package in caplog.text
+
+
 def test_voice_that_cannot_be_built_leaves_the_page_without_voice(monkeypatch, caplog):
     monkeypatch.setattr(stt, "Transcriber", Mock(side_effect=OSError("モデルの置き場所を作れません")))
     assert follow.voice_listener({}) is None
@@ -432,8 +444,9 @@ def test_voice_that_cannot_be_built_leaves_the_page_without_voice(monkeypatch, c
     assert "モデルの置き場所を作れません" in caplog.text
 
 
-def test_main_runs_the_page_without_voice_when_voice_cannot_be_imported(monkeypatch):
-    monkeypatch.setitem(sys.modules, "voice_ltl.stt", None)
+@pytest.mark.parametrize("module", ["voice_ltl.stt", "faster_whisper"])
+def test_main_runs_the_page_without_voice_when_voice_cannot_be_imported(monkeypatch, module):
+    monkeypatch.setitem(sys.modules, module, None)
     monkeypatch.setattr(follow, "RosLink", Mock(return_value=Mock()))
     for name in ("FollowPositions", "SpinningLink", "WalkToUwb", "VideoHubCamera"):
         monkeypatch.setattr(follow, name, Mock())

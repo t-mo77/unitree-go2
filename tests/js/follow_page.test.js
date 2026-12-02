@@ -339,7 +339,7 @@ test("the voice status says when the model cannot be used, and keeps looking", a
   const { element, fire } = page;
   await settle();
   const status = element("voice-status");
-  assert.match(status.textContent, /^音声認識を使えません/);
+  assert.match(status.textContent, /^音声認識のモデルを読み込めません/);
   assert.equal(status.dataset.state, "error");
   fire(2000);
   await settle();

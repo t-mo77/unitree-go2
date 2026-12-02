@@ -50,7 +50,7 @@
   const BUSY_MS = 5000;      // 「いまは始められません」を出しておく時間 [ms]
   const VOICE_BUSY = "いまは始められません（追尾中か、立ち上がり中か、停止を確かめている間です）";
   const VOICE_MODEL_LOADING = "音声認識のモデルを読み込んでいます…（読み終わるまで、声では操作できません）";
-  const VOICE_MODEL_FAILED = "音声認識を使えません（モデルを読み込めません。ネットにつないでから話しかけると、読み直します）";
+  const VOICE_MODEL_FAILED = "音声認識のモデルを読み込めません（初回はネットが要ります。詳しくは PC のログを見てください。話しかけると読み直します）";
 
   function rms(frame) {
     let sum = 0;

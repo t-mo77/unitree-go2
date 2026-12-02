@@ -584,7 +584,9 @@ test("microphone news during busy replaces it at once and is kept", () => {
 test("the voice status shows the model loading or failing while the microphone listens", () => {
   const listening = ["聞いています", "listening"];
   assert.match(VOICE_MODEL_LOADING, /モデルを読み込んでいます…/);
-  assert.match(VOICE_MODEL_FAILED, /^音声認識を使えません/);
+  // モデルを読めない理由はネットのほかにもある（置き場所・壊れたファイルなど）ので、ネットのせいだけにしない
+  assert.equal(VOICE_MODEL_FAILED,
+    "音声認識のモデルを読み込めません（初回はネットが要ります。詳しくは PC のログを見てください。話しかけると読み直します）");
   assert.deepEqual(voiceStatusView(listening, "ready"), listening);
   assert.deepEqual(voiceStatusView(listening, "loading"), [VOICE_MODEL_LOADING, "waiting"]);
   assert.deepEqual(voiceStatusView(listening, null), [VOICE_MODEL_LOADING, "waiting"]);   // まだ分からない

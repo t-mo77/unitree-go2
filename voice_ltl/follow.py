@@ -736,8 +736,8 @@ def voice_listener(env) -> VoiceListener | None:
     None（声の操作を切る。Whisper は読まない）。モデルは WHISPER_MODEL（既定 small）、書き起こしの
     スレッドの数は WHISPER_THREADS（1 以上の整数、既定 2）。声は足すものなので、値の誤りで追尾の
     ページは止めない：ログに出して、FOLLOW_VOICE は入れたまま、WHISPER_THREADS は既定で動かす。
-    voice_ltl.stt（av・faster-whisper）を読めない・Transcriber を作れないときも、ログに出して None
-    （声なしで追尾のページを動かす。/api/config の voice は false）。"""
+    av・faster-whisper・ctranslate2（voice_ltl.stt が使う）を読めない・Transcriber を作れないときも、
+    ログに出して None（声なしで追尾のページを動かす。/api/config の voice は false）。"""
     switch = (env.get("FOLLOW_VOICE") or "").strip().lower()
     if switch in VOICE_OFF_VALUES:
         return None
@@ -750,12 +750,18 @@ def voice_listener(env) -> VoiceListener | None:
     if threads < 1:
         threads = WHISPER_THREADS
     try:
-        from voice_ltl.stt import Transcriber  # faster-whisper はここでだけ（テストでは読まない）
+        # stt は faster-whisper（と、その中の ctranslate2）をモデルを読むとき（load）にだけ読むので、
+        # ここで読めるかを確かめる。読めなければ、起動のあとでモデルの読み込みが失敗するのではなく、
+        # 声なしで動かす。av は stt を読むときに読む
+        import ctranslate2  # noqa: F401
+        import faster_whisper  # noqa: F401
+
+        from voice_ltl.stt import Transcriber  # 声を切ったときは読まない
 
         return VoiceListener(Transcriber((env.get("WHISPER_MODEL") or "").strip() or WHISPER_MODEL,
                                          cpu_threads=threads))
     except Exception:
-        # 意図: 声は足すもの。av・faster-whisper が無い・壊れている、Transcriber を作れないなど、
+        # 意図: 声は足すもの。av・faster-whisper・ctranslate2 が無い・壊れている、Transcriber を作れないなど、
         # どんな失敗でも追尾のページは止めない。ログに出して、声なし（None）で動かす。
         log.exception("声の操作を準備できません。声の操作を使わずに追尾のページを動かします")
         return None
