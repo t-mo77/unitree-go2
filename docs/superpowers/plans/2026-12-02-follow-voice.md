@@ -175,3 +175,4 @@ test("downsample 48k to 16k keeps the length ratio")
 - T2 の `MAX_VOICE_BYTES` は 1,000,000 ではなく 262,144（256 KiB）。ページが送るのは最長 4 s（WAV で 128,044 byte）なので（最終レビュー）。
 - T2 の `VoiceListener` は、モデルを `warm_up` か裏のスレッドでだけ読み、`hear` では読まない。先読みが失敗したあとの `hear` が錠を持ったままモデルを読み（ダウンロード）、そのあいだ届いた「止まって」が数分後に実行されていた（最終レビュー）。読み終わる前の区切りには、すぐ `MODEL_LOADING`（読めなかったあとは `HEAR_FAILED`）を返し、読めなかったあとは裏で読み直す。
 - T3 の `follow.js` は、`follow_voice.js` を読めない（`window.FollowVoice` が無い）ときも例外を出さず、何も覚えない `StartGate` の代わりで追尾のボタンを動かし、声の欄に「声の操作を使えません」と出してマイクを使わない（最終レビュー）。node の vm でにせの DOM の上に `follow.js` を読み込むテスト（`tests/js/follow_page.test.js`）で確かめる。
+- T3 の声の答えからページがすること（`sendVoice`：送る → `StartGate.action` → 開始・停止ボタンと同じこと）と、「いまは始められません」を 5 s 出して戻す声の欄（`VoiceStatus`）は、`follow.js` から `follow_voice.js` に移し、開始・停止などをページから渡して node でテストする（最終レビュー：`follow.js` のつなぎにテストが無かった）。「いまは始められません」は、戻すときに前の表示の写しではなく、そのときのマイクの様子を出す。

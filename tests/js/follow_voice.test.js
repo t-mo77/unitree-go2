@@ -4,7 +4,8 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const {
-  VoiceSegmenter, VoiceQueue, StartGate, downsample, encodeWav, voiceAction, COME_MAX_AGE_MS,
+  VoiceSegmenter, VoiceQueue, StartGate, VoiceStatus, downsample, encodeWav, voiceAction, sendVoice,
+  COME_MAX_AGE_MS, VOICE_BUSY,
 } = require("../../voice_ltl/static/follow_voice.js");
 
 const RATE = 48000;
@@ -443,4 +444,137 @@ test("a failed send does not stop the queue", async () => {
   await done();
   queue.push("c");
   assert.deepEqual(sent, ["a", "b", "c"]);
+});
+
+// ---------------- 声の答えからページがすること（sendVoice）と、声の欄（VoiceStatus） ----------------
+// follow.js が sendVoice に渡すページ。したことを覚える。時計は手で進める（ms）
+function voicePage({ status = 200, answer = {}, canStart = true, fail = null, badJson = false } = {}) {
+  const clock = { now: 0 };
+  const gate = new StartGate(() => clock.now);
+  gate.update(canStart);
+  const did = { started: 0, stopped: 0, busy: 0, heard: [], posted: [] };
+  const page = {
+    gate,
+    post: async (body) => {
+      did.posted.push(body);
+      if (fail) throw fail;
+      return { ok: status >= 200 && status < 300, status,
+               json: async () => { if (badJson) throw new SyntaxError("not JSON"); return answer; } };
+    },
+    startFollowing: () => { did.started++; },
+    stopFollowing: () => { did.stopped++; },
+    showHeard: (text) => { did.heard.push(text); },
+    showBusy: () => { did.busy++; },
+  };
+  clock.now = 1600;   // 区切りは 100〜900 ms、答えは 1600 ms
+  return { clock, page, did };
+}
+
+const SEGMENT = { samples: new Float32Array(4800), rate: 48000, startedAt: 100, endedAt: 900 };
+
+test("sendVoice posts a 16 kHz WAV and says it is checking", async () => {
+  const { page, did } = voicePage({ answer: { text: "はい", command: null, message: "反応する言葉ではありませんでした" } });
+  assert.equal(await sendVoice(page, SEGMENT), "none");
+  assert.equal(did.posted.length, 1);
+  assert.equal(did.posted[0].byteLength, 44 + 1600 * 2);   // 0.1 s を 16 kHz・16 bit に
+  assert.equal(new DataView(did.posted[0]).getUint32(24, true), 16000);
+  assert.deepEqual(did.heard, ["聞き取った声を確かめています…",
+                               "聞き取った言葉：「はい」 → 反応する言葉ではありませんでした"]);
+  assert.equal(did.started + did.stopped + did.busy, 0);
+});
+
+test("a come answer starts following only when the start button can be pressed", async () => {
+  const come = { text: "来て", command: "come", message: "「来て」を聞き取りました" };
+  let { page, did } = voicePage({ answer: come });
+  assert.equal(await sendVoice(page, SEGMENT), "start");
+  assert.deepEqual([did.started, did.stopped, did.busy], [1, 0, 0]);
+  assert.equal(did.heard.at(-1), "聞き取った言葉：「来て」 → 追尾の開始を指示しました");
+
+  ({ page, did } = voicePage({ answer: come, canStart: false }));   // 追尾中・立ち上がり中
+  assert.equal(await sendVoice(page, SEGMENT), "busy");
+  assert.deepEqual([did.started, did.stopped, did.busy], [0, 0, 1]);
+  assert.equal(did.heard.at(-1), "聞き取った言葉：「来て」 → 追尾は始めませんでした");
+
+  let clock;
+  ({ clock, page, did } = voicePage({ answer: come }));
+  clock.now = 500;
+  page.gate.stopped();                                              // 言っている間に停止ボタン
+  clock.now = 1600;
+  assert.equal(await sendVoice(page, SEGMENT), "blocked");
+  assert.deepEqual([did.started, did.stopped, did.busy], [0, 0, 0]);
+
+  ({ clock, page, did } = voicePage({ answer: come }));
+  clock.now = 900 + COME_MAX_AGE_MS + 1;                            // 答えが遅すぎた
+  assert.equal(await sendVoice(page, SEGMENT), "late");
+  assert.deepEqual([did.started, did.stopped, did.busy], [0, 0, 0]);
+});
+
+test("a stop answer calls stopFollowing, whatever the start button", async () => {
+  const stop = { text: "止まって", command: "stop", message: "「止まって」で止めました" };
+  for (const canStart of [true, false]) {
+    const { page, did } = voicePage({ answer: stop, canStart });
+    assert.equal(await sendVoice(page, SEGMENT), "stop");
+    assert.deepEqual([did.started, did.stopped, did.busy], [0, 1, 0]);
+    assert.equal(did.heard.at(-1), "聞き取った言葉：「止まって」 → 「止まって」で止めました");
+  }
+});
+
+test("error answers only show text", async () => {
+  const cases = [
+    [{ status: 503, answer: { message: "声の操作は使えません" } }, "声を確かめられませんでした（声の操作は使えません）"],
+    [{ status: 413, badJson: true }, "声を確かめられませんでした（413）"],
+    [{ status: 500, answer: { command: "stop", text: "止まって" } }, "声を確かめられませんでした（500）"],
+    [{ status: 500, answer: { command: "come", text: "来て" } }, "声を確かめられませんでした（500）"],
+    [{ fail: new TypeError("Failed to fetch") }, "声を PC に送れませんでした"],
+  ];
+  for (const [options, shown] of cases) {
+    const { page, did } = voicePage(options);
+    assert.equal(await sendVoice(page, SEGMENT), "error", shown);
+    assert.equal(did.heard.at(-1), shown);
+    assert.deepEqual([did.started, did.stopped, did.busy], [0, 0, 0], shown);
+  }
+  // PC が文字にできなかった（200 の error）。動かさず、文を出すだけ
+  const failed = "聞き取れませんでした（音声認識を準備できません）";
+  const { page, did } = voicePage({ answer: { text: "", command: null, error: failed, message: failed } });
+  assert.equal(await sendVoice(page, SEGMENT), "none");
+  assert.equal(did.heard.at(-1), `聞き取った言葉：（言葉なし） → ${failed}`);
+  assert.deepEqual([did.started, did.stopped, did.busy], [0, 0, 0]);
+});
+
+// 声の欄。タイマーは手で動かす
+function board() {
+  const shown = [];
+  const timers = [];
+  const status = new VoiceStatus((text, state) => shown.push([text, state]), {
+    busyMs: 5000,
+    setTimer: (fn, ms) => timers.push({ fn, ms, cleared: false }) - 1,
+    clearTimer: (id) => { if (timers[id]) timers[id].cleared = true; },
+  });
+  const fire = () => {
+    for (const t of timers.splice(0)) if (!t.cleared) t.fn();
+  };
+  return { status, shown, timers, fire };
+}
+
+test("busy shows for 5 s, then the microphone status comes back", () => {
+  const { status, shown, timers, fire } = board();
+  status.mic("聞いています", "listening");
+  assert.deepEqual(shown.at(-1), ["聞いています", "listening"]);
+  status.busy();
+  assert.deepEqual(shown.at(-1), [VOICE_BUSY, "busy"]);
+  assert.equal(timers.at(-1).ms, 5000);
+  status.busy();                              // 2 回目は延ばすだけ。戻す先は「聞いています」のまま
+  assert.deepEqual(shown.at(-1), [VOICE_BUSY, "busy"]);
+  fire();
+  assert.deepEqual(shown.at(-1), ["聞いています", "listening"]);
+});
+
+test("microphone news during busy replaces it at once and is kept", () => {
+  const { status, shown, fire } = board();
+  status.mic("聞いています", "listening");
+  status.busy();
+  status.mic("マイクが使えません：マイクが外されました", "error");
+  assert.deepEqual(shown.at(-1), ["マイクが使えません：マイクが外されました", "error"]);
+  fire();                                     // 前の busy の時間切れは、何も戻さない
+  assert.deepEqual(shown.at(-1), ["マイクが使えません：マイクが外されました", "error"]);
 });

@@ -26,7 +26,10 @@
    - voiceAction：PC の答え（command）から、ページがすることを決める。
    - StartGate：開始ボタンが押せるかと、最後に押せなかった時刻（か止めた時刻）を覚え、voiceAction に
      渡す（「来て」は、言い始めてから答えが来るまでずっと開始ボタンが押せて、止めてもいないときだけ
-     始める）。 */
+     始める）。
+   - sendVoice：区切り 1 つを PC に送り、答えから StartGate・voiceAction で決めたことを、follow.js が
+     渡す startFollowing・stopFollowing（開始・停止ボタンと同じ）でする。エラーの答えは文を出すだけ。
+   - VoiceStatus：声の欄（マイクの様子）に、しばらくの「いまは始められません」を重ね、時間が来たら戻す。 */
 (function (root, factory) {
   const api = factory();
   if (typeof module === "object" && module.exports) module.exports = api;
@@ -42,6 +45,8 @@
   // 「来て」は、言い終わりから答えが来るまでがこれより長ければ始めない [ms]
   // （モデルの読み込み中などで答えが遅れ、忘れたころに動き出さないように）
   const COME_MAX_AGE_MS = 10000;
+  const BUSY_MS = 5000;      // 「いまは始められません」を出しておく時間 [ms]
+  const VOICE_BUSY = "いまは始められません（追尾中か、立ち上がり中か、停止を確かめている間です）";
 
   function rms(frame) {
     let sum = 0;
@@ -307,5 +312,100 @@
     }
   }
 
-  return { VoiceSegmenter, VoiceQueue, StartGate, downsample, encodeWav, voiceAction, COME_MAX_AGE_MS };
+  /** 声の区切り 1 つ（{ samples, rate, startedAt, endedAt }、時刻は StartGate と同じ ms）を 16 kHz の
+      WAV にして PC に送り（POST /api/voice）、答えからページがすることをする。follow.js の VoiceQueue が
+      1 つずつ呼ぶ。page は follow.js が渡す：
+      - post(body)：WAV を送る（fetch の Promise<Response>）
+      - gate：StartGate
+      - startFollowing()・stopFollowing()：開始ボタン・停止ボタンと同じこと
+      - showHeard(text)：「聞き取った言葉」の欄に出す
+      - showBusy()：「いまは始められません」をしばらく出す（VoiceStatus.busy）
+      返り値はしたこと（voiceAction の答え）。送れなかった・PC がエラー（200 番台でない）で答えたときは
+      "error" で、文を出すだけ（答えに command があっても、始めも止めもしない）。 */
+  async function sendVoice(page, { samples, rate, startedAt, endedAt }) {
+    page.showHeard("聞き取った声を確かめています…");
+    let response, result;
+    try {
+      const target = Math.min(16000, rate);
+      response = await page.post(encodeWav(downsample(samples, rate, target), target));
+      result = (await response.json().catch(() => null)) ?? {};
+    } catch {
+      page.showHeard("声を PC に送れませんでした");
+      return "error";
+    }
+    if (!response.ok) {
+      page.showHeard(`声を確かめられませんでした（${result.message ?? response.status}）`);
+      return "error";
+    }
+    const action = page.gate.action(result.command, startedAt, endedAt);
+    const heard = result.text ? `「${result.text}」` : "（言葉なし）";
+    let did = result.message ?? "反応する言葉ではありませんでした";
+    switch (action) {
+      case "stop":   // PC はもう止めている。ページも停止ボタンと同じことをする
+        page.stopFollowing();
+        break;
+      case "start":   // 伏せているときは PC が断り、その文が上の状態の欄に出る
+        did = "追尾の開始を指示しました";
+        page.startFollowing();
+        break;
+      case "blocked":
+        did = "言っている間か答えを待つ間に、止めたか追尾中・立ち上がり中だったので、追尾は始めませんでした";
+        break;
+      case "busy":
+        did = "追尾は始めませんでした";
+        page.showBusy();
+        break;
+      case "late":
+        did = "答えが遅れたので、追尾は始めませんでした";
+        break;
+    }
+    page.showHeard(`聞き取った言葉：${heard} → ${did}`);
+    return action;
+  }
+
+  /** 声の欄（#voice-status）に出す [文, 状態]。show(text, state) は follow.js が渡す（DOM に書く）。
+      mic はマイクと音の処理の様子。busy は「いまは始められません」を busyMs だけ重ね、時間が来たら
+      そのときの様子に戻す。busy の間に mic が変わったら、すぐそれを出す（busy はやめる）。 */
+  class VoiceStatus {
+    constructor(show, { busyMs = BUSY_MS, setTimer = (fn, ms) => setTimeout(fn, ms),
+                        clearTimer = (id) => clearTimeout(id) } = {}) {
+      this.show = show;
+      this.busyMs = busyMs;
+      this.setTimer = setTimer;
+      this.clearTimer = clearTimer;
+      this.micView = null;     // [文, 状態]
+      this.busyTimer = null;   // busy の間だけ
+    }
+
+    mic(text, state) {
+      this.micView = [text, state];
+      this.stopBusy();
+      this.render();
+    }
+
+    busy() {
+      this.stopBusy();
+      this.busyTimer = this.setTimer(() => {
+        this.busyTimer = null;
+        this.render();
+      }, this.busyMs);
+      this.render();
+    }
+
+    stopBusy() {
+      if (this.busyTimer === null) return;
+      this.clearTimer(this.busyTimer);
+      this.busyTimer = null;
+    }
+
+    render() {
+      const view = this.busyTimer !== null ? [VOICE_BUSY, "busy"] : this.micView;
+      if (view) this.show(...view);
+    }
+  }
+
+  return {
+    VoiceSegmenter, VoiceQueue, StartGate, VoiceStatus, downsample, encodeWav, voiceAction, sendVoice,
+    COME_MAX_AGE_MS, VOICE_BUSY,
+  };
 }));

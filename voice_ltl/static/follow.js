@@ -36,7 +36,7 @@ async function loadConfig() {
     else startListening();   // 待たない（マイクの許可を待つ間も位置を出す）
   } catch {
     document.getElementById("follow-mode").textContent = "追尾のやり方: 読み取れません";
-    showVoiceStatus("声の操作の設定を読み取れません", "error");
+    showMicStatus("声の操作の設定を読み取れません", "error");
   }
 }
 
@@ -123,20 +123,27 @@ window.addEventListener("pagehide", () => {
 // 「止まって」は PC がその場で止め、ページも停止ボタンと同じことをする。「来て」は開始ボタンが
 // 押せるときだけ、開始ボタンと同じことをする（言い始めてから答えが来るまでに止めたか、開始ボタンが
 // 押せない間があったら始めない）。声の失敗はこの欄に出すだけで、追尾のボタンはそのまま使える。
+// 答えからすることを決めるのも follow_voice.js（sendVoice）で、ここはボタンと欄をつなぐだけ。
 const voiceArea = document.getElementById("voice-area");
 const voiceStatus = document.getElementById("voice-status");
 const voiceHeard = document.getElementById("voice-heard");
 const VOICE_LISTENING = "聞いています";
 const VOICE_PRESS = "画面のどこかを押すと声の操作が始まります";
-const VOICE_BUSY = "いまは始められません（追尾中か、立ち上がり中か、停止を確かめている間です）";
 const VOICE_NO_PARTS = "声の操作を使えません（声の部品を読み込めませんでした。ページを読み込み直してください）";
-let voiceBusyTimer = null;
-let voiceBusyBefore = null;   // 「いまは始められません」の前の [表示, 状態]
 let voiceResumeArmed = false;
 
 function showVoiceStatus(text, state) {
   voiceStatus.textContent = text;
   voiceStatus.dataset.state = state;
+}
+
+// 声の欄（follow_voice.js の VoiceStatus：マイクの様子に「いまは始められません」を重ねる）
+const voiceBoard = voiceParts ? new voiceParts.VoiceStatus(showVoiceStatus) : null;
+
+// マイクと音の処理の様子を声の欄に出す
+function showMicStatus(text, state) {
+  if (voiceBoard) voiceBoard.mic(text, state);
+  else showVoiceStatus(text, state);
 }
 
 function microphoneProblem(error) {
@@ -174,17 +181,17 @@ function resumeOnFirstPress(context) {
 
 async function startListening() {
   if (!navigator.mediaDevices?.getUserMedia || !window.AudioWorkletNode) {
-    showVoiceStatus("マイクが使えません：このブラウザでは録音できません（http://localhost で開いてください）", "error");
+    showMicStatus("マイクが使えません：このブラウザでは録音できません（http://localhost で開いてください）", "error");
     return;
   }
-  showVoiceStatus("マイクの許可を待っています…", "waiting");
+  showMicStatus("マイクの許可を待っています…", "waiting");
   let stream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     });
   } catch (error) {
-    showVoiceStatus(`マイクが使えません：${microphoneProblem(error)}`, "error");
+    showMicStatus(`マイクが使えません：${microphoneProblem(error)}`, "error");
     return;
   }
   let context = null;
@@ -205,23 +212,23 @@ async function startListening() {
     context.createMediaStreamSource(stream).connect(capture);
     const showState = () => {
       if (context.state === "running") {
-        showVoiceStatus(VOICE_LISTENING, "listening");
+        showMicStatus(VOICE_LISTENING, "listening");
       } else if (context.state === "suspended") {
-        showVoiceStatus(VOICE_PRESS, "waiting");
+        showMicStatus(VOICE_PRESS, "waiting");
         resumeOnFirstPress(context);
       } else {
-        showVoiceStatus("マイクが使えません：音の処理が止まりました", "error");
+        showMicStatus("マイクが使えません：音の処理が止まりました", "error");
       }
     };
     context.addEventListener("statechange", showState);
     showState();
     stream.getAudioTracks()[0]?.addEventListener("ended", () => {
-      showVoiceStatus("マイクが使えません：マイクが外されました", "error");
+      showMicStatus("マイクが使えません：マイクが外されました", "error");
     });
   } catch (error) {
     for (const track of stream.getTracks()) track.stop();
     context?.close().catch(() => {});
-    showVoiceStatus(`マイクが使えません：音の処理を始められません（${error?.message || error}）`, "error");
+    showMicStatus(`マイクが使えません：音の処理を始められません（${error?.message || error}）`, "error");
   }
 }
 
@@ -229,57 +236,19 @@ async function startListening() {
 // 待っている中のいちばん古いものを捨てる。いまの言葉を優先する）
 let voiceQueue = null;
 
+// sendVoice（follow_voice.js）に渡す、このページのボタンと欄
+const voicePage = {
+  gate: startGate,
+  post: (body) => fetch("/api/voice", { method: "POST", headers: { "Content-Type": "audio/wav" }, body }),
+  startFollowing,
+  stopFollowing,
+  showHeard: (text) => { voiceHeard.textContent = text; },
+  showBusy: () => voiceBoard?.busy(),
+};
+
 function queueVoice(segment) {
-  voiceQueue ??= new voiceParts.VoiceQueue(sendVoice, 3);
+  voiceQueue ??= new voiceParts.VoiceQueue((s) => voiceParts.sendVoice(voicePage, s), 3);
   voiceQueue.push(segment);
-}
-
-async function sendVoice({ samples, rate, endedAt, startedAt }) {
-  voiceHeard.textContent = "聞き取った声を確かめています…";
-  try {
-    const target = Math.min(16000, rate);
-    const body = voiceParts.encodeWav(voiceParts.downsample(samples, rate, target), target);
-    const response = await fetch("/api/voice", { method: "POST", headers: { "Content-Type": "audio/wav" }, body });
-    const result = await response.json().catch(() => ({}));
-    if (response.ok) actOnVoice(result, startGate.action(result.command, startedAt, endedAt));
-    else voiceHeard.textContent = `声を確かめられませんでした（${result.message ?? response.status}）`;
-  } catch {
-    voiceHeard.textContent = "声を PC に送れませんでした";
-  }
-}
-
-// action：startGate.action（FollowVoice.voiceAction）が決めた、ページがすること
-function actOnVoice(result, action) {
-  const heard = result.text ? `「${result.text}」` : "（言葉なし）";
-  let did = result.message ?? "反応する言葉ではありませんでした";
-  switch (action) {
-    case "stop":   // PC はもう止めている。ページも停止ボタンと同じことをする
-      stopFollowing();
-      break;
-    case "start":   // 伏せているときは PC が断り、その文が上の状態の欄に出る
-      did = "追尾の開始を指示しました";
-      startFollowing();
-      break;
-    case "blocked":
-      did = "言っている間か答えを待つ間に、止めたか追尾中・立ち上がり中だったので、追尾は始めませんでした";
-      break;
-    case "busy": {   // 5 秒だけ出し、前の表示に戻す
-      did = "追尾は始めませんでした";
-      const before = voiceStatus.dataset.state === "busy" ? voiceBusyBefore
-        : [voiceStatus.textContent, voiceStatus.dataset.state];
-      voiceBusyBefore = before;
-      showVoiceStatus(VOICE_BUSY, "busy");
-      clearTimeout(voiceBusyTimer);
-      voiceBusyTimer = setTimeout(() => {
-        if (voiceStatus.dataset.state === "busy") showVoiceStatus(...before);
-      }, 5000);
-      break;
-    }
-    case "late":
-      did = "答えが遅れたので、追尾は始めませんでした";
-      break;
-  }
-  voiceHeard.textContent = `聞き取った言葉：${heard} → ${did}`;
 }
 
 const map = document.getElementById("follow-map");

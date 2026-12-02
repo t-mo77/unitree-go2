@@ -9,7 +9,8 @@ const vm = require("node:vm");
 
 const STATIC = path.join(__dirname, "..", "..", "voice_ltl", "static");
 const PAGE_JS = fs.readFileSync(path.join(STATIC, "follow.js"), "utf8");
-const FollowVoice = require("../../voice_ltl/static/follow_voice.js");
+const VOICE_JS = fs.readFileSync(path.join(STATIC, "follow_voice.js"), "utf8");
+const RATE = 48000;
 
 class Listeners {
   constructor() {
@@ -73,17 +74,33 @@ class FakeSocket extends Listeners {
   }
 }
 
+// マイクの音の処理（AudioContext・AudioWorkletNode）。worklet の port.onmessage に音を渡せる
+class FakeAudioContext extends Listeners {
+  constructor() {
+    super();
+    this.state = "running";
+    this.sampleRate = RATE;
+    this.audioWorklet = { addModule: async () => {} };
+  }
+
+  createMediaStreamSource() { return { connect() {} }; }
+  resume() { return Promise.resolve(); }
+  close() { return Promise.resolve(); }
+}
+
 function reply(data, status = 200) {
-  return { ok: status < 400, status, json: async () => data, blob: async () => null };
+  return { ok: status >= 200 && status < 300, status, json: async () => data, blob: async () => null };
 }
 
 const settle = async (times = 5) => {
   for (let i = 0; i < times; i++) await new Promise((resolve) => setImmediate(resolve));
 };
 
-/** follow.js を読み込んだページ。followVoice は window.FollowVoice（null なら読めなかった）。
-    answers は URL ごとの答え（関数なら呼んだ値）。タイマーは覚えるだけで動かさない（run で動かす）。 */
-function loadPage({ voice = true, followVoice = null, answers = {} } = {}) {
+/** follow.js を読み込んだページ。voiceParts が true なら、先に follow_voice.js を同じページで読む
+    （ブラウザと同じく window.FollowVoice になる）。false なら読めなかったとき。microphone が "allow"
+    なら、マイクを許可して聞き始める（"wait" なら許可を待ったまま）。answers は URL ごとの答え（関数
+    なら呼んだ値、Error なら投げる）。タイマーは覚えるだけで、fire(ms) でその長さのものを動かす。 */
+function loadPage({ voice = true, voiceParts = false, microphone = "wait", answers = {} } = {}) {
   const elements = new Map();
   const element = (id) => {
     if (!elements.has(id)) elements.set(id, new FakeElement(id));
@@ -91,8 +108,12 @@ function loadPage({ voice = true, followVoice = null, answers = {} } = {}) {
   };
   const requests = [];
   const timers = [];
-  const microphone = [];
+  const asked = [];
+  const worklets = [];
+  const clock = { now: 0 };
   FakeSocket.made = [];
+  const track = Object.assign(new Listeners(), { stop() {} });
+  const stream = { getAudioTracks: () => [track], getTracks: () => [track] };
   const page = new Listeners();
   Object.assign(page, {
     document: { getElementById: element, hidden: false },
@@ -100,20 +121,26 @@ function loadPage({ voice = true, followVoice = null, answers = {} } = {}) {
     navigator: {
       mediaDevices: {
         getUserMedia: (constraints) => {
-          microphone.push(constraints);
-          return new Promise(() => {});   // 許可を待ったまま
+          asked.push(constraints);
+          return microphone === "allow" ? Promise.resolve(stream) : new Promise(() => {});
         },
       },
     },
-    AudioWorkletNode: class {},
+    AudioContext: FakeAudioContext,
+    AudioWorkletNode: class {
+      constructor() {
+        this.port = { onmessage: null };
+        worklets.push(this);
+      }
+    },
     WebSocket: FakeSocket,
     AbortSignal: { timeout: () => undefined },
-    performance: { now: () => 0 },
+    performance: { now: () => clock.now },
     getComputedStyle: () => ({ getPropertyValue: () => "" }),
     URL,
     console,
-    setTimeout: (fn, ms) => timers.push({ fn, ms }),
-    clearTimeout: () => {},
+    setTimeout: (fn, ms) => timers.push({ fn, ms, cleared: false }),
+    clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].cleared = true; },
     fetch: async (url, options = {}) => {
       requests.push({ url, method: options.method ?? "GET", body: options.body });
       if (url === "/api/config") return reply({ control: "own", sim: false, camera: false, voice });
@@ -123,14 +150,35 @@ function loadPage({ voice = true, followVoice = null, answers = {} } = {}) {
     },
   });
   page.window = page;
-  if (followVoice) page.FollowVoice = followVoice;
+  page.self = page;
   vm.createContext(page);
+  if (voiceParts) vm.runInContext(VOICE_JS, page, { filename: "follow_voice.js" });
   vm.runInContext(PAGE_JS, page, { filename: "follow.js" });
-  return { page, element, requests, timers, microphone, sockets: FakeSocket.made };
+  const fire = (ms) => {
+    for (const t of timers) {
+      if (t.ms === ms && !t.cleared) {
+        t.cleared = true;
+        t.fn();
+      }
+    }
+  };
+  return { page, element, requests, timers, fire, clock, microphone: asked, worklets, sockets: FakeSocket.made };
+}
+
+/** マイクに言葉を言う：0.6 s の声（220 Hz）と 0.8 s の静かさを、20 ms ずつ worklet から送る。
+    言い終わりの 0.5 s あとに、ページが区切りを PC に送る。clock は音の分だけ進める。 */
+function speak({ worklets, clock }) {
+  const samples = Float32Array.from({ length: Math.round(1.4 * RATE) },
+    (_, i) => (i < 0.6 * RATE ? 0.2 * Math.sin(2 * Math.PI * 220 * i / RATE) : 0));
+  const frame = RATE * 0.02;
+  for (let i = 0; i < samples.length; i += frame) {
+    clock.now += 20;
+    worklets.at(-1).port.onmessage({ data: samples.subarray(i, i + frame) });
+  }
 }
 
 test("the follow buttons work without follow_voice.js", async () => {
-  const { element, requests, sockets, microphone } = loadPage({ followVoice: null });
+  const { element, requests, sockets, microphone } = loadPage({ voiceParts: false });
   await settle();
   const start = element("follow-start");
   assert.equal(start.disabled, false);
@@ -161,17 +209,91 @@ test("the follow buttons work without follow_voice.js", async () => {
 });
 
 test("the page hides the voice area when voice is off, even without follow_voice.js", async () => {
-  const { element, microphone } = loadPage({ voice: false, followVoice: null });
+  const { element, microphone } = loadPage({ voice: false, voiceParts: false });
   await settle();
   assert.equal(element("voice-area").hidden, true);
   assert.deepEqual(microphone, []);
 });
 
 test("with follow_voice.js the page asks for the microphone and the buttons work", async () => {
-  const { element, microphone, sockets } = loadPage({ followVoice: FollowVoice });
+  const { element, microphone, sockets } = loadPage({ voiceParts: true });
   await settle();
   assert.equal(microphone.length, 1);
   assert.equal(element("voice-status").textContent, "マイクの許可を待っています…");
   element("follow-start").click();
   assert.equal(sockets.length, 1);
+});
+
+// ---------------- 声の答えから、ページのボタンと同じことをする（follow.js のつなぎ） ----------------
+const COME = { text: "来て", command: "come", message: "「来て」を聞き取りました" };
+const STOP = { text: "止まって", command: "stop", message: "「止まって」で止めました" };
+
+function listeningPage(voiceAnswers) {
+  const page = loadPage({
+    voiceParts: true,
+    microphone: "allow",
+    answers: { "/api/voice": () => reply(voiceAnswers.shift()) },
+  });
+  return page;
+}
+
+test("a heard come starts following like the start button, and a heard stop stops like the stop button", async () => {
+  const answers = [COME, STOP];
+  const page = listeningPage(answers);
+  const { element, requests, sockets } = page;
+  await settle();
+  assert.equal(element("voice-status").textContent, "聞いています");
+  assert.equal(element("voice-status").dataset.state, "listening");
+
+  speak(page);                                 // 「来て」
+  await settle();
+  const sent = requests.filter((r) => r.url === "/api/voice");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].method, "POST");
+  assert.equal(new DataView(sent[0].body).getUint32(24, true), 16000);   // 16 kHz の WAV
+  assert.equal(sockets.length, 1);             // 開始ボタンと同じ
+  assert.equal(sockets[0].url, "ws://localhost:8810/ws/follow");
+  assert.equal(element("follow-start").disabled, true);
+  assert.equal(element("voice-heard").textContent, "聞き取った言葉：「来て」 → 追尾の開始を指示しました");
+
+  speak(page);                                 // 「止まって」
+  await settle();
+  assert.equal(sockets[0].closed, true);       // 停止ボタンと同じ
+  assert.ok(requests.some((r) => r.url === "/api/stop" && r.method === "POST"));
+  assert.equal(element("voice-heard").textContent, "聞き取った言葉：「止まって」 → 「止まって」で止めました");
+});
+
+test("a heard come while following does not start, shows busy for 5 s and then listening again", async () => {
+  const answers = [COME];
+  const page = listeningPage(answers);
+  const { element, sockets, fire } = page;
+  await settle();
+  element("follow-start").click();             // 開始ボタンで追尾中
+  assert.equal(sockets.length, 1);
+
+  speak(page);                                 // 追尾中に「来て」
+  await settle();
+  assert.equal(sockets.length, 1);             // 2 つ目は始めない
+  assert.equal(element("voice-heard").textContent, "聞き取った言葉：「来て」 → 追尾は始めませんでした");
+  assert.equal(element("voice-status").dataset.state, "busy");
+  assert.match(element("voice-status").textContent, /^いまは始められません/);
+  fire(5000);
+  assert.equal(element("voice-status").textContent, "聞いています");
+  assert.equal(element("voice-status").dataset.state, "listening");
+});
+
+test("an error answer only shows text and leaves the buttons alone", async () => {
+  const page = loadPage({
+    voiceParts: true,
+    microphone: "allow",
+    answers: { "/api/voice": () => reply({ message: "音声が長すぎます" }, 413) },
+  });
+  const { element, requests, sockets } = page;
+  await settle();
+  speak(page);
+  await settle();
+  assert.equal(element("voice-heard").textContent, "声を確かめられませんでした（音声が長すぎます）");
+  assert.equal(sockets.length, 0);
+  assert.ok(!requests.some((r) => r.url === "/api/stop"));
+  assert.equal(element("follow-start").disabled, false);
 });

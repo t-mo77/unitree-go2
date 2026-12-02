@@ -101,7 +101,7 @@ PC は 256 KiB（約 8 秒）より大きい区切りを、読み終える前に
   - 待っている「止まって」は、前の区切りを文字にし終わるまで待ちます。`small` では 1 つ約 1.5 秒なので、3 つ待てば 4.5 秒ほど遅れます。
   - ページを 2 つ開くと、どちらも聞いて送るので、PC の書き起こしの待ちは倍になります。ページは 1 つだけ開きます。
 - 言い終わってから 0.5 秒待って区切るので、反応はその分だけ遅れます。
-- テストは、ホストの node で `node --test tests/js/`（区切り・送り方・「来て」で始めてよいか）と、Docker で `tests/test_voice_command.py`・`tests/test_follow_voice.py`（言葉の決め方・受け口・設定）です。
+- テストは、ホストの node で `node --test tests/js/`（区切り・送り方・「来て」で始めてよいか・答えからすること・声の欄。`follow_page.test.js` は `follow.js` をにせのページで動かし、声の答えとボタンのつなぎと、`follow_voice.js` が無いときのボタンを見る）と、Docker で `tests/test_voice_command.py`・`tests/test_follow_voice.py`（言葉の決め方・受け口・設定・モデルの読み込み）です。
 
 ## 測った数（シミュレーション）
 
