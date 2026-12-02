@@ -67,6 +67,17 @@ def test_stop_failure_is_reported_not_raised():
     track.stop.assert_called_once_with(confirm=True)
 
 
+def test_unexpected_stop_failure_is_reported_as_unconfirmed_not_500(caplog):
+    # /api/voice は 500 を返さない。停止で思わぬ例外が出ても、停止を確かめられない文にする
+    track = Mock()
+    track.stop.side_effect = ValueError("思わぬ例外")
+    response = _post(_client(track, _hearing("止まって")))
+    assert response.status_code == 200
+    assert response.json() == {"text": "止まって", "command": "stop", "message": follow.STOP_UNCONFIRMED}
+    track.stop.assert_called_once_with(confirm=True)
+    assert "思わぬ例外" in caplog.text
+
+
 def test_other_words_do_nothing():
     track = Mock()
     response = _post(_client(track, _hearing("今日はいい天気")))

@@ -646,7 +646,7 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, voice=
     async def hear_voice(request: Request):
         """ページが切り出した声の区切り 1 つ（audio/wav）を文字にし、言葉を決める。
         「止まって」はここで止める（停止ボタンと同じ）。「来て」の開始はページがする。
-        声の失敗は 200 の文にする（500 にしない。追尾はそのまま）。"""
+        声の失敗と、「止まって」で止めるときの失敗は 200 の文にする（500 にしない。追尾はそのまま）。"""
         if voice is None:
             return JSONResponse({"message": VOICE_OFF}, status_code=503)
         chunks, size = [], 0
@@ -662,6 +662,11 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, voice=
                 message = VOICE_STOPPED
             except RuntimeError as exc:
                 message = str(exc)
+            except Exception:
+                # 意図: 思わぬ例外でも /api/voice は 500 にしない。止まったかは分からないので、
+                # 停止を確かめられない文（純正リモコンで非常停止）にする。
+                log.exception("「止まって」で止めるときに例外が起きました")
+                message = STOP_UNCONFIRMED
         elif heard["command"] == "come":
             message = VOICE_COME
         else:
