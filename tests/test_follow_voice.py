@@ -1,5 +1,6 @@
-"""追尾のページの声の操作の受け口（POST /api/voice）と、その中の VoiceListener・Transcriber.load、
-main() での声の操作の作り方（FOLLOW_VOICE・WHISPER_MODEL・WHISPER_THREADS）。
+"""追尾のページの声の操作の受け口（POST /api/voice・GET /api/voice/state）と、その中の VoiceListener
+（モデルの読み込みと state）・Transcriber.load、main() での声の操作の作り方（FOLLOW_VOICE・
+WHISPER_MODEL・WHISPER_THREADS、作れないときは声なし）。
 
 faster-whisper は読み込まない：transcriber は文を返すだけの関数で、Transcriber.load は偽の
 WhisperModel で確かめる。main() の確かめでは、Transcriber を偽物に差し替える。
