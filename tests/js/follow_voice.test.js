@@ -5,7 +5,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const {
   VoiceSegmenter, VoiceQueue, StartGate, VoiceStatus, downsample, encodeWav, voiceAction, sendVoice,
-  COME_MAX_AGE_MS, VOICE_BUSY,
+  voiceStatusView, COME_MAX_AGE_MS, VOICE_BUSY, VOICE_MODEL_LOADING, VOICE_MODEL_FAILED,
 } = require("../../voice_ltl/static/follow_voice.js");
 
 const RATE = 48000;
@@ -558,6 +558,7 @@ function board() {
 
 test("busy shows for 5 s, then the microphone status comes back", () => {
   const { status, shown, timers, fire } = board();
+  status.model("ready");
   status.mic("聞いています", "listening");
   assert.deepEqual(shown.at(-1), ["聞いています", "listening"]);
   status.busy();
@@ -571,10 +572,44 @@ test("busy shows for 5 s, then the microphone status comes back", () => {
 
 test("microphone news during busy replaces it at once and is kept", () => {
   const { status, shown, fire } = board();
+  status.model("ready");
   status.mic("聞いています", "listening");
   status.busy();
   status.mic("マイクが使えません：マイクが外されました", "error");
   assert.deepEqual(shown.at(-1), ["マイクが使えません：マイクが外されました", "error"]);
   fire();                                     // 前の busy の時間切れは、何も戻さない
   assert.deepEqual(shown.at(-1), ["マイクが使えません：マイクが外されました", "error"]);
+});
+
+test("the voice status shows the model loading or failing while the microphone listens", () => {
+  const listening = ["聞いています", "listening"];
+  assert.match(VOICE_MODEL_LOADING, /モデルを読み込んでいます…/);
+  assert.match(VOICE_MODEL_FAILED, /^音声認識を使えません/);
+  assert.deepEqual(voiceStatusView(listening, "ready"), listening);
+  assert.deepEqual(voiceStatusView(listening, "loading"), [VOICE_MODEL_LOADING, "waiting"]);
+  assert.deepEqual(voiceStatusView(listening, null), [VOICE_MODEL_LOADING, "waiting"]);   // まだ分からない
+  assert.deepEqual(voiceStatusView(listening, "failed"), [VOICE_MODEL_FAILED, "error"]);
+  // マイクの許可待ち・押す前・マイクのエラーは、そちらを先に出す
+  for (const mic of [["マイクの許可を待っています…", "waiting"],
+                     ["画面のどこかを押すと声の操作が始まります", "waiting"],
+                     ["マイクが使えません：マイクが見つかりません", "error"]]) {
+    for (const model of [null, "loading", "ready", "failed"]) assert.deepEqual(voiceStatusView(mic, model), mic);
+  }
+});
+
+test("the voice status board turns green only when the model is ready", () => {
+  const { status, shown, fire } = board();
+  status.mic("聞いています", "listening");
+  assert.deepEqual(shown.at(-1), [VOICE_MODEL_LOADING, "waiting"]);
+  status.model("loading");
+  assert.deepEqual(shown.at(-1), [VOICE_MODEL_LOADING, "waiting"]);
+  status.model("failed");
+  assert.deepEqual(shown.at(-1), [VOICE_MODEL_FAILED, "error"]);
+  status.model("ready");
+  assert.deepEqual(shown.at(-1), ["聞いています", "listening"]);
+  status.busy();
+  status.model("ready");                      // busy の間は busy のまま
+  assert.deepEqual(shown.at(-1), [VOICE_BUSY, "busy"]);
+  fire();
+  assert.deepEqual(shown.at(-1), ["聞いています", "listening"]);
 });

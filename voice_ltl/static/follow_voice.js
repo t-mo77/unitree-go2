@@ -29,7 +29,9 @@
      始める）。
    - sendVoice：区切り 1 つを PC に送り、答えから StartGate・voiceAction で決めたことを、follow.js が
      渡す startFollowing・stopFollowing（開始・停止ボタンと同じ）でする。エラーの答えは文を出すだけ。
-   - VoiceStatus：声の欄（マイクの様子）に、しばらくの「いまは始められません」を重ね、時間が来たら戻す。 */
+   - VoiceStatus・voiceStatusView：声の欄。マイクが聞いていても、PC の音声認識のモデルが使えるまでは
+     「読み込んでいます」「使えません」を出す（緑の「聞いています」にしない）。しばらくの「いまは
+     始められません」を重ね、時間が来たら戻す。 */
 (function (root, factory) {
   const api = factory();
   if (typeof module === "object" && module.exports) module.exports = api;
@@ -47,6 +49,8 @@
   const COME_MAX_AGE_MS = 10000;
   const BUSY_MS = 5000;      // 「いまは始められません」を出しておく時間 [ms]
   const VOICE_BUSY = "いまは始められません（追尾中か、立ち上がり中か、停止を確かめている間です）";
+  const VOICE_MODEL_LOADING = "音声認識のモデルを読み込んでいます…（読み終わるまで、声では操作できません）";
+  const VOICE_MODEL_FAILED = "音声認識を使えません（モデルを読み込めません。ネットにつないでから話しかけると、読み直します）";
 
   function rms(frame) {
     let sum = 0;
@@ -363,9 +367,19 @@
     return action;
   }
 
+  /** 声の欄に出す [文, 状態]。mic はマイクと音の処理の [文, 状態]、model は PC の音声認識のモデル
+      （GET /api/voice/state の "loading"・"ready"・"failed"。まだ分からなければ null）。マイクが聞いて
+      いる（"listening"）ときだけ、モデルが使えるまでその様子を出す（読み込み中・分からないときは待ちの
+      見た目、使えないときはエラーの見た目）。マイクの許可待ち・押す前・マイクのエラーは、そちらを出す。 */
+  function voiceStatusView(mic, model) {
+    if (mic[1] !== "listening" || model === "ready") return mic;
+    return model === "failed" ? [VOICE_MODEL_FAILED, "error"] : [VOICE_MODEL_LOADING, "waiting"];
+  }
+
   /** 声の欄（#voice-status）に出す [文, 状態]。show(text, state) は follow.js が渡す（DOM に書く）。
-      mic はマイクと音の処理の様子。busy は「いまは始められません」を busyMs だけ重ね、時間が来たら
-      そのときの様子に戻す。busy の間に mic が変わったら、すぐそれを出す（busy はやめる）。 */
+      mic はマイクと音の処理の様子、model は PC の音声認識のモデル（voiceStatusView で合わせる）。
+      busy は「いまは始められません」を busyMs だけ重ね、時間が来たらそのときの様子に戻す。busy の間に
+      mic が変わったら、すぐそれを出す（busy はやめる）。 */
   class VoiceStatus {
     constructor(show, { busyMs = BUSY_MS, setTimer = (fn, ms) => setTimeout(fn, ms),
                         clearTimer = (id) => clearTimeout(id) } = {}) {
@@ -374,12 +388,18 @@
       this.setTimer = setTimer;
       this.clearTimer = clearTimer;
       this.micView = null;     // [文, 状態]
+      this.modelState = null;  // "loading"・"ready"・"failed"（まだ分からなければ null）
       this.busyTimer = null;   // busy の間だけ
     }
 
     mic(text, state) {
       this.micView = [text, state];
       this.stopBusy();
+      this.render();
+    }
+
+    model(state) {
+      this.modelState = state;
       this.render();
     }
 
@@ -399,13 +419,13 @@
     }
 
     render() {
-      const view = this.busyTimer !== null ? [VOICE_BUSY, "busy"] : this.micView;
-      if (view) this.show(...view);
+      if (this.busyTimer !== null) this.show(VOICE_BUSY, "busy");
+      else if (this.micView) this.show(...voiceStatusView(this.micView, this.modelState));
     }
   }
 
   return {
     VoiceSegmenter, VoiceQueue, StartGate, VoiceStatus, downsample, encodeWav, voiceAction, sendVoice,
-    COME_MAX_AGE_MS, VOICE_BUSY,
+    voiceStatusView, COME_MAX_AGE_MS, VOICE_BUSY, VOICE_MODEL_LOADING, VOICE_MODEL_FAILED,
   };
 }));

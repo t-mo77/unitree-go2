@@ -228,11 +228,13 @@ test("with follow_voice.js the page asks for the microphone and the buttons work
 const COME = { text: "来て", command: "come", message: "「来て」を聞き取りました" };
 const STOP = { text: "止まって", command: "stop", message: "「止まって」で止めました" };
 
+const READY = { "/api/voice/state": () => reply({ state: "ready" }) };
+
 function listeningPage(voiceAnswers) {
   const page = loadPage({
     voiceParts: true,
     microphone: "allow",
-    answers: { "/api/voice": () => reply(voiceAnswers.shift()) },
+    answers: { ...READY, "/api/voice": () => reply(voiceAnswers.shift()) },
   });
   return page;
 }
@@ -286,7 +288,7 @@ test("an error answer only shows text and leaves the buttons alone", async () =>
   const page = loadPage({
     voiceParts: true,
     microphone: "allow",
-    answers: { "/api/voice": () => reply({ message: "音声が長すぎます" }, 413) },
+    answers: { ...READY, "/api/voice": () => reply({ message: "音声が長すぎます" }, 413) },
   });
   const { element, requests, sockets } = page;
   await settle();
@@ -296,4 +298,78 @@ test("an error answer only shows text and leaves the buttons alone", async () =>
   assert.equal(sockets.length, 0);
   assert.ok(!requests.some((r) => r.url === "/api/stop"));
   assert.equal(element("follow-start").disabled, false);
+});
+
+// ---------------- PC の音声認識のモデルが使えるか（GET /api/voice/state） ----------------
+test("the voice status waits for the model, polling every 2 s until it is ready", async () => {
+  const states = ["loading", "loading", "ready"];
+  const page = loadPage({
+    voiceParts: true,
+    microphone: "allow",
+    answers: { "/api/voice/state": () => reply({ state: states.shift() }) },
+  });
+  const { element, requests, timers, fire } = page;
+  const polls = () => requests.filter((r) => r.url === "/api/voice/state").length;
+  const waiting = () => timers.filter((t) => t.ms === 2000 && !t.cleared).length;
+  await settle();
+  const status = element("voice-status");
+  assert.match(status.textContent, /モデルを読み込んでいます…/);   // マイクは聞いているが、まだ緑にしない
+  assert.equal(status.dataset.state, "waiting");
+  assert.equal(polls(), 1);
+  assert.equal(waiting(), 1);
+  fire(2000);
+  await settle();
+  assert.equal(polls(), 2);
+  assert.match(status.textContent, /モデルを読み込んでいます…/);
+  fire(2000);
+  await settle();
+  assert.equal(polls(), 3);
+  assert.equal(status.textContent, "聞いています");
+  assert.equal(status.dataset.state, "listening");
+  assert.equal(waiting(), 0);                  // 使えるようになったら見ない
+});
+
+test("the voice status says when the model cannot be used, and keeps looking", async () => {
+  const states = ["failed", "loading", "ready"];
+  const page = loadPage({
+    voiceParts: true,
+    microphone: "allow",
+    answers: { "/api/voice/state": () => reply({ state: states.shift() }) },
+  });
+  const { element, fire } = page;
+  await settle();
+  const status = element("voice-status");
+  assert.match(status.textContent, /^音声認識を使えません/);
+  assert.equal(status.dataset.state, "error");
+  fire(2000);
+  await settle();
+  assert.match(status.textContent, /モデルを読み込んでいます…/);
+  fire(2000);
+  await settle();
+  assert.equal(status.textContent, "聞いています");
+});
+
+test("a failed look at the model does not stop the page, and it looks again", async () => {
+  let calls = 0;
+  const page = loadPage({
+    voiceParts: true,
+    microphone: "allow",
+    answers: { "/api/voice/state": () => (++calls === 1 ? Promise.reject(new TypeError("offline")) : reply({ state: "ready" })) },
+  });
+  const { element, fire, sockets } = page;
+  await settle();
+  assert.match(element("voice-status").textContent, /モデルを読み込んでいます…/);
+  element("follow-start").click();             // ボタンはそのまま使える
+  assert.equal(sockets.length, 1);
+  fire(2000);
+  await settle();
+  assert.equal(element("voice-status").textContent, "聞いています");
+});
+
+test("the model is not polled when voice is off or its parts are missing", async () => {
+  for (const options of [{ voice: false, voiceParts: true }, { voice: true, voiceParts: false }]) {
+    const { requests } = loadPage(options);
+    await settle();
+    assert.ok(!requests.some((r) => r.url === "/api/voice/state"), JSON.stringify(options));
+  }
 });

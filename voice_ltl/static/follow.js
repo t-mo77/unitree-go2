@@ -33,7 +33,10 @@ async function loadConfig() {
     if (config.camera) startCamera(config.sim);
     if (!config.voice) voiceArea.hidden = true;
     else if (!voiceParts) showVoiceStatus(VOICE_NO_PARTS, "error");   // マイクは使わない
-    else startListening();   // 待たない（マイクの許可を待つ間も位置を出す）
+    else {
+      startListening();   // 待たない（マイクの許可を待つ間も位置を出す）
+      watchVoiceModel();
+    }
   } catch {
     document.getElementById("follow-mode").textContent = "追尾のやり方: 読み取れません";
     showMicStatus("声の操作の設定を読み取れません", "error");
@@ -137,7 +140,8 @@ function showVoiceStatus(text, state) {
   voiceStatus.dataset.state = state;
 }
 
-// 声の欄（follow_voice.js の VoiceStatus：マイクの様子に「いまは始められません」を重ねる）
+// 声の欄（follow_voice.js の VoiceStatus：マイクの様子と PC のモデルが使えるかを合わせて出し、
+// 「いまは始められません」をしばらく重ねる）
 const voiceBoard = voiceParts ? new voiceParts.VoiceStatus(showVoiceStatus) : null;
 
 // マイクと音の処理の様子を声の欄に出す
@@ -230,6 +234,24 @@ async function startListening() {
     context?.close().catch(() => {});
     showMicStatus(`マイクが使えません：音の処理を始められません（${error?.message || error}）`, "error");
   }
+}
+
+// PC の音声認識のモデルが使えるか（GET /api/voice/state）を、使えるようになるまで 2 秒ごとに見て、
+// 声の欄に出す（読み込み中・使えない）。使えるようになったら、もう見ない（PC は使えなくはならない）。
+const VOICE_MODEL_EVERY_MS = 2000;
+
+async function watchVoiceModel() {
+  try {
+    const response = await fetch("/api/voice/state", { signal: AbortSignal.timeout(1500) });
+    if (response.ok) {
+      const { state } = await response.json();
+      voiceBoard.model(state);
+      if (state === "ready") return;
+    }
+  } catch {
+    // 届かなければ、次にもう一度見る
+  }
+  setTimeout(watchVoiceModel, VOICE_MODEL_EVERY_MS);
 }
 
 // 送るのは 1 つずつ。送っている間に来た区切りは、順に待たせて送る（新しい 3 つまで。それより来たら、
