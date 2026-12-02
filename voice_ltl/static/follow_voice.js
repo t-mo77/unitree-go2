@@ -19,7 +19,8 @@
      始めない（その間の音は背景とみなして雑音の下限に入れる。テレビや機械の音が続いても、声の
      操作がずっと止まったままにならないように。雑音の下限の 3 倍を越える音がくり返して
      静かにならなくても、1 s で聞き直す）。
-   - VoiceQueue：区切りを 1 つずつ PC に送る。送っている間に来た区切りは、順に待たせる。
+   - VoiceQueue：区切りを 1 つずつ PC に送る。送っている間に来た区切りは、順に待たせる（新しい
+     3 つまで）。
    - downsample・encodeWav：区切りを 16 kHz・16 bit・mono の WAV にする（POST /api/voice）。
    - voiceAction：PC の答え（command）から、ページがすることを決める。 */
 (function (root, factory) {
@@ -180,9 +181,10 @@
   }
 
   /** 区切りを 1 つずつ送る（send(segment) は Promise）。送っている間に来た区切りは順に待たせ、
-      送り終えたら次を送る。待てるのは limit まで：それより来たら、待っている中のいちばん新しい
-      ものと入れ替える（先に来たものは残す。送っている間に言った「止まって」を、あとの物音や
-      咳で捨てないように。いちばん新しいものも必ず送る）。send の失敗は send が画面に出す。 */
+      送り終えたら次を送る。待てるのは limit まで：それより来たら、待っている中のいちばん古い
+      ものを捨てる（いまの言葉を優先する。いちばん新しいものは必ず送る。古い「来て」は、答えが
+      遅れたとしてページがどうせ始めない）。「止まって」も、送るまでに limit より多く新しい区切りが
+      来れば捨てる。send の失敗は send が画面に出す。 */
   class VoiceQueue {
     constructor(send, limit = 3) {
       this.send = send;
@@ -197,7 +199,8 @@
       } else if (this.waiting.length < this.limit) {
         this.waiting.push(segment);
       } else {
-        this.waiting[this.waiting.length - 1] = segment;
+        this.waiting.shift();
+        this.waiting.push(segment);
       }
     }
 

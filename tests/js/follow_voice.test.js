@@ -321,9 +321,25 @@ test("a stop heard while sending is not dropped by later short sounds", async ()
   queue.push("止まって");
   queue.push("あっ");
   queue.push("咳");
-  queue.push("拍手");   // 待てるのは 3 つまで。いちばん新しい「咳」と入れ替え、先に来たものは残す
   for (let i = 0; i < 4; i++) await done();
-  assert.deepEqual(sent, ["来て", "止まって", "あっ", "拍手"]);
+  assert.deepEqual(sent, ["来て", "止まって", "あっ", "咳"]);
+});
+
+test("a full queue drops its oldest waiting segment, so a stop at its end is sent", async () => {
+  // 待てるのは 3 つまで。それより来たら、待っている中のいちばん古いものを捨てる（いまの言葉を優先する）
+  const { sent, send, done } = sender();
+  const queue = new VoiceQueue(send, 3);
+  for (const segment of ["物音1", "物音2", "物音3", "止まって", "咳"]) queue.push(segment);
+  for (let i = 0; i < 4; i++) await done();
+  assert.deepEqual(sent, ["物音1", "物音3", "止まって", "咳"]);
+});
+
+test("a stop is dropped only when three newer segments wait before it is sent", async () => {
+  const { sent, send, done } = sender();
+  const queue = new VoiceQueue(send, 3);
+  for (const segment of ["来て", "止まって", "あっ", "咳", "拍手"]) queue.push(segment);
+  for (let i = 0; i < 4; i++) await done();
+  assert.deepEqual(sent, ["来て", "あっ", "咳", "拍手"]);
 });
 
 test("a failed send does not stop the queue", async () => {
