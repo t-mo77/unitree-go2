@@ -5,7 +5,9 @@
      音の大きさ（RMS）がしきい値を startFrames 続けて越えたら話し始め、endSilenceMs 続けて
      下回ったら話し終わり。しきい値は max(threshold, 雑音の下限 × 3)。雑音の下限は、声でない
      塊の RMS の指数平均（係数 0.05）で追う。区切りには話し始めの前の preRollMs を付ける。
-     話している部分が minMs 未満のもの（物音）は捨てる。maxMs に届いたら切り、そのあとは
+     話している部分が minMs 未満のもの（物音）は捨てる。minMs は 120 ms：「来て」の「き」は声に
+     ならないことが多く、大きいのは「て」の 0.12 s ほどしかない（Kyoko の読み上げを Chromium の
+     偽のマイクで聞かせて測った。300 ms では捨ててしまった）。maxMs に届いたら切り、そのあとは
      静かになるまで次を始めない（その間の音は背景とみなして雑音の下限に入れる。テレビや
      機械の音が続いても、声の操作がずっと止まったままにならないように）。
    - downsample・encodeWav：区切りを 16 kHz・16 bit・mono の WAV にする（POST /api/voice）。
@@ -41,7 +43,7 @@
 
   class VoiceSegmenter {
     constructor({ sampleRate, onSegment, threshold = 0.015, startFrames = 3, preRollMs = 300,
-                  endSilenceMs = 500, minMs = 300, maxMs = 4000, frameMs = 20 }) {
+                  endSilenceMs = 500, minMs = 120, maxMs = 4000, frameMs = 20 }) {
       if (!(sampleRate > 0)) throw new RangeError(`sampleRate must be positive: ${sampleRate}`);
       const frames = (ms) => Math.max(1, Math.round(ms / frameMs));
       this.onSegment = onSegment;

@@ -83,6 +83,13 @@ test("a 0.1 s click is dropped", () => {
   assert.deepEqual(segments(join(quiet(1), voice(0.1), quiet(1.5))), []);
 });
 
+test("a short 来て is kept", () => {
+  // 「来て」の「き」は声にならないことが多く、大きいのは「て」の 0.12 s ほど（Kyoko の読み上げを
+  // Chromium の偽のマイクで聞かせて測った）。その前の小さい「き」も区切りに入る
+  const found = segments(join(quiet(1), voice(0.08, 0.01), quiet(0.04), voice(0.12), quiet(1.5)));
+  assert.equal(found.length, 1, `segments: ${found}`);
+});
+
 test("segmenter cuts at the max length", () => {
   // 10 s の声 → 4.0 s で 1 つ。続く声では次を始めず、静かになってからの声は次の区切りになる
   const found = segments(join(quiet(1), voice(10), quiet(2), voice(0.8), quiet(1.5)));
