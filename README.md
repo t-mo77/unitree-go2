@@ -198,7 +198,8 @@ docker compose run --rm --no-deps follow python3 -m pytest -q -m "not slow" test
 ```
 
 `-m "not slow"` は遅いテストを除きます。普段はこれで足ります。
-ページの JavaScript（声の区切り）のテストは、ホストの node で流します：`node --test tests/js/`。
+ページの JavaScript（声の区切り・送り方・「来て」で始めてよいか）のテストは、Docker のイメージに node が無いので、ホストの node（22 以上）で流します：`node --test tests/js/`。CI は無いので、ページの JavaScript を変えたら手で流します。
+`env.txt` が無いと、compose はコンテナの中で `env.txt` を空にするために、ホストに空の `env.txt` を作ります（git には入りません）。
 遅いテスト（`slow`。`tests/test_stt.py` の書き起こし）は本物の Whisper のモデルを使い、初回はモデルをインターネットから落とします。流すときは `-m slow tests` にします。
 
 ## 詳しい説明
@@ -224,7 +225,7 @@ docker compose run --rm --no-deps follow python3 -m pytest -q -m "not slow" test
 使い方、言葉と決め方、測った数は [docs/follow_voice.md](docs/follow_voice.md)。
 
 - モデルの大きさは `env.txt` の `WHISPER_MODEL` で決めます（既定は `small`。`base` にすると約 0.8 秒速くなります）。
-- モデルは、初めて使うときにインターネットから落とします。そのあとはネットが要りません。
+- モデルは、追尾のページを初めて起動したときにインターネットから落とします（読み終わるまで、声では操作できません）。そのあとはネットが要りません。
 - Docker では、モデルを Docker のボリューム `hf-cache` に置きます。
 - Linux PC（Docker なし）では、`setup_local.sh` が落としておきます。`../.models/whisper` があれば、そのモデルを使います。既定で CPU を使うので（`WHISPER_DEVICE=cpu`）、CUDA 12 を入れる必要はありません。
 

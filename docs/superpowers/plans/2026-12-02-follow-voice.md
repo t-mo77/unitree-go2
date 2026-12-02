@@ -18,7 +18,7 @@
 - 新しい Python の依存を足さない（faster-whisper・av は既にある）。Docker のイメージに node を足さない。ページの JavaScript はビルドなしの素の JS。
 - 画面の文はすべて日本語。
 - `voice_ltl/web.py` の `LocalOnly` をそのまま通す（`/api/voice` もページの Host と Origin だけ）。
-- テストは Docker で回す：`docker run --rm --network none -v <worktree>:/work -v /dev/null:/work/env.txt:ro -e PYTHONDONTWRITEBYTECODE=1 -w /work go2-voice-ltl:dev python3 -m pytest -q -p no:cacheprovider -m "not slow" <paths>`。JS のテストはホストの node：`node --test tests/js/`。
+- テストは Docker で回す：`docker run --rm --network none -v <worktree>:/work -e PYTHONDONTWRITEBYTECODE=1 -w /work go2-voice-ltl:dev python3 -m pytest -q -p no:cacheprovider -m "not slow" <paths>`。env.txt がある場所でだけ `-v /dev/null:/work/env.txt:ro` を足す（コンテナから読めなくする）。env.txt が無い場所で足すと、Docker Desktop がホストに空の env.txt を作る。JS のテストはホストの node：`node --test tests/js/`。
 - env.txt を開かない・表示しない・作らない。利用者のコンテナ（go2-gazebo-1・go2-app-1）に触らない。自分の compose は `-p go2fv`・`GO2_UI_PORT=8815`。
 
 ## Review Focus
@@ -168,4 +168,5 @@ test("downsample 48k to 16k keeps the length ratio")
 - T2 の `main()` の声の操作の作り方は `voice_listener(env)` に切り出した。`FOLLOW_VOICE` は `0` のほか `false`・`off`・`no` でも切る。`WHISPER_THREADS` が 1 以上の整数でないときは、`int()` の例外で追尾のページが起動しなかったので、ログに出して 2 で動かす（声の失敗で追尾を止めない）。
 - T3 の「来て」で始めてよいかの記録（開始ボタンが押せない間と止めた時刻）は、`follow.js` から `follow_voice.js` の `StartGate` に移し、node でテストする（レビュー：`voiceAction` だけがテストされていた）。
 - T1 の `decide` は、`STOP_WORDS` を見る前に `NOT_STOP`（「まとめて」「まとまって」）を外す。部分一致では、ふだんの「まとめて」で止まっていた（レビュー）。「止まってる？」「一時停止」は止める側に倒したまま、テストで固めた。
-- T4 Step 2 で `small` の中央値（「来て」→ 動き出す）は 2.0 s を超え、`base` の方が速かったが、`WHISPER_MODEL` の既定は `small` のまま。設計の「モデルは環境変数 `WHISPER_MODEL`（既定はいまのまま）」を計画より優先した。数は `docs/follow_voice.md`。
+- T3 の `maxMs`（4 s）で切った区切りは、計画のとおり捨てずに送る。設計の「長すぎるものは捨てる」とは違う（設計に書き足した）。話し声や雑音が続く中で言った「止まって」を捨てないため。「来て」は区切り全体が「来て」のときだけなので、切った区切りで動き出すことはない。
+- T4 Step 2 で `small` の中央値（「来て」→ 動き出す）は 2.0 s を超え、`base` の方が速かったが、`WHISPER_MODEL` の既定は `small` のまま。設計の「モデルは環境変数 `WHISPER_MODEL`（既定はいまのまま）」を計画より優先した。数は `docs/follow_voice.md`。設計の「反応まで 1 秒前後（推測）」には `small` でも `base` でも届かない。どちらを既定にするかは利用者が決める。
