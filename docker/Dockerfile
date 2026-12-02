@@ -36,8 +36,8 @@ RUN git clone https://github.com/unitreerobotics/unitree_ros2 /root/unitree_ros2
 # Python packages (pytest stays on 8.x: pytest 9 rejects the hook signature of
 # ROS Humble's launch_testing plugin, which every pytest run loads).
 # uvicorn[standard] brings the WebSocket of /ws/follow; httpx is for fastapi.testclient.
-# faster-whisper and ctranslate2 (with PyAV) are speech to text (voice_ltl/stt.py), kept for the
-# tracking page's coming voice commands.
+# faster-whisper and ctranslate2 (with PyAV) are speech to text (voice_ltl/stt.py) for the
+# tracking page's voice commands (docs/follow_voice.md).
 RUN pip3 install --no-cache-dir \
         numpy==1.26.4 \
         faster-whisper==1.2.1 \

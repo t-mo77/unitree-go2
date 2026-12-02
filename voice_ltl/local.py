@@ -20,7 +20,7 @@ def environment(mode, original=None):
         if value is not None:
             env[key] = value
     env["GO2_NATIVE"] = "1"
-    # 書き起こし（voice_ltl/stt.py。追尾のページの声の指示のために残している）は、
+    # 書き起こし（voice_ltl/stt.py。追尾のページの声の操作で使う）は、
     # このPCのCUDA 13とWhisperのCUDA 12依存を混在させず、既定はCPUで動かす。
     env.setdefault("WHISPER_DEVICE", "cpu")
     env["RMW_IMPLEMENTATION"] = "rmw_cyclonedds_cpp"

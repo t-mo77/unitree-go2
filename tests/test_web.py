@@ -187,5 +187,5 @@ def test_the_voice_modules_are_gone(name):
 
 
 def test_speech_to_text_stays_for_the_tracking_page():
-    """voice_ltl.stt stays for the tracking page's coming voice commands (「来て」「止まって」)."""
+    """voice_ltl.stt stays: the tracking page's voice commands (「来て」「止まって」) use it."""
     assert importlib.util.find_spec("voice_ltl.stt") is not None
