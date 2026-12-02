@@ -16,6 +16,8 @@ from voice_ltl.grid_executor import (GRID_DONE_DIST, GRID_DONE_YAW, GRID_EXEC_CO
                                      GridExecutor, GridStep)
 from voice_ltl.session import EXEC_ACTIONS
 
+from test_session import STAND
+
 
 def standing_sim():
     return SimGo2(posture=STANDING)
@@ -189,7 +191,7 @@ def test_a_move_that_never_arrives_is_cancelled():
 def test_gestures_run_as_in_the_executor():
     sim, ex = SimGo2(), GridExecutor(EXEC_ACTIONS)
     run(sim, ex, [Step("stand"), Step("hello")])
-    assert sim.accepted[:4] == [1004, 1002, 2049, 1016]
+    assert sim.accepted[:len(STAND) + 1] == [*STAND, HELLO]
 
 
 def test_grid_step_text_is_the_step_text():

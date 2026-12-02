@@ -208,7 +208,7 @@ class GazeboBridge(Node):
 
         st = SportModeState()
         st.stamp.sec, st.stamp.nanosec = msg.header.stamp.sec, msg.header.stamp.nanosec
-        st.error_code = int(self.core.reported_code)   # ClassicWalk の後は Classic 2010・Agile 100
+        st.error_code = int(self.core.reported_code)   # ClassicWalk の後は Classic 2010
         st.position = [float(p.x), float(p.y), float(p.z)]
         st.body_height = float(p.z)
         st.velocity = [float(self._pose[6]), float(self._pose[7]), float(v.z)]

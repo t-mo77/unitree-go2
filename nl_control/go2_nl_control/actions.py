@@ -22,10 +22,10 @@ CONTENT = 1020        # 喜ぶ
 DANCE1 = 1022         # ダンス
 SCRAPE = 1029         # おじぎ
 HEART = 1036          # 前足でハートを描く
-# 公式の ClassicWalk（Motion Services Interface V2.0。Go2 のソフト V1.1.6 以上）。{"data": true} で入る。
-# 公式の説明：AI-classic gait。階段・砂利・芝生・滑りやすい床に強い。入っている間の error_code は 2010。
+# 公式の ClassicWalk（Go2 のソフト V1.1.6 以上）。{"data": true}（Command が付ける）で入り、error_code が Classic になる。
 # このアプリは立つたびに入れて、いつもこの歩き方で歩く（docs/classic_walk.md）
 CLASSIC_WALK = 2049
+CLASSIC = 2010        # ClassicWalk に入っている間の error_code
 
 # ---- 姿勢の状態（監督器の状態） ----
 LYING = "LYING"        # 伏せ・脱力
@@ -47,29 +47,19 @@ class ActionSpec:
 
 # 歩ける姿勢でだけできるジェスチャー
 _G = {STANDING: STANDING}
-GAIT_SWITCH_S = 2.0   # ClassicWalk を送ってから次の指令までの待ち [s]（切り替えの知らせは無いので、決まった秒数）
-# sequence で送る指令に付ける parameter（api_id → parameter）。ここに無い api_id は parameter なし
-_SEQUENCE_PARAMETER: Dict[int, dict] = {CLASSIC_WALK: {"data": True}}
-
-
-def sequence_parameter(api_id: int) -> Optional[dict]:
-    """sequence で api_id を送るときの parameter の写し（無ければ None）。"""
-    parameter = _SEQUENCE_PARAMETER.get(api_id)
-    return None if parameter is None else dict(parameter)
-
+_CLASSIC = ((CLASSIC_WALK, 2.0),)   # 立ったら ClassicWalk に入れる（切り替えの知らせは無いので 2 秒待つ）
 
 ACTIONS: Dict[str, ActionSpec] = {
     "stand": ActionSpec(
         "stand", "立ち上がって歩ける姿勢になる（伏せ・不明な状態から）",
         {LYING: STANDING, UNKNOWN: STANDING},
-        sequence=((STAND_UP, 3.0), (BALANCE_STAND, 1.0), (CLASSIC_WALK, GAIT_SWITCH_S))),
+        sequence=((STAND_UP, 3.0), (BALANCE_STAND, 1.0)) + _CLASSIC),
     "lie_down": ActionSpec(
         "lie_down", "伏せる", {STANDING: LYING}, sequence=((STAND_DOWN, 3.0),)),
     "sit": ActionSpec(
         "sit", "おすわりする", {STANDING: SITTING}, sequence=((SIT, 5.0),)),
     "rise_sit": ActionSpec(
-        "rise_sit", "おすわりから立ち上がる", {SITTING: STANDING},
-        sequence=((RISE_SIT, 3.0), (CLASSIC_WALK, GAIT_SWITCH_S))),
+        "rise_sit", "おすわりから立ち上がる", {SITTING: STANDING}, sequence=((RISE_SIT, 3.0),) + _CLASSIC),
 
     "forward": ActionSpec("forward", "distance [m] だけ前へ進む", _G,
                           param="distance", velocity=(1, 0, 0), forward=True),

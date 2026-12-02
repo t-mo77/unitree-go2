@@ -14,7 +14,7 @@ import math
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
-from .actions import MOVE, STOP_MOVE, UNKNOWN, ActionSpec, sequence_parameter
+from .actions import CLASSIC_WALK, MOVE, STOP_MOVE, UNKNOWN, ActionSpec
 from .supervisor import Step, runtime_permits
 
 Pose = Tuple[float, float, float]  # (x [m], y [m], yaw [rad])
@@ -24,6 +24,10 @@ Pose = Tuple[float, float, float]  # (x [m], y [m], yaw [rad])
 class Command:
     api_id: int
     parameter: Optional[dict] = None
+
+    def __post_init__(self):
+        if self.api_id == CLASSIC_WALK and self.parameter is None:   # 入る向き（このアプリはこれだけを送る）
+            self.parameter = {"data": True}
 
     def __str__(self):
         return f"{self.api_id}{'' if self.parameter is None else ' ' + json.dumps(self.parameter)}"
@@ -152,7 +156,7 @@ class Executor:
                 self._advance()
                 return out + self._tick(now, 0.0, env, pose)
             api, wait = spec.sequence[self.seq_i]
-            out.append(Command(api, sequence_parameter(api)))
+            out.append(Command(api))
             self.seq_i += 1
             self.wait_left = wait
         return out

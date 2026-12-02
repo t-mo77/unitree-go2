@@ -42,6 +42,8 @@ from voice_ltl.ltlf import holds
 from voice_ltl.session import DirectSimLink, Session
 from voice_ltl.world import PROPOSITIONS
 
+from test_session import STAND_S
+
 DT = 0.1
 TRIAL_S = 120.0
 RANDOM_PHASE_S = (20.0, 60.0)  # the random phase ends somewhere in here; then the last instruction
@@ -572,7 +574,7 @@ def test_fuzz_reaches_the_interesting_cases(trials):
     assert len(trials) >= 30
     assert total["instructions"] >= 250 and total["stops"] >= 60 and total["boxes"] >= 100, total
     assert total["events"] >= 200, total            # the session's "イベント:" lines were read
-    # waiting: 6 with these seeds before stand ended in ClassicWalk (2 s longer), 3 since
+    # waiting: 6 with these seeds before the stand ended in ClassicWalk (2 s longer), 3 since
     assert total["done"] >= 100 and total["error"] >= 50 and total["waiting"] >= 3, total
     assert total["held_moves"] >= 5 and total["stops_mid_move"] >= 5, total
     assert total["switches_mid_run"] >= 50, total
@@ -628,7 +630,7 @@ def drive(session, link, seconds):
 def test_bug_c2_1_command_ignored_by_busy_go2_is_reported_done(tmp_path, first, busy_api,
                                                               second, expected_api):
     sess, link = make(tmp_path, first, second)
-    sess.submit_text("一つ目の指示"); drive(sess, link, 7.0)    # stand ends at 6.1 s, then the action
+    sess.submit_text("一つ目の指示"); drive(sess, link, STAND_S + 1.0)    # just after the stand: the action
     require(link.sim.accepted[-1] == busy_api, f"{busy_api} is running in the Go2: {link.sim.accepted}")
     n = len(link.sim.accepted)
     sess.submit_text("二つ目の指示"); drive(sess, link, 15.0)

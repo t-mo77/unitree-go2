@@ -107,7 +107,7 @@ class FakeGo2(Node):
         msg = SportModeState()
         sec, nanosec = self.get_clock().now().seconds_nanoseconds()
         msg.stamp.sec, msg.stamp.nanosec = sec, nanosec
-        msg.error_code = self.sim.reported_code   # 歩き方を切り替えていれば Classic 2010・Agile 100
+        msg.error_code = self.sim.reported_code   # ClassicWalk の後は Classic 2010
         msg.position = [float(self.sim.x), float(self.sim.y), 0.0]
         vx, vy, yaw_speed = self.sim.velocity
         msg.velocity = [vx, vy, 0.0]
