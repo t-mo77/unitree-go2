@@ -291,8 +291,13 @@ def test_side_config_from_env():
             follow.side_config({"FOLLOW_LEAD": bad})
 
 
-def _simulate(walker, monkeypatch, person_at, robot, seconds, on_tick=None):
-    """人を person_at(t) で動かし、Go2 を指令どおり動かす小さなシミュレーション。"""
+def _simulate(walker, monkeypatch, person_at, robot, seconds, on_tick=None, noise=None):
+    """人を person_at(t) で動かし、Go2 を指令どおり動かす小さなシミュレーション。
+
+    noise=(距離 [m], 方向 [rad]) なら、UWB の測定に正規分布の揺れを足す（実機の UWB の真似）。
+    """
+    import random
+    rng = random.Random(1)
     clock = SimpleNamespace(now=100.0)
     monkeypatch.setattr(follow, "time", SimpleNamespace(monotonic=lambda: clock.now, time=lambda: clock.now,
                                                        sleep=lambda s: None))
@@ -303,11 +308,17 @@ def _simulate(walker, monkeypatch, person_at, robot, seconds, on_tick=None):
         px, py = person_at(clock.now - 100.0)
         dx, dy = px - state[0], py - state[1]
         bearing = math.atan2(dy, dx) - state[2]
-        return math.hypot(dx, dy), math.atan2(math.sin(bearing), math.cos(bearing))
+        distance = math.hypot(dx, dy)
+        if noise:
+            distance += rng.gauss(0.0, noise[0])
+            bearing += rng.gauss(0.0, noise[1])
+        return distance, math.atan2(math.sin(bearing), math.cos(bearing))
     walker.positions.measurement.side_effect = measure
     closest = math.inf
+    walker.turned = 0.0
     for _ in range(int(seconds / 0.1)):
         walker._tick(0.1)
+        walker.turned += abs(walker.velocity[2]) * 0.1
         vx, vy, wz = walker.velocity
         c, s = math.cos(state[2]), math.sin(state[2])
         state[0] += (c * vx - s * vy) * 0.1
@@ -331,7 +342,8 @@ def test_walks_beside_a_person_walking_away(walker, monkeypatch, side):
     assert abs(state[2]) < math.radians(15)               # 人と同じ向き
     assert closest > 0.6
     commands = [call.args[0] for call in walker.link.send.call_args_list]
-    assert any(command.api_id == follow.MOVE and command.parameter["y"] * side > 0
+    # 横歩き（Move の y）も使って位置を合わせる（回り込みが速くなり、向きは行き過ぎの戻しになった）
+    assert any(command.api_id == follow.MOVE and command.parameter["y"] != 0
                for command in commands)
     assert ("左" if side > 0 else "右") + "横を歩いています" in walker.message
 
@@ -343,7 +355,8 @@ def test_waits_beside_a_person_who_stopped(walker, monkeypatch):
     assert walker.velocity == (0.0, 0.0, 0.0)
     # 人の方（右）を向いて待つ
     to_person = math.atan2(0.0 - state[1], 5.0 - state[0])
-    assert math.atan2(math.sin(state[2] - to_person), math.cos(state[2] - to_person)) == pytest.approx(0, abs=0.2)
+    assert math.atan2(math.sin(state[2] - to_person), math.cos(state[2] - to_person)) == pytest.approx(
+        0, abs=follow.SideConfig().face_person_deadband + 0.05)
     assert "人の方を向いて待っています" in walker.message
     assert walker.goal_position() is None    # 追尾していなければ地図に出さない
 
@@ -495,6 +508,7 @@ def test_walks_on_again_when_the_person_resumes(walker, monkeypatch):
     ("動いて", follow.VOICE_COME), ("こっち来て。", follow.VOICE_COME), ("こっちきて", follow.VOICE_COME),
     ("こっちに来て", follow.VOICE_COME), ("おいで", follow.VOICE_COME), ("ついてきて", follow.VOICE_COME),
     ("", None), ("こんにちは", None), ("動かないで", None),
+    ("ちょっと休憩しようか", follow.VOICE_STOP),
     ("今日は天気がいいので公園まで行こうと思うんだけど", None),   # 長い会話は指示とみなさない
 ])
 def test_voice_intent(text, intent):
@@ -614,3 +628,47 @@ def test_keeps_its_side_when_the_person_turns_back(walker, monkeypatch):
     assert state[1] < -0.5            # 地面の上では、ずっと人の -y 側
     assert walker.beside_side == 1     # 引き返した人から見ると左
     assert closest > 0.6
+
+
+NOISY_UWB = (0.1, math.radians(10))   # 実機で見た揺れの大きさの見当（2 m 先で横に 35 cm ほど）
+
+
+def test_a_still_person_with_a_noisy_uwb_does_not_keep_the_go2_turning(walker, monkeypatch):
+    walker.side_cfg = follow.SideConfig()
+    walker.person = follow.PersonTracker(walker.side_cfg)
+    # 人は (2, 0) に立ったまま。UWB の位置だけが揺れる。
+    state, closest = _simulate(walker, monkeypatch, lambda t: (2.0, 0.0), (0.0, 0.0, 0.0), 60.0,
+                               noise=NOISY_UWB)
+    assert not walker.person.walking
+    assert walker.person.heading is None                 # 揺れを「歩いた」と取り違えない
+    assert walker.waiting                                # 横に着いて、人の方を向いて待っている
+    assert walker.turned < math.radians(400)            # 回り続けない（着くまでの旋回だけ）
+    assert closest > 0.6
+
+
+@pytest.mark.parametrize("speed", [0.2, 0.4])    # 高齢者のとてもゆっくりな歩き・ゆっくりな歩き [m/s]
+def test_follows_beside_a_walking_person_with_a_noisy_uwb(walker, monkeypatch, speed):
+    walker.side_cfg = follow.SideConfig()
+    walker.person = follow.PersonTracker(walker.side_cfg)
+    state, closest = _simulate(walker, monkeypatch, lambda t: (2.0 + speed * t, 0.0), (0.0, -0.5, 0.0), 40.0,
+                               noise=NOISY_UWB)
+    assert walker.person.walking
+    px = 2.0 + speed * 40.0
+    assert walker.person.heading == pytest.approx(0.0, abs=math.radians(20))
+    assert state[0] == pytest.approx(px + 0.4, abs=0.6)       # 人の横の少し前に並んで
+    assert abs(abs(state[1]) - 1.0) < 0.4
+    assert abs(state[2]) < math.radians(25)                   # 人と同じ向き
+    assert closest > 0.6
+
+
+def test_person_tracker_holds_its_place_while_the_person_stands():
+    import random
+    rng = random.Random(2)
+    tracker = follow.PersonTracker()
+    places = set()
+    for i in range(300):     # 30 秒、(2, 0) に立ったまま。測定は ±0.15 m ほど揺れる
+        tracker.update(i * 0.1, (2.0 + rng.gauss(0, 0.15), rng.gauss(0, 0.15)))
+        places.add(tracker.place)
+    assert not tracker.walking and tracker.heading is None
+    assert len(places) <= 3                       # 目標の基準の位置はほとんど動かない
+    assert math.hypot(tracker.place[0] - 2.0, tracker.place[1]) < 0.3

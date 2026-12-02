@@ -12,6 +12,7 @@ import os
 import threading
 import time
 import unicodedata
+from collections import deque
 from contextlib import closing
 from dataclasses import dataclass, replace
 
@@ -59,7 +60,7 @@ log = logging.getLogger(__name__)
 # 止める言葉を先に調べる（「止まって、こっち来て」のように両方あれば止める）。
 VOICE_STOP = "stop"    # 追尾を止めて座る
 VOICE_COME = "come"    # 立って追尾を始める
-VOICE_MAX_CHARS = 15   # これより長い文は指示とみなさない（会話を拾って動かないように）
+VOICE_MAX_CHARS = 20   # これより長い文は指示とみなさない（会話を拾って動かないように。「ちょっと休憩しようか」程度は通す）
 STOP_PHRASES = ("止まって", "止まれ", "とまって", "とまれ", "止まろう", "とまろう", "停止", "ストップ", "stop",
                 "待て", "待って", "まて", "まって", "やめて", "おすわり", "お座り", "座って", "すわって",
                 "休憩", "きゅうけい", "休もう", "やすもう", "一休み", "ひとやすみ", "おしまい", "終わり", "おわり")
@@ -245,12 +246,24 @@ class SideConfig:
     near: float = 0.8             # 横の位置までこれより近づいたら並んで歩く [m]
     far: float = 1.5              # 並んでいて、横の位置からこれより離れたら回り込み直す [m]
     hold: float = 0.25            # 人が止まっていて、横の位置までこれより近ければ止まる [m]
-    min_person: float = 0.6       # 人にこれより近いときは、人へ近づく向きに動かない [m]
+    min_person: float = 0.7       # 人にこれより近いときは、人へ近づく向きに動かない [m]（足元に寄らない）
     gain: float = 0.8             # 横の位置とのずれを詰める速さ [1/s]
-    max_lateral: float = 0.25     # 横歩きの速さの上限 [m/s]
-    heading_step: float = 0.4     # 人がこれだけ動いたら、その向きを人の進む向きとする [m]
-    smooth: float = 0.3           # 人の位置・速さのならし（新しい測定の重み）
-    still_speed: float = 0.1      # 人がこれより遅ければ止まっているとみなす [m/s]
+    max_lateral: float = 0.2      # 横歩きの速さの上限 [m/s]
+    # 人の位置・向きの推定。UWB の位置は人が止まっていても揺れるので、揺れに目標が振り回されないようにする。
+    # 高齢者は歩くのが遅い（0.3 m/s を下回る人もいる）。遅い歩きも拾えるよう、長めの時間で動きを見る。
+    median_s: float = 1.5         # 人の位置は、この間の測定の中央値 [s]
+    velocity_s: float = 2.0       # 人の速さは、この間に中央値の位置が動いた量から求める [s]
+    walk_speed: float = 0.15      # これより速く動いていれば歩いているとみなす [m/s]
+    walk_confirm_s: float = 1.0   # 歩いている状態がこれだけ続いたら、その向きを人の向きにする [s]
+    heading_rate: float = math.radians(45)  # 人の向きを変える速さの上限 [rad/s]（急に向きを変えない）
+    hold_radius: float = 0.4      # 人が止まっている間、位置の揺れがこれより小さければ目標を動かさない [m]
+    face_person_deadband: float = math.radians(15)  # 待つとき、人の方向とのずれがこれより小さければ向き直さない
+    heading_tau: float = 1.5      # 人の向きのならしの時定数 [s]（測った向きへ少しずつ寄せる）
+    reverse_angle: float = math.radians(120)  # 歩く向きがこれ以上変わったら、引き返したとみなす
+    # Go2 の動き。高齢者のそばなので、穏やかに動く（後ろからついていく WalkConfig より控えめ）。
+    max_speed: float = 0.6        # 横に並ぶとき・回り込むときの前進の上限 [m/s]（高齢者の歩く速さより少し速く）
+    acc: float = 0.4              # 前進・横歩きの加速度の上限 [m/s^2]（減速は制限しない）
+    max_turn: float = 0.6         # 旋回の速さの上限 [rad/s]
 
 
 def side_config(env):
@@ -276,7 +289,11 @@ def side_config(env):
 class PersonTracker:
     """UWB の測定から、人（リモコン）のオドメトリ座標の位置・進む向き・速さを推定する。ROS に依存しない。
 
-    向きは、人が heading_step 以上動いたときの移動の向き。まだ動いていなければ None。
+    UWB の位置は、人が止まっていても数十 cm 揺れる。そのため
+    - 位置は直近 median_s 秒の測定の中央値（とびとびの外れ値に強い）。
+    - 速さは velocity_s 秒前の中央値からの移動。walk_speed 以上が walk_confirm_s 秒続いたら「歩いている」。
+    - 向きは歩いている間だけ、その移動の向きへ heading_rate までの速さで近づける。止まれば変えない。
+    - place（目標の基準にする位置）は、止まっている間は hold_radius より大きく動くまで変えない。
     """
 
     def __init__(self, cfg=SideConfig()):
@@ -284,34 +301,61 @@ class PersonTracker:
         self.reset()
 
     def reset(self):
+        self.raw = deque()       # (時刻, x, y)：直近 median_s 秒の測定
+        self.medians = deque()   # (時刻, x, y)：直近 velocity_s 秒の中央値
         self.position = None
+        self.place = None
         self.heading = None
         self.velocity = (0.0, 0.0)
-        self.anchor = None
+        self.walking = False
+        self.moving_since = None
         self.time = None
 
     def update(self, now, position):
-        a = self.cfg.smooth
-        if self.position is None:
-            self.position = self.anchor = position
-            self.velocity = (0.0, 0.0)
+        cfg = self.cfg
+        self.raw.append((now, position[0], position[1]))
+        while now - self.raw[0][0] > cfg.median_s:
+            self.raw.popleft()
+        x = float(np.median([r[1] for r in self.raw]))
+        y = float(np.median([r[2] for r in self.raw]))
+        self.position = (x, y)
+        # 測定がまだ少ない（数個の中央値の）うちは揺れが大きいので、速さを求めるのに使わない。
+        if now - self.raw[0][0] >= 0.8 * cfg.median_s:
+            self.medians.append((now, x, y))
+        while self.medians and now - self.medians[0][0] > cfg.velocity_s:
+            self.medians.popleft()
+        self.velocity = (0.0, 0.0)
+        if self.medians:
+            t0, x0, y0 = self.medians[0]
+            span = now - t0
+            if span >= 0.8 * cfg.velocity_s:
+                self.velocity = ((x - x0) / span, (y - y0) / span)
+
+        if math.hypot(*self.velocity) >= cfg.walk_speed:
+            self.moving_since = now if self.moving_since is None else self.moving_since
         else:
-            px, py = self.position
-            x, y = px + a * (position[0] - px), py + a * (position[1] - py)
-            dt = now - self.time
-            if dt > 0:
-                vx, vy = (x - px) / dt, (y - py) / dt
-                self.velocity = (self.velocity[0] + a * (vx - self.velocity[0]),
-                                 self.velocity[1] + a * (vy - self.velocity[1]))
-            self.position = (x, y)
-            dx, dy = x - self.anchor[0], y - self.anchor[1]
-            if math.hypot(dx, dy) >= self.cfg.heading_step:
-                self.heading = math.atan2(dy, dx)
-                self.anchor = self.position
+            self.moving_since = None
+        self.walking = self.moving_since is not None and now - self.moving_since >= cfg.walk_confirm_s
+        if self.walking:
+            target = math.atan2(self.velocity[1], self.velocity[0])
+            if self.heading is None:
+                self.heading = target
+            else:
+                dt = now - self.time
+                diff = math.atan2(math.sin(target - self.heading), math.cos(target - self.heading))
+                # 引き返したときは一気に向きを変える（少しずつ回すと、並ぶ位置が人の前を回ってしまう）。
+                change = diff if abs(diff) >= cfg.reverse_angle else _clamp(
+                    diff * min(1.0, dt / cfg.heading_tau), cfg.heading_rate * dt)
+                self.heading = math.atan2(math.sin(self.heading + change), math.cos(self.heading + change))
+        if (self.walking or self.place is None
+                or math.hypot(x - self.place[0], y - self.place[1]) > cfg.hold_radius):
+            self.place = self.position
         self.time = now
 
     def speed_along(self, heading):
-        """人の速さのうち、向き heading の成分（後ろ向きは 0）[m/s]。"""
+        """歩いている人の速さのうち、向き heading の成分（止まっていれば・後ろ向きは 0）[m/s]。"""
+        if not self.walking:
+            return 0.0
         return max(0.0, self.velocity[0] * math.cos(heading) + self.velocity[1] * math.sin(heading))
 
 
@@ -527,8 +571,9 @@ class WalkToUwb:
                 target, progress = (forward, 0.0, turn), distance
             self._count_turn(progress, pose, abs(target[2]) * dt)
         previous = self.velocity
-        self.velocity = (_ramp_up(previous[0], target[0], self.cfg.acc * dt),
-                         _ramp_up(previous[1], target[1], self.cfg.acc * dt),
+        acc = self.side_cfg.acc if self.side_cfg.side else self.cfg.acc
+        self.velocity = (_ramp_up(previous[0], target[0], acc * dt),
+                         _ramp_up(previous[1], target[1], acc * dt),
                          _ramp_up(previous[2], target[2], self.cfg.turn_acc * dt))
         if any(self.velocity):
             self._send_motion(Command(MOVE, {"x": round(self.velocity[0], 3), "y": round(self.velocity[1], 3),
@@ -579,7 +624,7 @@ class WalkToUwb:
         x, y, yaw = pose
         person = (x + distance * math.cos(yaw + bearing), y + distance * math.sin(yaw + bearing))
         self.person.update(time.monotonic(), person)
-        px, py = self.person.position
+        px, py = self.person.place
         # 人がまだ動いていなければ、追尾を始めたときの Go2 から人へ向かう向きを人の向きとみなす
         # （毎回求め直すと、Go2 が動くたびに目標が人のまわりを回ってしまう）。
         if self.facing_guess is None:
@@ -591,14 +636,14 @@ class WalkToUwb:
                     py + side * sc.offset * math.cos(facing) + sc.lead * math.sin(facing))
 
         # 並ぶ側：近いほう。決めた側は、反対側が switch_margin 以上近くなるまで変えない
-        # （人のまわりを回り込まない・左右に迷わない）。横に並んでいる間は変えない。
+        # （左右に迷わない）。人が向きを変えたときは、並ぶ位置が人のまわりを回る前に近い側へ移る。
         if not sc.auto:
             self.beside_side = sc.side
         else:
             gaps = {side: math.hypot(goal(side)[0] - x, goal(side)[1] - y) for side in (1, -1)}
             if self.beside_side is None:
                 self.beside_side = min(gaps, key=gaps.get)
-            elif not self.beside and gaps[-self.beside_side] < gaps[self.beside_side] - sc.switch_margin:
+            elif gaps[-self.beside_side] < gaps[self.beside_side] - sc.switch_margin:
                 self.beside_side = -self.beside_side
         gx, gy = goal(self.beside_side)
         ex, ey = gx - x, gy - y
@@ -614,7 +659,8 @@ class WalkToUwb:
         if not self.beside:
             gap_bearing = math.atan2(-s * ex + c * ey, c * ex + s * ey)
             # 横の位置の手前（near の半分）で並ぶ動きに切り替わるので、そこまでは止まらずに歩く。
-            approach = replace(self.cfg, stop_distance=sc.near / 2, resume_margin=0.0)
+            approach = replace(self.cfg, stop_distance=sc.near / 2, resume_margin=0.0, max_speed=sc.max_speed,
+                               max_turn=sc.max_turn)
             self.walking = True
             forward, turn = self._steer(gap, gap_bearing, approach, goal=f"人の{where}横")
             return self._keep_off_person((forward, 0.0, turn), distance, bearing), gap
@@ -622,23 +668,26 @@ class WalkToUwb:
         speed = self.person.speed_along(facing)
         wx = speed * math.cos(facing) + sc.gain * ex
         wy = speed * math.sin(facing) + sc.gain * ey
-        forward = max(0.0, min(self.cfg.max_speed, c * wx + s * wy))
+        forward = max(0.0, min(sc.max_speed, c * wx + s * wy))
         lateral = _clamp(-s * wx + c * wy, sc.max_lateral)
         turn_error = math.atan2(math.sin(facing - yaw), math.cos(facing - yaw))
         turn = 0.0 if abs(turn_error) < self.cfg.face_deadband else _clamp(
-            self.cfg.turn_gain * turn_error, self.cfg.max_turn)
+            self.cfg.turn_gain * turn_error, sc.max_turn)
         self.heading = facing
         self.walking = True
         # 人が止まり、横に着いたら、人の方を向いて待つ（前のカメラに人を映す）。
         # 人が歩き出すか、横の位置から離れたら、また人と同じ向きで並んで歩く。
         if self.waiting:
-            self.waiting = speed < 2 * sc.still_speed and gap < 2 * sc.hold
+            self.waiting = not self.person.walking and gap < 2 * sc.hold
         else:
-            self.waiting = speed < sc.still_speed and gap < sc.hold
+            self.waiting = not self.person.walking and gap < sc.hold
         if self.waiting:
-            self.heading = yaw + bearing
-            turn = 0.0 if abs(bearing) < self.cfg.face_deadband else _clamp(
-                self.cfg.turn_gain * bearing, self.cfg.max_turn)
+            # 測った方向は揺れるので、ならした人の位置の方を向く。少しのずれでは向き直さない。
+            to_person = math.atan2(py - y, px - x)
+            off = math.atan2(math.sin(to_person - yaw), math.cos(to_person - yaw))
+            self.heading = to_person
+            turn = 0.0 if abs(off) < sc.face_person_deadband else _clamp(
+                self.cfg.turn_gain * off, sc.max_turn)
             self.walking = turn != 0.0
             self.message = (f"人の{where}横で止まり、人の方を向いています。カメラの映像で確認してください"
                             if turn else
