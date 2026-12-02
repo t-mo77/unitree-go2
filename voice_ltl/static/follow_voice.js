@@ -29,6 +29,7 @@
      始める）。
    - sendVoice：区切り 1 つを PC に送り、答えから StartGate・voiceAction で決めたことを、follow.js が
      渡す startFollowing・stopFollowing（開始・停止ボタンと同じ）でする。エラーの答えは文を出すだけ。
+     PC のモデルがまだ・もう使えないという答えなら、声の欄を読み込み中・使えないに戻す。
    - VoiceStatus・voiceStatusView：声の欄。マイクが聞いていても、PC の音声認識のモデルが使えるまでは
      「読み込んでいます」「使えません」を出す（緑の「聞いています」にしない）。しばらくの「いまは
      始められません」を重ね、時間が来たら戻す。 */
@@ -51,6 +52,12 @@
   const VOICE_BUSY = "いまは始められません（追尾中か、立ち上がり中か、停止を確かめている間です）";
   const VOICE_MODEL_LOADING = "音声認識のモデルを読み込んでいます…（読み終わるまで、声では操作できません）";
   const VOICE_MODEL_FAILED = "音声認識のモデルを読み込めません（初回はネットが要ります。詳しくは PC のログを見てください。話しかけると読み直します）";
+  // PC の /api/voice の答えの error（voice_ltl/voice_command.py の MODEL_LOADING・HEAR_FAILED と同じ文。
+  // tests/test_follow_voice.py で合わせている）から分かる、音声認識のモデルの様子
+  const ANSWER_MODEL_STATES = new Map([
+    ["音声認識のモデルを読み込んでいます（読み終わるまで、声では操作できません）", "loading"],
+    ["聞き取れませんでした（音声認識を準備できません）", "failed"],
+  ]);
 
   function rms(frame) {
     let sum = 0;
@@ -324,6 +331,8 @@
       - startFollowing()・stopFollowing()：開始ボタン・停止ボタンと同じこと
       - showHeard(text)：「聞き取った言葉」の欄に出す
       - showBusy()：「いまは始められません」をしばらく出す（VoiceStatus.busy）
+      - showModel(state)：答えから、PC の音声認識のモデルがまだ・もう使えないと分かった（"loading"・
+        "failed"。PC を起動し直して読み直しているときなど）。声の欄を戻す（VoiceStatus.model）
       返り値はしたこと（voiceAction の答え）。送れなかった・PC がエラー（200 番台でない）で答えたときは
       "error" で、文を出すだけ（答えに command があっても、始めも止めもしない）。 */
   async function sendVoice(page, { samples, rate, startedAt, endedAt }) {
@@ -341,6 +350,10 @@
       page.showHeard(`声を確かめられませんでした（${result.message ?? response.status}）`);
       return "error";
     }
+    // HEAR_FAILED は、モデルは使えても文字にするときに例外が出たときにも返る。そのときは、ページが
+    // 次に GET /api/voice/state を見たときに戻る
+    const model = ANSWER_MODEL_STATES.get(result.error);
+    if (model) page.showModel(model);
     const action = page.gate.action(result.command, startedAt, endedAt);
     const heard = result.text ? `「${result.text}」` : "（言葉なし）";
     let did = result.message ?? "反応する言葉ではありませんでした";

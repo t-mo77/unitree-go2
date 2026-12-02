@@ -354,6 +354,14 @@ def test_voice_state_says_whether_the_model_can_be_used():
     assert off.json() == {"message": "声の操作は使えません"}
 
 
+def test_the_page_knows_the_answers_that_say_the_model_cannot_be_used():
+    # ページ（follow_voice.js の sendVoice）は、/api/voice の答えの error がこの文のとき、声の欄を
+    # 読み込み中・使えないに戻す（PC を起動し直したときなど）。文を変えるときは、両方を変える
+    page = (follow.STATIC / "follow_voice.js").read_text(encoding="utf-8")
+    assert f'["{MODEL_LOADING}", "loading"]' in page
+    assert f'["{HEAR_FAILED}", "failed"]' in page
+
+
 def test_voice_state_is_for_the_page_only():
     client = _client(Mock(), _hearing(""))
     assert client.get("/api/voice/state", headers={"host": "evil.example:8810"}).status_code == 403

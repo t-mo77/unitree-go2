@@ -236,22 +236,37 @@ async function startListening() {
   }
 }
 
-// PC の音声認識のモデルが使えるか（GET /api/voice/state）を、使えるようになるまで 2 秒ごとに見て、
-// 声の欄に出す（読み込み中・使えない）。使えるようになったら、もう見ない（PC は使えなくはならない）。
+// PC の音声認識のモデルが使えるか（GET /api/voice/state）を見て、声の欄に出す（読み込み中・使えない）。
+// 使えるまでは 2 秒ごと、使えるようになってからも 10 秒ごとに見る（追尾のページを起動し直すと、
+// 新しい PC はモデルを読み直す。開いたままのページを緑の「聞いています」のままにしない）。
+// 声の答えでモデルがまだ・もう使えないと分かったときも（showVoiceModel）、すぐ声の欄を戻す。
 const VOICE_MODEL_EVERY_MS = 2000;
+const VOICE_MODEL_READY_EVERY_MS = 10000;
+let voiceModelTimer = null;   // 次に見るタイマー（見ている間は null）
 
 async function watchVoiceModel() {
+  voiceModelTimer = null;
+  let ready = false;
   try {
     const response = await fetch("/api/voice/state", { signal: AbortSignal.timeout(1500) });
     if (response.ok) {
       const { state } = await response.json();
       voiceBoard.model(state);
-      if (state === "ready") return;
+      ready = state === "ready";
     }
   } catch {
     // 届かなければ、次にもう一度見る
   }
-  setTimeout(watchVoiceModel, VOICE_MODEL_EVERY_MS);
+  voiceModelTimer = setTimeout(watchVoiceModel, ready ? VOICE_MODEL_READY_EVERY_MS : VOICE_MODEL_EVERY_MS);
+}
+
+// 声の答えから、モデルがまだ・もう使えないと分かった（"loading"・"failed"）。すぐ声の欄を戻し、
+// 次は 10 秒を待たずに 2 秒後に見る（見ている最中なら、見終わったときに決める）
+function showVoiceModel(state) {
+  voiceBoard.model(state);
+  if (voiceModelTimer === null) return;
+  clearTimeout(voiceModelTimer);
+  voiceModelTimer = setTimeout(watchVoiceModel, VOICE_MODEL_EVERY_MS);
 }
 
 // 送るのは 1 つずつ。送っている間に来た区切りは、順に待たせて送る（新しい 3 つまで。それより来たら、
@@ -266,6 +281,7 @@ const voicePage = {
   stopFollowing,
   showHeard: (text) => { voiceHeard.textContent = text; },
   showBusy: () => voiceBoard?.busy(),
+  showModel: showVoiceModel,
 };
 
 function queueVoice(segment) {

@@ -452,7 +452,7 @@ function voicePage({ status = 200, answer = {}, canStart = true, fail = null, ba
   const clock = { now: 0 };
   const gate = new StartGate(() => clock.now);
   gate.update(canStart);
-  const did = { started: 0, stopped: 0, busy: 0, heard: [], posted: [] };
+  const did = { started: 0, stopped: 0, busy: 0, heard: [], posted: [], model: [] };
   const page = {
     gate,
     post: async (body) => {
@@ -465,6 +465,7 @@ function voicePage({ status = 200, answer = {}, canStart = true, fail = null, ba
     stopFollowing: () => { did.stopped++; },
     showHeard: (text) => { did.heard.push(text); },
     showBusy: () => { did.busy++; },
+    showModel: (state) => { did.model.push(state); },
   };
   clock.now = 1600;   // 区切りは 100〜900 ms、答えは 1600 ms
   return { clock, page, did };
@@ -532,13 +533,33 @@ test("error answers only show text", async () => {
     assert.equal(await sendVoice(page, SEGMENT), "error", shown);
     assert.equal(did.heard.at(-1), shown);
     assert.deepEqual([did.started, did.stopped, did.busy], [0, 0, 0], shown);
+    assert.deepEqual(did.model, [], shown);
   }
-  // PC が文字にできなかった（200 の error）。動かさず、文を出すだけ
-  const failed = "聞き取れませんでした（音声認識を準備できません）";
-  const { page, did } = voicePage({ answer: { text: "", command: null, error: failed, message: failed } });
-  assert.equal(await sendVoice(page, SEGMENT), "none");
-  assert.equal(did.heard.at(-1), `聞き取った言葉：（言葉なし） → ${failed}`);
-  assert.deepEqual([did.started, did.stopped, did.busy], [0, 0, 0]);
+});
+
+test("an answer that says the model is loading or failed shows text and turns the model status back", async () => {
+  // PC がまだ・もう文字にできない（200 の error。voice_ltl/voice_command.py の MODEL_LOADING・
+  // HEAR_FAILED）。動かさず、文を出し、声の欄のモデルの様子を戻す（PC を起動し直したときなど）
+  const cases = [
+    ["音声認識のモデルを読み込んでいます（読み終わるまで、声では操作できません）", "loading"],
+    ["聞き取れませんでした（音声認識を準備できません）", "failed"],
+  ];
+  for (const [error, model] of cases) {
+    const { page, did } = voicePage({ answer: { text: "", command: null, error, message: error } });
+    assert.equal(await sendVoice(page, SEGMENT), "none");
+    assert.equal(did.heard.at(-1), `聞き取った言葉：（言葉なし） → ${error}`);
+    assert.deepEqual([did.started, did.stopped, did.busy], [0, 0, 0]);
+    assert.deepEqual(did.model, [model]);
+  }
+  // ほかの答えでは、モデルの様子は変えない
+  for (const answer of [{ text: "来て", command: "come", message: "「来て」を聞き取りました" },
+                        { text: "止まって", command: "stop", message: "「止まって」で止めました" },
+                        { text: "", command: null, error: "ほかのエラー", message: "ほかのエラー" },
+                        { text: "はい", command: null, message: "反応する言葉ではありませんでした" }]) {
+    const { page, did } = voicePage({ answer });
+    await sendVoice(page, SEGMENT);
+    assert.deepEqual(did.model, [], JSON.stringify(answer));
+  }
 });
 
 // 声の欄。タイマーは手で動かす

@@ -301,7 +301,7 @@ test("an error answer only shows text and leaves the buttons alone", async () =>
 });
 
 // ---------------- PC の音声認識のモデルが使えるか（GET /api/voice/state） ----------------
-test("the voice status waits for the model, polling every 2 s until it is ready", async () => {
+test("the voice status waits for the model, polling every 2 s until it is ready and every 10 s after", async () => {
   const states = ["loading", "loading", "ready"];
   const page = loadPage({
     voiceParts: true,
@@ -326,7 +326,81 @@ test("the voice status waits for the model, polling every 2 s until it is ready"
   assert.equal(polls(), 3);
   assert.equal(status.textContent, "聞いています");
   assert.equal(status.dataset.state, "listening");
-  assert.equal(waiting(), 0);                  // 使えるようになったら見ない
+  assert.equal(waiting(), 0);                  // 使えるようになったら、2 秒ごとには見ない
+  assert.equal(timers.filter((t) => t.ms === 10000 && !t.cleared).length, 1);   // 10 秒ごとに見る
+});
+
+test("after ready the page keeps looking, and goes back to loading when the PC loads the model again", async () => {
+  // 追尾のページ（PC）を起動し直すと、新しい PC はモデルを読み直す。ページは開いたままなので、
+  // 緑の「聞いています」のままにしない
+  const states = ["ready", "loading", "failed", "ready"];
+  const page = loadPage({
+    voiceParts: true,
+    microphone: "allow",
+    answers: { "/api/voice/state": () => reply({ state: states.shift() }) },
+  });
+  const { element, timers, fire } = page;
+  const next = () => timers.filter((t) => !t.cleared && (t.ms === 2000 || t.ms === 10000)).map((t) => t.ms);
+  await settle();
+  const status = element("voice-status");
+  assert.equal(status.textContent, "聞いています");
+  assert.deepEqual(next(), [10000]);
+  fire(10000);
+  await settle();
+  assert.match(status.textContent, /モデルを読み込んでいます…/);
+  assert.equal(status.dataset.state, "waiting");
+  assert.deepEqual(next(), [2000]);            // 使えるまでは 2 秒ごと
+  fire(2000);
+  await settle();
+  assert.match(status.textContent, /^音声認識のモデルを読み込めません/);
+  assert.equal(status.dataset.state, "error");
+  fire(2000);
+  await settle();
+  assert.equal(status.textContent, "聞いています");
+  assert.deepEqual(next(), [10000]);
+});
+
+// PC の /api/voice の答えの error（voice_ltl/voice_command.py の MODEL_LOADING・HEAR_FAILED）
+const MODEL_LOADING = "音声認識のモデルを読み込んでいます（読み終わるまで、声では操作できません）";
+const HEAR_FAILED = "聞き取れませんでした（音声認識を準備できません）";
+
+test("a voice answer that says the model is loading or failed turns the status back at once", async () => {
+  const answers = [
+    { text: "", command: null, error: MODEL_LOADING, message: MODEL_LOADING },
+    { text: "", command: null, error: HEAR_FAILED, message: HEAR_FAILED },
+  ];
+  const page = loadPage({
+    voiceParts: true,
+    microphone: "allow",
+    answers: { ...READY, "/api/voice": () => reply(answers.shift()) },
+  });
+  const { element, timers, fire, sockets, requests } = page;
+  const next = () => timers.filter((t) => !t.cleared && (t.ms === 2000 || t.ms === 10000)).map((t) => t.ms);
+  await settle();
+  const status = element("voice-status");
+  assert.equal(status.textContent, "聞いています");
+  assert.deepEqual(next(), [10000]);
+
+  speak(page);                                 // PC はモデルを読み込み中（起動し直した）
+  await settle();
+  assert.match(status.textContent, /モデルを読み込んでいます…/);
+  assert.equal(status.dataset.state, "waiting");
+  assert.deepEqual(next(), [2000]);            // 10 秒を待たずに、2 秒後に見る
+  fire(2000);
+  await settle();
+  assert.equal(status.textContent, "聞いています");
+
+  speak(page);                                 // PC はモデルを読めなかった
+  await settle();
+  assert.match(status.textContent, /^音声認識のモデルを読み込めません/);
+  assert.equal(status.dataset.state, "error");
+  assert.deepEqual(next(), [2000]);
+  fire(2000);
+  await settle();
+  assert.equal(status.textContent, "聞いています");
+
+  assert.equal(sockets.length, 0);             // 始めも止めもしない
+  assert.ok(!requests.some((r) => r.url === "/api/stop"));
 });
 
 test("the voice status says when the model cannot be used, and keeps looking", async () => {
