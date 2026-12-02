@@ -4,6 +4,8 @@
 「ー」「っ」「〜」を落とす）。そのうえで decide が決める。
 
 - 「止まって」はゆるめ：そろえた文のどこかに STOP_WORDS のどれかが入っていれば "stop"。
+  「止まってる？」「一時停止」のように止まることについての文も止める（止める側に倒す）。
+  ただし、STOP_WORDS を含むふだんの言葉（NOT_STOP：「まとめて」「まとまって」）は先に外して見る。
 - 「来て」は厳しめ：そろえた文の全体が COME_UTTERANCES のどれかと同じときだけ "come"。
   周りの会話（「ちょっと来て」「これ着てみて」「来てる？」）で動き出さないため。
   「着て」「付いて来て」などは、Whisper が同じ音をそう書くことがあるので入れてある。
@@ -29,6 +31,8 @@ MODEL_LOADING = "音声認識のモデルを読み込んでいます（読み終
 
 # normalize した後の形で書く（部分一致）
 STOP_WORDS: tuple[str, ...] = ("止まって", "とまって", "止まれ", "とまれ", "すとっぷ", "止めて", "とめて", "停止")
+# STOP_WORDS を含むが、止める言葉ではないふだんの言葉。normalize した後の形で書き、外してから STOP_WORDS を見る
+NOT_STOP: tuple[str, ...] = ("まとめて", "まとまって")
 # normalize した後の形で書く（完全一致）
 COME_UTTERANCES: frozenset[str] = frozenset({
     "来て", "きて", "着て",
@@ -61,7 +65,10 @@ def normalize(text: str) -> str:
 def decide(text: str) -> str | None:
     """文字になった言葉から "stop"・"come"・None のどれかを返す。"""
     t = normalize(text)
-    if any(word in t for word in STOP_WORDS):
+    rest = t
+    for word in NOT_STOP:
+        rest = rest.replace(word, "")
+    if any(word in rest for word in STOP_WORDS):
         return "stop"
     if t in COME_UTTERANCES:
         return "come"

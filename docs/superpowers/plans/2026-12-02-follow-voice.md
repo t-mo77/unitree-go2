@@ -167,4 +167,5 @@ test("downsample 48k to 16k keeps the length ratio")
 - T2 の `VoiceListener.hear` は、`warm_up` がモデルを読んでいる間は錠を待たずに `MODEL_LOADING`（「音声認識のモデルを読み込んでいます（読み終わるまで、声では操作できません）」）を返す。初回はダウンロードで数分かかり、その間の「止まって」を読み終わってから実行すると、その間にボタンで始めた追尾を止めてしまう（レビュー）。
 - T2 の `main()` の声の操作の作り方は `voice_listener(env)` に切り出した。`FOLLOW_VOICE` は `0` のほか `false`・`off`・`no` でも切る。`WHISPER_THREADS` が 1 以上の整数でないときは、`int()` の例外で追尾のページが起動しなかったので、ログに出して 2 で動かす（声の失敗で追尾を止めない）。
 - T3 の「来て」で始めてよいかの記録（開始ボタンが押せない間と止めた時刻）は、`follow.js` から `follow_voice.js` の `StartGate` に移し、node でテストする（レビュー：`voiceAction` だけがテストされていた）。
+- T1 の `decide` は、`STOP_WORDS` を見る前に `NOT_STOP`（「まとめて」「まとまって」）を外す。部分一致では、ふだんの「まとめて」で止まっていた（レビュー）。「止まってる？」「一時停止」は止める側に倒したまま、テストで固めた。
 - T4 Step 2 で `small` の中央値（「来て」→ 動き出す）は 2.0 s を超え、`base` の方が速かったが、`WHISPER_MODEL` の既定は `small` のまま。設計の「モデルは環境変数 `WHISPER_MODEL`（既定はいまのまま）」を計画より優先した。数は `docs/follow_voice.md`。
