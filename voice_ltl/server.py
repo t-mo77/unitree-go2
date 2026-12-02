@@ -10,6 +10,14 @@
 - WS /ws                    page_snapshot() every 0.2 s: Session.snapshot() plus
                             "message_kind", "diagram_names" and, when simulating, "world"
 
+The watch (voice_ltl/watch.py; only when create_app gets watch=):
+- GET /watch                the watch page (static/watch.html)
+- POST /api/watch/start     204; 409 with the reason when it cannot start (a real Go2 with the fake AI)
+- POST /api/watch/stop | now | ack   204 (stop / look around now / the alert was seen)
+- GET /api/watch/shot/N     a photo of the last look-around (or of an alert); 404 when gone
+- POST /api/watch/camera    {"name": str}: the fake camera's picture; 404 without one, 400 unknown
+- WS /ws/watch              Watch.snapshot() plus "session_status", every 0.5 s
+
 Only the page itself may use it (LocalOnly): every request needs the Host the browser uses for
 the page, localhost:<GO2_UI_PORT> or 127.0.0.1:<GO2_UI_PORT> (DNS rebinding cannot pass), and
 a POST and the WebSocket also need that page as their Origin (another site cannot send). Anything
@@ -51,6 +59,7 @@ from voice_ltl.session import (MSG_BUSY, MSG_DONE, MSG_EMPTY, MSG_NO_AUDIO, MSG_
 
 if TYPE_CHECKING:
     from voice_ltl.ros_link import RosLink, SimControl
+    from voice_ltl.watch import Watch
 
 _logger = logging.getLogger(__name__)
 
@@ -61,7 +70,11 @@ WS_PERIOD = 0.2       # [s] between two snapshots on /ws
 CONTROL_PERIOD = 0.1  # [s] the control loop (10 Hz)
 UI_PORT = 8810        # the page's port on the host (GO2_UI_PORT, R25)
 CONTAINER_PORT = 8000  # inside the container when simulating; compose publishes it as UI_PORT
-WORKDIR = Path(__file__).resolve().parents[1] / "out"
+REPO = Path(__file__).resolve().parents[1]
+WORKDIR = REPO / "out"
+WATCH_SAMPLES = REPO / "watch_samples"   # the user's own photos for the fake camera (git-ignored)
+WATCH_WS_PERIOD = 0.5  # [s] between two snapshots on /ws/watch
+MSG_ROBOT_FAKE_VISION = "実機では偽の AI は使えません（env.txt の WATCH_VISION=openrouter）"
 MAX_AUDIO_BYTES = 10 * 1024 * 1024  # [byte] the largest recording /api/audio takes (SEC-2): 413
 # Design §5: shown before motion (README and docs/real_robot.md 「安全の注意」). Logged on start-up; the page has it too.
 SAFETY_CAUTION = "前方 1 m と周りを空けてください。リモコンを持った人が、必ずそばにいてください。"
@@ -75,6 +88,10 @@ class TextIn(BaseModel):
 
 class ObstacleIn(BaseModel):
     cmd: Literal["front", "back", "clear"]
+
+
+class CameraIn(BaseModel):
+    name: str
 
 
 def page_host(host: str | None, page_port: int) -> bool:
@@ -158,9 +175,11 @@ def page_snapshot(session: Session, sim: "SimControl | None") -> dict:
     return snap
 
 
-def create_app(session: Session, sim: "SimControl | None", page_port: int = UI_PORT) -> FastAPI:
+def create_app(session: Session, sim: "SimControl | None", page_port: int = UI_PORT,
+               watch: "Watch | None" = None) -> FastAPI:
     """page_port: the port in the browser's address of the page (GO2_UI_PORT), which is not
-    the port the server listens on in the container."""
+    the port the server listens on in the container. watch: the watch's page and API (None:
+    none of it, as before)."""
     app = FastAPI(title="Go2 voice LTL", docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(LocalOnly, page_port=page_port)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -219,7 +238,73 @@ def create_app(session: Session, sim: "SimControl | None", page_port: int = UI_P
         except WebSocketDisconnect:
             pass
 
+    if watch is not None:
+        _add_watch(app, session, watch)
     return app
+
+
+def watch_snapshot(session: Session, watch: "Watch") -> dict:
+    """What /ws/watch sends: Watch.snapshot() and the Session's status."""
+    snap = watch.snapshot(time.monotonic())
+    snap["session_status"] = session.status()
+    return snap
+
+
+def _add_watch(app: FastAPI, session: Session, watch: "Watch") -> None:
+    @app.get("/watch")
+    def watch_page() -> FileResponse:
+        return FileResponse(STATIC / "watch.html", headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/watch/start", status_code=204)
+    def watch_start() -> Response:
+        reason = watch.start(time.monotonic())
+        if reason:
+            raise HTTPException(409, reason)
+        return Response(status_code=204)
+
+    @app.post("/api/watch/stop", status_code=204)
+    def watch_stop() -> Response:
+        watch.stop()
+        return Response(status_code=204)
+
+    @app.post("/api/watch/now", status_code=204)
+    def watch_now() -> Response:
+        watch.scan_now(time.monotonic())
+        return Response(status_code=204)
+
+    @app.post("/api/watch/ack", status_code=204)
+    def watch_ack() -> Response:
+        watch.acknowledge(time.monotonic())
+        return Response(status_code=204)
+
+    @app.get("/api/watch/shot/{shot_id}")
+    def watch_shot(shot_id: int) -> Response:
+        found = watch.shot_image(shot_id)
+        if found is None:
+            raise HTTPException(404, "この写真はもうありません")
+        kind, data = found
+        return Response(data, media_type=kind, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/watch/camera", status_code=204)
+    def watch_camera(req: CameraIn) -> Response:
+        select = getattr(watch.camera, "select", None)
+        if not callable(select):
+            raise HTTPException(404, "偽のカメラではないので、画像は選べません")
+        try:
+            select(req.name)
+        except KeyError:
+            raise HTTPException(400, f"その画像はありません：{req.name}") from None
+        return Response(status_code=204)
+
+    @app.websocket("/ws/watch")
+    async def watch_ws(websocket: WebSocket) -> None:
+        await websocket.accept()  # LocalOnly has checked its Host and Origin
+        try:
+            while True:
+                await websocket.send_json(await run_in_threadpool(watch_snapshot, session, watch))
+                await asyncio.sleep(WATCH_WS_PERIOD)
+        except WebSocketDisconnect:
+            pass
 
 
 def control_loop(link: "RosLink", session: Session, stop: threading.Event,
@@ -304,6 +389,34 @@ def wait_ready_seconds(env: Mapping[str, str]) -> float:
     return seconds
 
 
+def make_watch(env: Mapping[str, str], kind: str, link: "RosLink", session: Session) -> "Watch":
+    """The watch for this link: its camera (fake: the still camera with the drawn pictures and
+    watch_samples/; gazebo: the simulated front camera; robot: the Go2's video service), the vision
+    model of WATCH_VISION and the mock notifier. ValueError for bad settings."""
+    from voice_ltl.camera import (SimCamera, StillCamera, VideoHubCamera, load_still_images,
+                                  placeholder_images)
+    from voice_ltl.notify import MockNotifier
+    from voice_ltl.vision import FAKE_LABEL, make_vision
+    from voice_ltl.watch import Watch, watch_config
+
+    config = watch_config(env)                     # ValueError before any camera is made
+    if kind == "fake":
+        camera = StillCamera({**placeholder_images(), **load_still_images(WATCH_SAMPLES)}, "fallen_person")
+        name_of = camera.current
+    else:
+        camera = SimCamera(link.node) if kind == "gazebo" else VideoHubCamera()
+        name_of = lambda: ""   # noqa: E731
+    try:
+        judge, label = make_vision(env, name_of)
+    except ValueError:
+        camera.close()
+        raise
+    refuse = MSG_ROBOT_FAKE_VISION if kind == "robot" and label == FAKE_LABEL else None
+    watch = Watch(session, camera, judge, MockNotifier(), config, label, refuse)
+    session.add_stop_listener(watch.on_session_stop)
+    return watch
+
+
 def _serve() -> None:
     from voice_ltl.perception_config import perception_config
 
@@ -326,11 +439,18 @@ def _serve() -> None:
         raise SystemExit(1) from None
     stop = threading.Event()
     loop: threading.Thread | None = None
+    watch = None
     stop_times = 3  # StopMove x3 on the way out
     try:
         sim = SimControl(link.node) if simulating else None
         transcriber = Transcriber((os.environ.get("WHISPER_MODEL") or "").strip() or "small")
         session = Session(link, make_llm(os.environ), transcriber, workdir=WORKDIR, link_kind=kind)
+        try:
+            from voice_ltl.watch import watch_config
+            watch_config(os.environ)   # a bad WATCH_* setting stops here, like the other settings
+        except ValueError as exc:
+            _logger.error("%s", exc)
+            raise SystemExit(1) from None
         _logger.info("Go2 を待ちます（最長 %g 秒。GO2_WAIT_READY_S で変えられます）", wait_s)
         try:
             link.wait_ready(wait_s)
@@ -342,22 +462,43 @@ def _serve() -> None:
             if link.other_senders():  # that program drives the Go2: do not cut in with StopMove
                 stop_times = 0
             raise SystemExit(1) from None
+        # The watch only once the Go2 is there (its camera needs ROS 2 up). Without a camera or a
+        # vision model the voice page runs on as before, without the watch.
+        try:
+            watch = make_watch(os.environ, kind, link, session)
+        except ValueError as exc:
+            _logger.error("%s", exc)
+            raise SystemExit(1) from None
+        except Exception as exc:
+            _logger.error("見守りは使えません（%s: %s）。声の操作だけで動きます", type(exc).__name__, exc)
+            watch = None
         loop = threading.Thread(target=control_loop, args=(link, session, stop),
                                 name="control-loop", daemon=True)
         loop.start()
+        if watch is not None:
+            from voice_ltl.watch import watch_loop
+            threading.Thread(target=watch_loop, args=(watch, stop), name="watch-loop", daemon=True).start()
         if simulating:
             _logger.info("安全の注意（実機に移したとき）: %s", SAFETY_CAUTION)
         else:
             _logger.warning("安全の注意（実機）: %s", SAFETY_CAUTION)
         _logger.info("ページ: http://localhost:%d （%s）", page_port,
                      "シミュレーション" if simulating else "実機")
+        if watch is not None:
+            _logger.info("見守り: http://localhost:%d/watch（AI: %s）", page_port, watch.vision_label)
         # A short graceful shutdown, so StopMove x3 goes out well before docker's SIGKILL.
-        uvicorn.run(create_app(session, sim, page_port), host=host, port=port,
+        uvicorn.run(create_app(session, sim, page_port, watch=watch), host=host, port=port,
                     timeout_graceful_shutdown=2)
     finally:
         stop.set()
         if loop is not None:
             loop.join(timeout=2.0)  # no tick may send a command after close's StopMoves
+        if watch is not None:
+            watch.stop()
+            try:
+                watch.camera.close()
+            except Exception:
+                _logger.exception("closing the watch camera failed")
         link.close(stop_times)
 
 
