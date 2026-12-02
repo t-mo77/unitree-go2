@@ -37,3 +37,14 @@ def test_follow_uses_onboard_avoidance_with_the_real_robot(monkeypatch, tmp_path
     assert env["SIM"] == "0"
     assert env["ROS_DOMAIN_ID"] == "0"
     assert env["GO2_OBSTACLE_AUTHORITY"] == "go2"
+
+
+def test_watch_photo_reads_openrouter_settings_from_dotenv(monkeypatch, tmp_path):
+    monkeypatch.setattr(local, "ROOT", tmp_path)
+    (tmp_path / "env.txt").write_text("GO2_IFACE=enp3s0\nVISION_MODEL=configured-model\n")
+    (tmp_path / ".env").write_text("OPENROUTER_API_KEY=example-key\nVISION_MODEL=other-model\nSIM=1\n")
+    env = local.environment("watch-photo", {"PATH": "/usr/bin"})
+    assert env["OPENROUTER_API_KEY"] == "example-key"
+    assert env["VISION_MODEL"] == "configured-model"
+    assert env["SIM"] == "0"
+    assert env["ROS_DOMAIN_ID"] == "0"
