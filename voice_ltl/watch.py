@@ -1,34 +1,32 @@
 """見守り：一人暮らしの高齢者が倒れていたら、家族に知らせる（設計書 docs/superpowers/specs/2026-12-02-fall-alert-design.md）。
 
-決まった間隔で、その場で見回す（撮る → AI に聞く → 左に 90° 回る、を 4 枚分。旋回は 3 回）。
-倒れている見込みが WATCH_SUSPECT 以上の写真があれば、その向きのまま WATCH_CONFIRM_S 秒待って撮り直し、
-見込みが WATCH_MIN_CONFIDENCE 以上なら家族に連絡する（今はモック）。連絡は 1 回だけで、画面の
-「確認した」で見守りに戻る。
+その場で見回し（撮る → AI に聞く → 左に 90° 回る、を 4 枚分）、倒れていそうな写真があれば
+しばらく待って撮り直し、まだ倒れていれば家族に連絡する（今はモック）。
 
-- 旋回は Session.submit_formula（LLM を通さず、声の指示と同じ確認・監督器・実行器）で頼む。
-  Session が忙しい（BUSY：声の指示が来ている・文字起こし中）ときは頼まない。見回しの途中で声の
-  指示が入ったら、その見回しをやめる。「止まって」・停止ボタン（Session の stop）で見守りも止まる。
-- 写真は、旋回が終わってから settle_s 秒より後に撮れたものだけを使う（ぶれた写真・古い写真を使わない）。
-- AI やカメラが失敗したら、黙らずに message に出し、次の間隔でやり直す（連絡はしない）。
-
-step(now) は 1 つのスレッド（watch_loop）からだけ呼ぶ。AI に聞いている間はロックを放す
-（画面の snapshot が待たされないように）。その間に止められたら、答えは捨てる（_epoch）。
+- 旋回は Session.submit_formula で、声の指示と同じ安全の仕組みを通す。声の指示が来ている・
+  文字起こし中のときは頼まず、見回しの途中で声の指示が入ったら見回しをやめる。
+  Session が止まったら（停止ボタン・「止まって」）見守りも止まる。
+- step() は 1 つのスレッド（watch_loop）からだけ呼ぶ。AI に聞いている数秒の間はロックを放し、
+  画面の snapshot を待たせない。
 """
 import logging
 import math
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Mapping
 
-from voice_ltl.notify import Alert, Notifier
+from voice_ltl.notify import Alert, MockNotifier, Notifier
 from voice_ltl.session import BUSY
-from voice_ltl.vision import Judge, Verdict, VisionError
+from voice_ltl.still_images import StillCamera, load_still_images, placeholder_images
+from voice_ltl.vision import FakeVision, Judge, Verdict, VisionError, make_vision
 
 log = logging.getLogger(__name__)
 
-TURN_FORMULA = "F turned_left"        # 左に 90° 回る（単語帳の「左旋回」1 回）
-TURN_LABEL = "（見守り）左に回る"      # Session のログに出る指示の文
+TURN_FORMULA = "F turned_left"
+TURN_LABEL = "（見守り）左に回る"
+CONFIRM_LABEL = "確かめ"
 
 MSG_VOICE_FIRST = "声の指示を優先しました"
 MSG_NO_FRAME = "カメラから写真が来ません"
@@ -39,19 +37,19 @@ MSG_CONFIRM_NO = "確かめたところ、倒れていませんでした"
 MSG_ALERTED = "家族に連絡しました（モック）"
 MSG_STOPPED = "見守りを止めました"
 MSG_MOVED_RESCAN = "確かめる前に声の指示で Go2 が動いたので、見回しからやり直します"
-CONFIRM_LABEL = "確かめ"
+MSG_FAKE_VISION_REFUSED = "Gazebo と実機では偽の AI は使えません（env.txt の WATCH_VISION=openrouter）"
 
 
 @dataclass(frozen=True)
 class WatchConfig:
-    interval_s: float = 60.0       # 見回しの間隔（見回しが終わった時刻から数える）
-    confirm_s: float = 30.0        # 怪しい写真から確かめの撮り直しまで
-    suspect: float = 0.4           # 見回しの 1 枚で確かめに回る見込みの下限
-    min_confidence: float = 0.6    # 確かめの 1 枚で連絡する見込みの下限
-    shots: int = 4                 # 一周の枚数（旋回は shots - 1 回）
-    settle_s: float = 0.5          # 旋回が終わってから、この秒数より後の写真だけ使う
-    frame_timeout_s: float = 3.0   # 新しい写真をこれだけ待って来なければ失敗
-    turn_timeout_s: float = 60.0   # 旋回がこれだけで終わらなければ失敗
+    interval_s: float = 60.0       # 見回しの間隔（見回しが終わってから数える）
+    confirm_s: float = 30.0        # 倒れていそうな写真から、確かめの撮り直しまで
+    suspect: float = 0.4           # 見回しの 1 枚で確かめに回る、倒れている見込みの下限
+    min_confidence: float = 0.6    # 確かめの 1 枚で連絡する、倒れている見込みの下限
+    shots: int = 4                 # 一周の枚数
+    settle_s: float = 0.5          # 旋回が終わってから、この秒数より後の写真だけ使う（ぶれ防止）
+    frame_timeout_s: float = 3.0
+    turn_timeout_s: float = 60.0
 
 
 def _env_number(env: Mapping[str, str], name: str, default: float, ok: Callable[[float], bool],
@@ -71,8 +69,8 @@ def _env_number(env: Mapping[str, str], name: str, default: float, ok: Callable[
 def watch_config(env: Mapping[str, str]) -> WatchConfig:
     """env.txt の WATCH_INTERVAL_S・WATCH_CONFIRM_S・WATCH_SUSPECT・WATCH_MIN_CONFIDENCE。空は既定。"""
     d = WatchConfig()
-    seconds = lambda v: 0.0 < v < math.inf    # nan も外れる
-    ratio = lambda v: 0.0 <= v <= 1.0
+    seconds = lambda v: 0.0 < v < math.inf    # noqa: E731（nan も外れる）
+    ratio = lambda v: 0.0 <= v <= 1.0         # noqa: E731
     return WatchConfig(
         interval_s=_env_number(env, "WATCH_INTERVAL_S", d.interval_s, seconds, " 0 より大きい秒数"),
         confirm_s=_env_number(env, "WATCH_CONFIRM_S", d.confirm_s, seconds, " 0 より大きい秒数"),
@@ -85,7 +83,7 @@ def watch_config(env: Mapping[str, str]) -> WatchConfig:
 class _Shot:
     id: int
     label: str
-    at: float                 # wall の時刻
+    at: float                 # time.time()
     content_type: str
     image: bytes
     verdict: Verdict | None
@@ -101,46 +99,49 @@ class _Shot:
 
 
 class Watch:
+    """状態（snapshot の "state"）：off・waiting・scanning・confirming・alerted。
+    scanning と confirming の中の段階（_phase）：capture → judging → turn → turning。"""
+
     def __init__(self, session, camera, judge: Judge, notifier: Notifier, config: WatchConfig,
                  vision_label: str, refuse_start: str | None = None,
                  wall: Callable[[], float] = time.time):
-        self.session, self.camera, self.judge, self.notifier = session, camera, judge, notifier
-        self.config, self.vision_label, self.refuse_start, self.wall = config, vision_label, refuse_start, wall
+        self.session = session
+        self.camera = camera
+        self.judge = judge
+        self.notifier = notifier
+        self.config = config
+        self.vision_label = vision_label
+        self.refuse_start = refuse_start
+        self.wall = wall
         self._lock = threading.Lock()
-        self._halt = threading.Event()   # Session が止まった（on_session_stop。ロックを取らない）
-        self._epoch = 0                  # 止める・始めるたびに増やす。AI に聞いている間の変化を見分ける
         self._state = "off"
-        self._phase: str | None = None   # scanning / confirming の中の段階：capture・judging・turn・turning
+        self._phase: str | None = None
         self._message = ""
+        self._stops_seen = session.stop_count()
+        # Session の generation：今の向きが決まったとき（見回しの始め・旋回の終わり）のもの。
+        # これが変わっていたら、止め・声の指示が間に入った（旋回は断られ、確かめはやり直す）
+        self._gen = 0
         self._next_scan = 0.0
         self._confirm_at = 0.0
-        self._since = 0.0                # 撮る段階に入った時刻
-        self._after_turn = False         # 撮る段階が旋回の直後か（settle_s を待つ）
-        self._index = 0                  # 一周の何枚目か（0 から）
-        self._gen: int | None = None     # 頼んだ旋回の generation
-        # Session の generation：この見回しで Go2 の向きが決まったとき（見回しの始め・旋回の終わり）。
-        # 旋回はこの generation のときだけ受け付けさせ（止め・声の指示が間に入ったら断られる）、
-        # 確かめのときに変わっていたら、Go2 が動いたとみなして見回しからやり直す
-        self._scan_gen: int | None = None
-        self._confirm_gen: int | None = None
         self._turn_started = 0.0
-        self._shots: list[_Shot] = []    # 最後の見回し（と確かめ）の写真
-        self._kept: dict[int, _Shot] = {}   # 連絡に使った写真（画面から引けるように消さない）
+        self._oldest = 0.0             # 撮る段階で使える写真の、いちばん古い時刻
+        self._deadline = 0.0           # 撮る段階の締め切り
+        self._frame: tuple[str, bytes] | None = None   # AI に聞く写真（Content-Type, バイト列）
+        self._index = 0                # 一周の何枚目か（0 から）
+        self._shots: list[_Shot] = []  # 最後の見回しと確かめの写真
+        self._kept: dict[int, _Shot] = {}   # 連絡に使った写真（画面から引けるように残す）
         self._alerts: list[dict] = []
         self._next_id = 1
 
     # ---------------- 画面から ----------------
     def start(self, now: float) -> str | None:
-        """見守りを始める（最初の見回しはすぐ）。始められなければ、その理由の文を返す。"""
+        """始める（最初の見回しはすぐ）。始められなければ、その理由の文を返す。"""
         if self.refuse_start:
             return self.refuse_start
         with self._lock:
-            if self._state != "off":     # 動いている見守りに届いた止めの合図は消さない
-                return None
-            self._halt.clear()           # 止まっている間に届いた古い合図だけ消す
-            self._epoch += 1
-            self._message = ""
-            self._to_waiting(now, next_scan=now)
+            if self._state == "off":
+                self._stops_seen = self.session.stop_count()   # 止まっている間の止めは数えない
+                self._to_waiting(now, "", next_scan=now)
         return None
 
     def stop(self) -> None:
@@ -155,83 +156,79 @@ class Watch:
     def acknowledge(self, now: float) -> None:
         with self._lock:
             if self._state == "alerted":
-                self._message = ""
-                self._to_waiting(now)
+                self._to_waiting(now, "")
 
-    def on_session_stop(self) -> None:
-        """Session の stop から呼ばれる（Session のロックの中）。ロックを取らずに合図だけ立てる。"""
-        self._halt.set()
+    def close(self) -> None:
+        self.stop()
+        try:
+            self.camera.close()
+        except Exception:
+            log.exception("closing the watch camera failed")
 
     # ---------------- 進める ----------------
     def step(self, now: float) -> None:
         with self._lock:
-            if self._halt.is_set():
-                self._halt.clear()
-                if self._state != "off":
-                    self._to_off(MSG_STOPPED)
+            if self._session_stopped():
                 return
-            job = self._advance(now)
-        if job is None:
-            return
-        epoch, kind, data = job
+            self._advance(now)
+            if self._phase != "judging":
+                return
+            kind, data = self._frame
         verdict, error = self._ask(data, kind)    # ロックの外（数秒かかることがある）
         with self._lock:
-            if self._halt.is_set():               # 返事を待つ間に Session が止まった：答えは使わない
-                self._halt.clear()
-                self._to_off(MSG_STOPPED)
-                return
-            if epoch == self._epoch and self._phase == "judging":
+            # 返事を待つ間に Session が止まったら・画面で止められたら、答えは使わない
+            if not self._session_stopped() and self._phase == "judging":
                 self._judged(now, kind, data, verdict, error)
 
-    def _advance(self, now: float):
-        """ロックの中で 1 段進める。AI に聞く写真があれば (epoch, Content-Type, バイト列) を返す。"""
-        s, p = self._state, self._phase
-        if s == "waiting":
+    def _session_stopped(self) -> bool:
+        count = self.session.stop_count()
+        if count == self._stops_seen:
+            return False
+        self._stops_seen = count
+        if self._state != "off":
+            self._to_off(MSG_STOPPED)
+        return True
+
+    def _advance(self, now: float) -> None:
+        if self._phase == "capture":
+            self._capture(now)
+        elif self._phase == "turn":
+            self._turn(now)
+        elif self._phase == "turning":
+            self._check_turn(now)
+        elif self._state == "waiting":
             if now >= self._next_scan and self.session.status() not in BUSY:
                 self._state = "scanning"
                 self._shots = []
                 self._index = 0
-                self._scan_gen = self.session.generation()
-                self._begin_capture(now, after_turn=False)
-                return self._capture(now)
-        elif s == "confirming" and p is None:
-            if now >= self._confirm_at:
-                if self.session.status() in BUSY:      # Go2 が動いている・声が来ている間は撮らない
-                    return None
-                if self.session.generation() != self._confirm_gen:
-                    # 30 秒の間に声の指示で Go2 が動いた：別の向きの写真で確かめず、見回しからやり直す
-                    self._message = MSG_MOVED_RESCAN
-                    self._to_waiting(now, next_scan=now)
-                    return None
-                self._begin_capture(now, after_turn=False)
-                return self._capture(now)
-        elif p == "capture":
-            return self._capture(now)
-        elif p == "turn":
-            self._turn(now)
-        elif p == "turning":
-            self._check_turn(now)
-        return None
+                self._gen = self.session.generation()
+                self._begin_capture(now, settle=False)
+        elif self._state == "confirming":
+            if now < self._confirm_at or self.session.status() in BUSY:
+                return
+            if self.session.generation() != self._gen:
+                self._to_waiting(now, MSG_MOVED_RESCAN, next_scan=now)
+            else:
+                self._begin_capture(now, settle=False)
 
-    def _begin_capture(self, now: float, after_turn: bool) -> None:
-        self._phase = "capture"
-        self._since = now
-        self._after_turn = after_turn
-
-    def _capture(self, now: float):
+    def _begin_capture(self, now: float, settle: bool) -> None:
         cfg = self.config
+        self._phase = "capture"
+        self._oldest = now + (cfg.settle_s if settle else 0.0)
+        self._deadline = now + cfg.settle_s + cfg.frame_timeout_s
+        self._capture(now)
+
+    def _capture(self, now: float) -> None:
         try:
             frame = self.camera.latest()
         except Exception:
             log.exception("camera failed")
             frame = None
-        oldest = self._since + (cfg.settle_s if self._after_turn else 0.0)
-        if frame is not None and frame[0] >= oldest:
+        if frame is not None and frame[0] >= self._oldest:
+            self._frame = (frame[1], frame[2])
             self._phase = "judging"
-            return self._epoch, frame[1], frame[2]
-        if now > self._since + cfg.settle_s + cfg.frame_timeout_s:
-            self._fail(now, MSG_NO_FRAME)
-        return None
+        elif now > self._deadline:
+            self._to_waiting(now, MSG_NO_FRAME)
 
     def _ask(self, data: bytes, kind: str) -> tuple[Verdict | None, str | None]:
         try:
@@ -250,34 +247,26 @@ class Watch:
         self._next_id += 1
         self._shots.append(shot)
         if verdict is None:
-            self._fail(now, error or MSG_NO_FRAME)
-            return
-        likelihood = verdict.fallen_likelihood
-        if confirming:
-            if likelihood >= self.config.min_confidence:
-                self._alert(shot, verdict)
+            self._to_waiting(now, error or MSG_NO_FRAME)
+        elif confirming:
+            if verdict.fallen_likelihood >= self.config.min_confidence:
+                self._alert(shot)
             else:
-                self._message = MSG_CONFIRM_NO
-                self._to_waiting(now)
-        elif likelihood >= self.config.suspect:
+                self._to_waiting(now, MSG_CONFIRM_NO)
+        elif verdict.fallen_likelihood >= self.config.suspect:
             self._state = "confirming"
             self._phase = None
-            self._confirm_gen = self._scan_gen     # この写真を撮った向きのときの generation
             self._confirm_at = now + self.config.confirm_s
             self._message = f"倒れているかもしれません。{self.config.confirm_s:g} 秒後に確かめます"
         elif self._index + 1 >= self.config.shots:
-            self._message = MSG_NOBODY_FALLEN
-            self._to_waiting(now)
+            self._to_waiting(now, MSG_NOBODY_FALLEN)
         else:
             self._phase = "turn"
 
     def _turn(self, now: float) -> None:
-        gen = None
-        if self.session.status() not in BUSY:
-            gen = self.session.submit_formula(TURN_FORMULA, TURN_LABEL, expect_gen=self._scan_gen)
+        gen = self.session.submit_formula(TURN_FORMULA, TURN_LABEL, expect_gen=self._gen)
         if gen is None:
-            self._message = MSG_VOICE_FIRST
-            self._to_waiting(now)
+            self._to_waiting(now, MSG_VOICE_FIRST)
             return
         self._gen = gen
         self._turn_started = now
@@ -285,59 +274,49 @@ class Watch:
 
     def _check_turn(self, now: float) -> None:
         if self.session.generation() != self._gen:
-            self._message = MSG_VOICE_FIRST
-            self._to_waiting(now)
+            self._to_waiting(now, MSG_VOICE_FIRST)
             return
         status = self.session.status()
         if status == "done":
             self._index += 1
-            self._scan_gen = self._gen             # 向きが決まった：次の旋回・確かめはこの generation で
-            self._begin_capture(now, after_turn=True)
+            self._begin_capture(now, settle=True)
         elif status == "error":
-            self._fail(now, MSG_TURN_FAILED)
+            self._to_waiting(now, MSG_TURN_FAILED)
         elif now - self._turn_started > self.config.turn_timeout_s:
-            self._fail(now, MSG_TURN_TIMEOUT)
+            self._to_waiting(now, MSG_TURN_TIMEOUT)
 
-    def _alert(self, shot: _Shot, verdict: Verdict) -> None:
-        alert = Alert(shot.at, verdict.description, verdict.fallen_likelihood, shot.image,
-                      shot.content_type)
+    def _alert(self, shot: _Shot) -> None:
+        v = shot.verdict
         self._kept[shot.id] = shot
-        self._alerts.append({"at": shot.at, "description": verdict.description,
-                             "likelihood": verdict.fallen_likelihood, "shot_id": shot.id})
+        self._alerts.append({"at": shot.at, "description": v.description,
+                             "likelihood": v.fallen_likelihood, "shot_id": shot.id})
         self._state = "alerted"
         self._phase = None
         self._message = MSG_ALERTED
         try:
-            self.notifier.send(alert)
+            self.notifier.send(Alert(shot.at, v.description, v.fallen_likelihood, shot.image,
+                                     shot.content_type))
         except Exception as exc:
             log.exception("notify failed")
             self._message = f"家族への連絡に失敗しました（{type(exc).__name__}）"
 
-    def _fail(self, now: float, message: str) -> None:
-        self._message = message
-        self._to_waiting(now)
-
-    def _to_waiting(self, now: float, next_scan: float | None = None) -> None:
+    def _to_waiting(self, now: float, message: str, next_scan: float | None = None) -> None:
         self._state = "waiting"
         self._phase = None
-        self._gen = None
+        self._message = message
         self._next_scan = now + self.config.interval_s if next_scan is None else next_scan
 
     def _to_off(self, message: str) -> None:
-        self._epoch += 1
         self._state = "off"
         self._phase = None
-        self._gen = None
         self._message = message
 
     # ---------------- 画面へ ----------------
     def snapshot(self, now: float) -> dict:
         with self._lock:
             camera = None
-            names = getattr(self.camera, "names", None)
-            current = getattr(self.camera, "current", None)
-            if callable(names) and callable(current):
-                camera = {"names": names(), "current": current()}
+            if isinstance(self.camera, StillCamera):
+                camera = {"names": self.camera.names(), "current": self.camera.current()}
             return {
                 "state": self._state,
                 "next_scan_in": max(0.0, self._next_scan - now) if self._state == "waiting" else None,
@@ -350,15 +329,34 @@ class Watch:
 
     def shot_image(self, shot_id: int) -> tuple[str, bytes] | None:
         with self._lock:
-            for shot in self._shots:
-                if shot.id == shot_id:
-                    return shot.content_type, shot.image
-            shot = self._kept.get(shot_id)
+            shot = next((s for s in self._shots if s.id == shot_id), None) or self._kept.get(shot_id)
             return (shot.content_type, shot.image) if shot is not None else None
 
 
+def make_watch(config: WatchConfig, env: Mapping[str, str], kind: str, node, session,
+               samples: Path) -> Watch:
+    """kind（fake・gazebo・robot）に合ったカメラ、WATCH_VISION の AI、連絡のモックで作る。
+    偽の Go2 のカメラは、描いた絵と samples フォルダの写真を写す。設定がおかしければ ValueError。"""
+    from voice_ltl.camera import SimCamera, VideoHubCamera   # ROS 2 が要る
+
+    if kind == "fake":
+        camera = StillCamera({**placeholder_images(), **load_still_images(samples)}, "fallen_person")
+        name_of = camera.current
+    else:
+        camera = SimCamera(node) if kind == "gazebo" else VideoHubCamera()
+        name_of = lambda: ""   # noqa: E731
+    try:
+        judge, label = make_vision(env, name_of)
+    except ValueError:
+        camera.close()
+        raise
+    # 偽の AI は写真の名前で答えるので、名前の無いカメラ（Gazebo・実機）では使えない
+    refuse = MSG_FAKE_VISION_REFUSED if isinstance(judge, FakeVision) and kind != "fake" else None
+    return Watch(session, camera, judge, MockNotifier(), config, label, refuse)
+
+
 def watch_loop(watch: Watch, stop: threading.Event, period: float = 0.2) -> None:
-    """stop が立つまで、period ごとに watch.step。例外はログに出し、見守りを止めて続ける。"""
+    """stop が立つまで period ごとに watch.step。例外はログに出し、見守りを止めて続ける。"""
     while not stop.is_set():
         try:
             watch.step(time.monotonic())

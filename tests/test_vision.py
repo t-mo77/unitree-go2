@@ -5,23 +5,14 @@ import logging
 
 import pytest
 
+from tests.test_llm import _Resp
 from voice_ltl.llm import LLMError
-from voice_ltl.vision import (VERDICT_SCHEMA, FakeVision, OpenRouterVision, Verdict, VisionError,
-                              make_vision)
+from voice_ltl.vision import (DEFAULT_MODEL, VERDICT_SCHEMA, FakeVision, OpenRouterVision, Verdict,
+                              VisionError, make_vision, openrouter_vision)
 
 IMAGE = b"\xff\xd8" + bytes(range(256)) * 4    # base64 にすると長い文字列になる
 B64 = base64.b64encode(IMAGE).decode()
 GOOD = {"person_visible": True, "fallen_likelihood": 0.8, "description": "台所の床に倒れています"}
-
-
-class _Resp:
-    def __init__(self, status_code, payload, text):
-        self.status_code, self._payload, self.text = status_code, payload, text
-
-    def json(self):
-        if self._payload is None:
-            raise ValueError("no json")
-        return self._payload
 
 
 def fake_post(sent, reply=None, status=200, text=None, raises=None):
@@ -116,35 +107,25 @@ def test_connection_error_keeps_its_message():
         judge(IMAGE, "image/jpeg")
 
 
-@pytest.mark.parametrize("status,reply,shape", [(500, GOOD, "500"), (200, "not json", "unreadable"),
-                                                (200, {"person_visible": True}, "wrong shape")])
-def test_errors_never_log_image_or_key(caplog, status, reply, shape):
-    # 相手が送った本文（画像の data URL とキー）をそのまま返してきても、ログには出さない。
-    # キーは「秘密らしい言葉」を含まない形にし、どれもログに出る先頭 300 字の中の別々の行に置く
-    # （_redacted_head が行ごと伏せるだけでは守れないことを確かめるため）。
-    key = "k9Zq7Lp2"
-    echo = f"upstream said:\nkey {key}\ndata:image/jpeg;base64,{B64}\n"
+# 返事に画像とキーがそのまま混じっても伏せる。1 つ目のキーは秘密らしい言葉を含まず、ログに出る
+# 先頭 300 字の中の別の行にあるので、行ごと伏せる仕組み（_redacted_head）だけでは守れない
+ECHOES = [
+    ("k9Zq7Lp2", "upstream said:\nkey k9Zq7Lp2\ndata:image/jpeg;base64," + B64 + "\n"),
+    ("secret-key-123", '{"echo": "data:image/jpeg;base64,' + B64 + '", "auth": "secret-key-123"}'),
+]
+
+
+@pytest.mark.parametrize("key,echo", ECHOES)
+@pytest.mark.parametrize("status,reply", [(500, GOOD), (200, "not json"), (200, {"person_visible": True})])
+def test_errors_never_log_image_or_key(caplog, key, echo, status, reply):
     judge = OpenRouterVision(key, "m", post=fake_post({}, reply=reply, status=status, text=echo))
     with caplog.at_level(logging.DEBUG):
         with pytest.raises(VisionError):
             judge(IMAGE, "image/jpeg")
     logged = "\n".join(r.getMessage() for r in caplog.records)
-    assert caplog.records                      # 何かは出している
+    assert caplog.records
     assert B64[:40] not in logged
     assert key not in logged
-
-
-@pytest.mark.parametrize("status,reply", [(500, GOOD), (200, "not json")])
-def test_errors_never_log_a_secretish_key(caplog, status, reply):
-    echo = f'{{"echo": "data:image/jpeg;base64,{B64}", "auth": "secret-key-123"}}'
-    judge = OpenRouterVision("secret-key-123", "m", post=fake_post({}, reply=reply, status=status, text=echo))
-    with caplog.at_level(logging.DEBUG):
-        with pytest.raises(VisionError):
-            judge(IMAGE, "image/jpeg")
-    logged = "\n".join(r.getMessage() for r in caplog.records)
-    assert caplog.records                      # 何かは出している
-    assert B64[:40] not in logged
-    assert "secret-key-123" not in logged
 
 
 @pytest.mark.parametrize("name,expect", [
@@ -179,3 +160,11 @@ def test_make_vision_config():
     _, label = make_vision({"WATCH_VISION": "openrouter", "OPENROUTER_API_KEY": "k",
                             "VISION_MODEL": "anthropic/claude-haiku-4.5"}, lambda: "")
     assert label == "OpenRouter（anthropic/claude-haiku-4.5）"
+
+
+def test_openrouter_vision_reads_the_key_and_the_model():
+    judge = openrouter_vision({"OPENROUTER_API_KEY": " k ", "VISION_MODEL": "vendor/eyes"})
+    assert (judge.api_key, judge.model) == ("k", "vendor/eyes")
+    assert openrouter_vision({"OPENROUTER_API_KEY": "k"}).model == DEFAULT_MODEL
+    with pytest.raises(ValueError, match="env.txt の OPENROUTER_API_KEY が空です"):
+        openrouter_vision({"OPENROUTER_API_KEY": "  "})

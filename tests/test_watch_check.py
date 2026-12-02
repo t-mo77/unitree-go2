@@ -24,7 +24,13 @@ def test_failure_sets_exit_code(tmp_path, capsys):
     (tmp_path / "a.jpg").write_bytes(b"\xff\xd8x")
     (tmp_path / "b.jpg").write_bytes(b"\xff\xd8y")
     answers = [VisionError("AI の答えが読めませんでした"), Verdict(True, 0.1, "立っています")]
-    judge = lambda img, ct: (lambda a: (_ for _ in ()).throw(a) if isinstance(a, Exception) else a)(answers.pop(0))
+
+    def judge(img, ct):
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
     assert watch_check.main([str(tmp_path / "a.jpg"), str(tmp_path / "b.jpg")], judge=judge) == 1
     assert capsys.readouterr().out.splitlines() == [
         "a.jpg\t失敗: AI の答えが読めませんでした",
@@ -45,12 +51,3 @@ def test_missing_key_without_judge(monkeypatch, tmp_path, capsys):
     (tmp_path / "a.jpg").write_bytes(b"\xff\xd8x")
     assert watch_check.main([str(tmp_path / "a.jpg")]) == 1
     assert "env.txt の OPENROUTER_API_KEY が空です" in capsys.readouterr().out
-
-
-def test_uses_vision_model_from_env(monkeypatch):
-    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
-    monkeypatch.setenv("VISION_MODEL", "vendor/eyes")
-    judge = watch_check.judge_from_env()
-    assert judge.model == "vendor/eyes" and judge.api_key == "k"
-    monkeypatch.delenv("VISION_MODEL")
-    assert watch_check.judge_from_env().model == "google/gemini-3-flash-preview"

@@ -73,7 +73,7 @@
   - `voice_ltl/vision.py`：画像を AI に送って答えを受け取る（§6.4）。
   - `voice_ltl/notify.py`：連絡の窓口とモック（§6.5）。
   - `voice_ltl/static/watch.html`・`watch.js`：見守りの画面（§6.7）。
-  - `voice_ltl/camera.py` に、決まった画像を返す偽のカメラを足す（§6.3）。
+  - `voice_ltl/still_images.py`：決まった画像を返す偽のカメラと描いた絵（§6.3）。ROS 2 を使わない。
 - 声の操作のページ（`index.html`）には、見守りの画面へのリンクを 1 つ足すだけにする（私の判断。班のほかの人の画面をなるべく変えない）。
 
 ### 6.2 見守りの状態

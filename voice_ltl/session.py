@@ -368,7 +368,7 @@ class Session:
         self._log: deque[str] = deque(maxlen=LOG_LINES)        # in words, for people
         self._debug_log: deque[str] = deque(maxlen=LOG_LINES)  # the session's own lines
         self._last_report = ""            # why the executor gave up, for the message
-        self._stop_listeners: list[Callable[[], None]] = []   # called at the end of every stop
+        self._stops = 0                   # how many stops so far (the watch reads it)
 
         self._prep: _Prep | None = None  # a translation waiting for the Go2 to be ready
         self._busy_until = float("-inf")  # R28: the Go2 is doing a posture change / gesture
@@ -417,11 +417,9 @@ class Session:
         self._dispatch(("audio", n, audio))
 
     def submit_formula(self, formula: str, label: str, expect_gen: int | None = None) -> int | None:
-        """A formula without the LLM (the watch's turns): the same check, supervisor and executor
-        as an instruction, as run_formula does. `label` is the instruction's text in the log.
-        Refused (None) while status() is BUSY, so it never cuts into a voice instruction, and,
-        given expect_gen, unless the generation is still that one (a stop or an instruction since
-        then refuses it, under the same lock). Returns the generation it runs as."""
+        """Run a formula like an instruction, without the LLM (`label` is its text in the log).
+        None while status() is BUSY, or when the generation is no longer expect_gen; else the
+        generation it runs as."""
         with self._lock:
             if self.status() in BUSY or (expect_gen is not None and expect_gen != self._gen):
                 return None
@@ -429,25 +427,27 @@ class Session:
             scene = self._scene
         if gen is None:
             return None
-        self._dispatch(("formula", gen, (label, formula, scene)))
+        answer = lambda prompt, schema: {"formula": formula, "unsupported": []}  # noqa: E731
+        self._dispatch(("translate", gen, (label, scene, answer, 1)))
         return gen
 
     def status(self) -> str:
-        """The status as snapshot() shows it ("transcribing" while the newest recording is)."""
+        """"transcribing" while the newest recording is being transcribed and nothing came after
+        it; else the status of the instruction."""
         with self._lock:
             transcribing = (self._transcribing is not None
                             and self._transcribing > self._took_effect)
             return "transcribing" if transcribing else self._status
 
     def generation(self) -> int:
-        """The current generation: it changes with every instruction that takes effect and stop."""
+        """Changes with every instruction that takes effect and every stop."""
         with self._lock:
             return self._gen
 
-    def add_stop_listener(self, fn: Callable[[], None]) -> None:
-        """fn() runs at the end of every stop (the button, a stop word), with the session's lock
-        held: it must not take locks or call the session. Its exceptions are logged."""
-        self._stop_listeners.append(fn)
+    def stop_count(self) -> int:
+        """How many stops (the button, a stop word) so far."""
+        with self._lock:
+            return self._stops
 
     def stop(self) -> None:
         """StopMove once, forget the plan and any translation on the way, and go idle."""
@@ -469,12 +469,8 @@ class Session:
             self._status = "idle"
             self._message = MSG_STOPPED
             self._stop_word = word
+            self._stops += 1
             self._note(MSG_STOPPED)
-            for fn in list(self._stop_listeners):
-                try:
-                    fn()
-                except Exception:
-                    _logger.exception("stop listener failed")
 
     def _accept_text(self, text: str, stt: dict | None, n: int) -> int | None:
         """The quick part of submit_text. Returns the new generation to translate, or None.
@@ -559,10 +555,8 @@ class Session:
         kind, key, payload = job   # key: the generation; for "audio" the recording's number
         if kind == "audio":
             self._transcribe_then_translate(key, payload)
-        elif kind == "translate":   # (text, the Scene frozen for it)
+        elif kind == "translate":   # (text, the Scene frozen for it[, llm, max_tries])
             self._produce(key, self._translate, *payload)
-        elif kind == "formula":     # (label, formula, the Scene frozen for it): no LLM
-            self._produce(key, self._translate_formula, *payload)
         else:  # "synthesize": (translation, initial state, pose) once the Go2 is ready
             outcome = self._produce(key, self._synthesize, key, *payload)
             # R13: the plan is on its way already; the drawings follow (dot can take long)
@@ -618,22 +612,12 @@ class Session:
             self._results.put((gen, outcome))
         return outcome
 
-    def _translate(self, text: str, scene: Scene | None) -> _Outcome:
-        """A translation alone: tick() makes its supervisor once the Go2 is ready."""
+    def _translate(self, text: str, scene: Scene | None, llm: LLM | None = None,
+                   max_tries: int = 3) -> _Outcome:
+        """A translation alone: tick() makes its supervisor once the Go2 is ready. llm: the
+        session's own unless given (submit_formula gives one that answers its formula)."""
         try:
-            tr = translate(text, self.llm, scene=scene)
-        except LLMError as exc:
-            return _Outcome(error=str(exc))
-        if not tr.ok:
-            return _Outcome(tr, error=tr.message)
-        return _Outcome(tr)
-
-    def _translate_formula(self, text: str, formula: str, scene: Scene | None) -> _Outcome:
-        """submit_formula's translation: the formula itself, checked as an LLM answer would be."""
-        def answer(prompt: str, schema: dict) -> dict:
-            return {"formula": formula, "unsupported": []}
-        try:
-            tr = translate(text, answer, max_tries=1, scene=scene)
+            tr = translate(text, llm or self.llm, max_tries=max_tries, scene=scene)
         except LLMError as exc:
             return _Outcome(error=str(exc))
         if not tr.ok:
@@ -1295,11 +1279,8 @@ class Session:
         with self._lock:
             r = self._reading
             tr = self._translation
-            # the newest recording is still being transcribed, and nothing came after it
-            transcribing = (self._transcribing is not None
-                            and self._transcribing > self._took_effect)
             return {
-                "status": "transcribing" if transcribing else self._status,
+                "status": self.status(),
                 "transcript": _redact(self._transcript),
                 "attempts": [{k: _redacted(v) for k, v in dataclasses.asdict(a).items()}
                              for a in tr.attempts] if tr else [],

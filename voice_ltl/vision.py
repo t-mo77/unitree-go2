@@ -1,9 +1,4 @@
-"""見守りの目：Go2 の前のカメラの 1 枚を、画像を読める AI に送って「倒れている人がいるか」を聞く。
-
-- OpenRouterVision：OpenRouter の Chat Completions。content に文と画像（data URL）を並べ、答えは
-  JSON スキーマで縛る（VERDICT_SCHEMA）。HTTP で送る部分などは llm.py の OpenRouterLLM と共用。
-- FakeVision：画像の名前で答える偽物。ネットにつながず、お金もかからない（偽の Go2 と偽のカメラ用）。
-- make_vision(env, name_of)：env.txt の WATCH_VISION（fake / openrouter）と VISION_MODEL で選ぶ。
+"""見守りの目：写真を 1 枚ずつ、画像を読める AI に送って「床に倒れている人がいるか」を聞く。
 
 家の中の写真を OpenRouter（とその先の AI の会社）に送ることになる。ログには画像の base64 も
 API キーも出さない（相手の返事にそれが混じっていても伏せる）。
@@ -83,8 +78,11 @@ class OpenRouterVision:
 
     def __init__(self, api_key: str, model: str, timeout_s: float = 30.0, post=_post,
                  url: str = OPENROUTER_URL):
-        self.api_key, self.model, self.timeout_s = api_key, model, timeout_s
-        self.post, self.url = post, url
+        self.api_key = api_key
+        self.model = model
+        self.timeout_s = timeout_s
+        self.post = post
+        self.url = url
 
     def _safe_head(self, text: str | None) -> str:
         """ログ用：相手の返事の先頭。画像の data URL と API キーは伏せる。"""
@@ -109,7 +107,7 @@ class OpenRouterVision:
         headers = {"Authorization": f"Bearer {self.api_key}", "X-Title": "go2-voice-ltl"}
         try:
             resp = self.post(self.url, headers, body, self.timeout_s)
-        except LLMError as exc:          # つながらない・時間切れ（文は llm._post が作る）
+        except LLMError as exc:          # つながらない・時間切れ
             raise VisionError(str(exc)) from None
         if resp.status_code in (401, 403):
             raise VisionError(MSG_BAD_KEY)
@@ -145,17 +143,23 @@ class FakeVision:
         return Verdict(True, 0.05, "（偽の AI）人が立っています")
 
 
+def openrouter_vision(env: Mapping[str, str]) -> OpenRouterVision:
+    """OPENROUTER_API_KEY と VISION_MODEL（空なら DEFAULT_MODEL）で。鍵が空なら ValueError。"""
+    key = (env.get("OPENROUTER_API_KEY") or "").strip()
+    if not key:
+        raise ValueError("env.txt の OPENROUTER_API_KEY が空です")
+    model = (env.get("VISION_MODEL") or "").strip() or DEFAULT_MODEL
+    return OpenRouterVision(key, model)
+
+
 def make_vision(env: Mapping[str, str], name_of: Callable[[], str]) -> tuple[Judge, str]:
-    """(判断する関数, 画面に出す名前)。WATCH_VISION：空か fake なら偽物、openrouter なら OpenRouter
-    （VISION_MODEL。空なら DEFAULT_MODEL）。設定がおかしければ ValueError。"""
+    """(判断する関数, 画面に出す名前)。WATCH_VISION が空か fake なら偽物、openrouter なら OpenRouter。
+    設定がおかしければ ValueError。"""
     raw = env.get("WATCH_VISION") or ""
     kind = raw.strip().lower() or "fake"
     if kind == "fake":
         return FakeVision(name_of), FAKE_LABEL
     if kind == "openrouter":
-        key = (env.get("OPENROUTER_API_KEY") or "").strip()
-        if not key:
-            raise ValueError("WATCH_VISION=openrouter には env.txt の OPENROUTER_API_KEY が要ります")
-        model = (env.get("VISION_MODEL") or "").strip() or DEFAULT_MODEL
-        return OpenRouterVision(key, model), f"OpenRouter（{model}）"
+        judge = openrouter_vision(env)
+        return judge, f"OpenRouter（{judge.model}）"
     raise ValueError(f"WATCH_VISION は fake か openrouter にしてください（今: {raw!r}）")

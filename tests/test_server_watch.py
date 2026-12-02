@@ -1,19 +1,24 @@
-"""見守りの画面と API（server.create_app の watch=）。"""
+"""見守りの画面と API（server.create_app の watch=）と、server._serve での組み立て。"""
+import logging
+import sys
+import types
+
 import pytest
 from fastapi.testclient import TestClient
 
+import voice_ltl.camera as camera
+import voice_ltl.server as server
 from sim.sim_core import SimGo2
-from voice_ltl.camera import StillCamera, placeholder_images
 from voice_ltl.llm import FakeLLM
 from voice_ltl.notify import MockNotifier
 from voice_ltl.server import create_app
 from voice_ltl.session import DirectSimLink, Session
+from voice_ltl.still_images import StillCamera, placeholder_images
 from voice_ltl.vision import FakeVision
-from voice_ltl.watch import Watch, WatchConfig
+from voice_ltl.watch import MSG_FAKE_VISION_REFUSED, Watch, WatchConfig, make_watch
 
 PAGE = "http://localhost:8810"
 WS = "ws://localhost:8810/ws/watch"
-REFUSE = "実機では偽の AI は使えません（env.txt の WATCH_VISION=openrouter）"
 
 
 class NoSelectCamera:
@@ -63,9 +68,9 @@ def test_start_stop_now_ack(tmp_path):
 
 
 def test_start_refused_returns_409_with_reason(tmp_path):
-    c, w, _ = make(tmp_path, refuse=REFUSE)
+    c, w, _ = make(tmp_path, refuse=MSG_FAKE_VISION_REFUSED)
     r = c.post("/api/watch/start")
-    assert r.status_code == 409 and r.json()["detail"] == REFUSE
+    assert r.status_code == 409 and r.json()["detail"] == MSG_FAKE_VISION_REFUSED
     assert w.snapshot(0.0)["state"] == "off"
 
 
@@ -116,13 +121,7 @@ def test_watch_api_refuses_other_origin(tmp_path):
     assert c.post("/api/watch/start").status_code == 403
 
 
-# ---------------- _serve：見守りを作る（ROS は偽物） ----------------
-import logging
-import sys
-import types
-
-import voice_ltl.server as server
-
+# ---------------- _serve と make_watch（ROS は偽物） ----------------
 
 def _fake_serve(monkeypatch, tmp_path, sim, wait_error=None):
     class FakeRosLink:
@@ -201,8 +200,6 @@ def test_serve_exits_on_a_bad_watch_setting(monkeypatch, tmp_path, caplog):
     ("robot", "openrouter", False), ("fake", "fake", False),
 ])
 def test_make_watch_refuses_the_fake_ai_off_the_fake_go2(monkeypatch, tmp_path, kind, vision, refused):
-    import voice_ltl.camera as camera
-
     class Dummy:
         def __init__(self, *a):
             pass
@@ -215,10 +212,9 @@ def test_make_watch_refuses_the_fake_ai_off_the_fake_go2(monkeypatch, tmp_path, 
 
     monkeypatch.setattr(camera, "SimCamera", Dummy)
     monkeypatch.setattr(camera, "VideoHubCamera", Dummy)
-    monkeypatch.setattr(server, "WATCH_SAMPLES", tmp_path / "none")
     sess = Session(DirectSimLink(SimGo2()), FakeLLM([]), None, tmp_path, background=False)
-    w = server.make_watch({"WATCH_VISION": vision, "OPENROUTER_API_KEY": "k"}, kind,
-                          types.SimpleNamespace(node=None), sess)
+    w = make_watch(WatchConfig(), {"WATCH_VISION": vision, "OPENROUTER_API_KEY": "k"}, kind, None,
+                   sess, tmp_path / "none")
     reason = w.start(0.0)
-    assert (reason == server.MSG_FAKE_VISION_REFUSED) is refused
+    assert (reason == MSG_FAKE_VISION_REFUSED) is refused
     assert (w.snapshot(0.0)["state"] == "off") is refused

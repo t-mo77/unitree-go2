@@ -20,7 +20,7 @@ class Alert:
     description: str       # AI の状況説明（日本語 1〜2 文）
     likelihood: float      # 倒れている見込み（0〜1）
     image: bytes = field(repr=False)   # repr に画像を出さない（ログに混ざらないように）
-    content_type: str = field()
+    content_type: str
 
 
 class Notifier(Protocol):

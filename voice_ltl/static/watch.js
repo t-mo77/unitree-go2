@@ -15,51 +15,50 @@ const SESSION_TEXT = {
 
 const $ = (id) => document.getElementById(id);
 let snap = null;
-let notice = "";            // ボタンが断られたときの文（次の snapshot まで出す）
+let notice = "";            // ボタンが断られた理由（次のボタンまで出す）
 
 function clock(at) {
   return new Date(at * 1000).toLocaleTimeString("ja-JP");
 }
 
-async function post(path, body) {
+function el(tag, className, text) {
+  const e = document.createElement(tag);
+  if (className) e.className = className;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+async function refusal(path, body) {
   try {
     const res = await fetch(path, {
       method: "POST",
       headers: body ? { "Content-Type": "application/json" } : {},
       body: body ? JSON.stringify(body) : undefined,
     });
-    if (!res.ok) {
-      let detail = `うまくいきませんでした（${res.status}）`;
-      try { detail = (await res.json()).detail || detail; } catch (e) { /* 文字でない */ }
-      notice = detail;
-      render();
-    } else {
-      notice = "";
+    if (res.ok) return "";
+    try {
+      return (await res.json()).detail || `うまくいきませんでした（${res.status}）`;
+    } catch (e) {   // JSON でない
+      return `うまくいきませんでした（${res.status}）`;
     }
   } catch (e) {
-    notice = "サーバーにつながりません";
-    render();
+    return "サーバーにつながりません";
   }
 }
 
+async function post(path, body) {
+  notice = await refusal(path, body);
+  render();
+}
+
 function shotCard(shot) {
-  const el = document.createElement("figure");
-  el.className = "shot";
-  const fall = shot.fallen_likelihood !== null && shot.fallen_likelihood >= 0.4;
-  if (fall) el.dataset.tone = "fall";
-  const img = document.createElement("img");
+  const card = el("figure", "shot");
+  if (shot.fallen_likelihood !== null && shot.fallen_likelihood >= 0.4) card.dataset.tone = "fall";
+  const img = el("img");
   img.alt = `写真 ${shot.label}`;
   img.src = `/api/watch/shot/${shot.id}`;
-  const cap = document.createElement("figcaption");
-  cap.className = "cap";
-  const head = document.createElement("div");
-  head.className = "head";
-  const label = document.createElement("span");
-  label.textContent = `${shot.label}　${clock(shot.at)}`;
-  const value = document.createElement("span");
-  value.className = "likelihood";
-  head.append(label, value);
-  const text = document.createElement("div");
+  const value = el("span", "likelihood");
+  const text = el("div");
   if (shot.error) {
     text.className = "err";
     text.textContent = shot.error;
@@ -67,38 +66,43 @@ function shotCard(shot) {
     value.textContent = shot.person_visible ? `見込み ${shot.fallen_likelihood.toFixed(2)}` : "人なし";
     text.textContent = shot.description;
   }
+  const head = el("div", "head");
+  head.append(el("span", "", `${shot.label}　${clock(shot.at)}`), value);
+  const cap = el("figcaption", "cap");
   cap.append(head, text);
-  el.append(img, cap);
-  return el;
+  card.append(img, cap);
+  return card;
 }
 
-function alertItem(a) {
-  const li = document.createElement("li");
-  li.className = "alert";
-  const img = document.createElement("img");
+function alertItem(alert) {
+  const item = el("li", "alert");
+  const img = el("img");
   img.alt = "連絡に使った写真";
-  img.src = `/api/watch/shot/${a.shot_id}`;
-  const body = document.createElement("div");
-  const mock = document.createElement("div");
-  mock.className = "mock";
-  mock.textContent = `${clock(a.at)}【ここで送信処理】家族へ連絡`;
-  const desc = document.createElement("div");
-  desc.textContent = `${a.description}（見込み ${a.likelihood.toFixed(2)}）`;
-  body.append(mock, desc);
-  li.append(img, body);
-  return li;
+  img.src = `/api/watch/shot/${alert.shot_id}`;
+  const body = el("div");
+  body.append(
+    el("div", "mock", `${clock(alert.at)}【ここで送信処理】家族へ連絡`),
+    el("div", "", `${alert.description}（見込み ${alert.likelihood.toFixed(2)}）`),
+  );
+  item.append(img, body);
+  return item;
 }
 
-let shownShots = "";
-let shownAlerts = "";
-let shownCameras = "";
+// 写真の行は id ごとに中身が変わらない。新しい id の要素だけ作り、画像を取り直さない
+function syncList(list, rows, keyOf, make) {
+  const keys = rows.map(keyOf).join(",");
+  if (list.dataset.keys === keys) return;
+  const old = list.made || new Map();
+  list.made = new Map(rows.map((row) => [keyOf(row), old.get(keyOf(row)) || make(row)]));
+  list.replaceChildren(...list.made.values());
+  list.dataset.keys = keys;
+}
 
 function render() {
   if (!snap) return;
   $("state").textContent = STATE_TEXT[snap.state] || snap.state;
   $("next").textContent = snap.next_scan_in === null ? "" : `次の見回しまで ${Math.ceil(snap.next_scan_in)} 秒`;
-  const message = notice || snap.message || "";
-  $("message").textContent = message;
+  $("message").textContent = notice || snap.message || "";
   $("message").dataset.tone = notice ? "error" : "";
   const on = snap.state !== "off";
   $("toggle").textContent = on ? "見守りを止める" : "見守りを始める";
@@ -108,27 +112,20 @@ function render() {
   $("vision").textContent = snap.vision;
   $("session").textContent = SESSION_TEXT[snap.session_status] || snap.session_status;
 
-  // 写真と連絡は、変わったときだけ作り直す（画像を取り直さないように）
-  const shotsKey = JSON.stringify(snap.shots);
-  if (shotsKey !== shownShots) {
-    shownShots = shotsKey;
-    $("shots").replaceChildren(...snap.shots.map(shotCard));
-    $("shots-empty").hidden = snap.shots.length > 0;
-  }
-  const alertsKey = JSON.stringify(snap.alerts);
-  if (alertsKey !== shownAlerts) {
-    shownAlerts = alertsKey;
-    $("alerts").replaceChildren(...snap.alerts.slice().reverse().map(alertItem));
-    $("alerts-empty").hidden = snap.alerts.length > 0;
-  }
+  syncList($("shots"), snap.shots, (s) => s.id, shotCard);
+  $("shots-empty").hidden = snap.shots.length > 0;
+  syncList($("alerts"), snap.alerts.slice().reverse(), (a) => a.shot_id, alertItem);
+  $("alerts-empty").hidden = snap.alerts.length > 0;
+
   $("sim-camera").hidden = !snap.camera;
   if (snap.camera) {
-    const key = JSON.stringify(snap.camera.names);
-    if (key !== shownCameras) {
-      shownCameras = key;
-      $("camera").replaceChildren(...snap.camera.names.map((n) => new Option(n, n)));
+    const select = $("camera");
+    const names = snap.camera.names.join(",");
+    if (select.dataset.names !== names) {
+      select.replaceChildren(...snap.camera.names.map((n) => new Option(n, n)));
+      select.dataset.names = names;
     }
-    if (document.activeElement !== $("camera")) $("camera").value = snap.camera.current;
+    if (document.activeElement !== select) select.value = snap.camera.current;
   }
 }
 

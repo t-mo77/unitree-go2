@@ -1,33 +1,20 @@
-"""写真を本物の AI（OpenRouter）に送って、見守りの判断を一覧にする道具。指示文の調整と確かめ用。
+"""写真を本物の AI（OpenRouter）に送って、見守りの判断を一覧にする道具（指示文の調整と確かめ用）。
 
     python3 -m voice_ltl.watch_check <画像ファイル>...
 
 1 枚ごとに「ファイル名・人が写っているか・倒れている見込み・説明」をタブ区切りで 1 行出す。
-1 枚でも失敗すれば終了コード 1。モデルは env.txt の VISION_MODEL（空なら google/gemini-3-flash-preview）、
-鍵は OPENROUTER_API_KEY。**1 枚ごとにお金がかかり、写真は OpenRouter（とその先の AI の会社）に送られる。**
+1 枚でも失敗すれば終了コード 1。**1 枚ごとにお金がかかり、写真は OpenRouter に送られる。**
 
-コンテナで（env.txt は compose が環境変数として渡す。写真は watch_samples/ に置くと git に入らない）:
-    docker compose run --rm --no-deps app python3 -m voice_ltl.watch_check watch_samples/a.jpg watch_samples/b.png
+コンテナで（写真は watch_samples/ に置くと git に入らない）:
+    docker compose run --rm --no-deps app python3 -m voice_ltl.watch_check watch_samples/a.jpg
 """
 import argparse
 import os
 import sys
 from pathlib import Path
 
-from voice_ltl.camera import image_content_type
-from voice_ltl.vision import DEFAULT_MODEL, Judge, OpenRouterVision, VisionError
-
-
-class MissingKey(Exception):
-    pass
-
-
-def judge_from_env() -> OpenRouterVision:
-    key = (os.environ.get("OPENROUTER_API_KEY") or "").strip()
-    if not key:
-        raise MissingKey("env.txt の OPENROUTER_API_KEY が空です")
-    model = (os.environ.get("VISION_MODEL") or "").strip() or DEFAULT_MODEL
-    return OpenRouterVision(key, model)
+from voice_ltl.still_images import image_content_type
+from voice_ltl.vision import Judge, VisionError, openrouter_vision
 
 
 def _line(path: Path, judge: Judge) -> tuple[str, bool]:
@@ -54,8 +41,8 @@ def main(argv: list[str] | None = None, judge: Judge | None = None) -> int:
     args = parser.parse_args(argv)
     if judge is None:
         try:
-            judge = judge_from_env()
-        except MissingKey as exc:
+            judge = openrouter_vision(os.environ)
+        except ValueError as exc:
             print(exc, flush=True)
             return 1
     ok = True

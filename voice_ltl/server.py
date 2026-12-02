@@ -56,10 +56,10 @@ from voice_ltl.llm import MSG_LOGIN, make_llm
 from voice_ltl.objects import MSG_POSITION_DRIFT
 from voice_ltl.session import (MSG_BUSY, MSG_DONE, MSG_EMPTY, MSG_NO_AUDIO, MSG_OTHER_SENDERS,
                                MSG_POSTURE_CHANGED, MSG_SETTLING, MSG_STOPPED, MSG_UNSATISFIABLE, MSG_WAITING, Session)
+from voice_ltl.watch import Watch, make_watch, watch_config, watch_loop
 
 if TYPE_CHECKING:
     from voice_ltl.ros_link import RosLink, SimControl
-    from voice_ltl.watch import Watch
 
 _logger = logging.getLogger(__name__)
 
@@ -74,8 +74,6 @@ REPO = Path(__file__).resolve().parents[1]
 WORKDIR = REPO / "out"
 WATCH_SAMPLES = REPO / "watch_samples"   # the user's own photos for the fake camera (git-ignored)
 WATCH_WS_PERIOD = 0.5  # [s] between two snapshots on /ws/watch
-# The fake AI answers from the picture's name: only the fake Go2's still camera has names
-MSG_FAKE_VISION_REFUSED = "Gazebo と実機では偽の AI は使えません（env.txt の WATCH_VISION=openrouter）"
 MAX_AUDIO_BYTES = 10 * 1024 * 1024  # [byte] the largest recording /api/audio takes (SEC-2): 413
 # Design §5: shown before motion (README and docs/real_robot.md 「安全の注意」). Logged on start-up; the page has it too.
 SAFETY_CAUTION = "前方 1 m と周りを空けてください。リモコンを持った人が、必ずそばにいてください。"
@@ -177,10 +175,9 @@ def page_snapshot(session: Session, sim: "SimControl | None") -> dict:
 
 
 def create_app(session: Session, sim: "SimControl | None", page_port: int = UI_PORT,
-               watch: "Watch | None" = None) -> FastAPI:
+               watch: Watch | None = None) -> FastAPI:
     """page_port: the port in the browser's address of the page (GO2_UI_PORT), which is not
-    the port the server listens on in the container. watch: the watch's page and API (None:
-    none of it, as before)."""
+    the port the server listens on in the container. watch: adds the watch's page and API."""
     app = FastAPI(title="Go2 voice LTL", docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(LocalOnly, page_port=page_port)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -390,34 +387,6 @@ def wait_ready_seconds(env: Mapping[str, str]) -> float:
     return seconds
 
 
-def make_watch(env: Mapping[str, str], kind: str, link: "RosLink", session: Session) -> "Watch":
-    """The watch for this link: its camera (fake: the still camera with the drawn pictures and
-    watch_samples/; gazebo: the simulated front camera; robot: the Go2's video service), the vision
-    model of WATCH_VISION and the mock notifier. ValueError for bad settings."""
-    from voice_ltl.camera import (SimCamera, StillCamera, VideoHubCamera, load_still_images,
-                                  placeholder_images)
-    from voice_ltl.notify import MockNotifier
-    from voice_ltl.vision import FAKE_LABEL, make_vision
-    from voice_ltl.watch import Watch, watch_config
-
-    config = watch_config(env)                     # ValueError before any camera is made
-    if kind == "fake":
-        camera = StillCamera({**placeholder_images(), **load_still_images(WATCH_SAMPLES)}, "fallen_person")
-        name_of = camera.current
-    else:
-        camera = SimCamera(link.node) if kind == "gazebo" else VideoHubCamera()
-        name_of = lambda: ""   # noqa: E731
-    try:
-        judge, label = make_vision(env, name_of)
-    except ValueError:
-        camera.close()
-        raise
-    refuse = MSG_FAKE_VISION_REFUSED if kind != "fake" and label == FAKE_LABEL else None
-    watch = Watch(session, camera, judge, MockNotifier(), config, label, refuse)
-    session.add_stop_listener(watch.on_session_stop)
-    return watch
-
-
 def _serve() -> None:
     from voice_ltl.perception_config import perception_config
 
@@ -430,6 +399,7 @@ def _serve() -> None:
         host, port = listen_address(os.environ)
         kind = link_kind(os.environ)
         wait_s = wait_ready_seconds(os.environ)
+        watch_settings = watch_config(os.environ)
     except ValueError as exc:
         _logger.error("%s", exc)
         raise SystemExit(1) from None
@@ -446,12 +416,6 @@ def _serve() -> None:
         sim = SimControl(link.node) if simulating else None
         transcriber = Transcriber((os.environ.get("WHISPER_MODEL") or "").strip() or "small")
         session = Session(link, make_llm(os.environ), transcriber, workdir=WORKDIR, link_kind=kind)
-        try:
-            from voice_ltl.watch import watch_config
-            watch_config(os.environ)   # a bad WATCH_* setting stops here, like the other settings
-        except ValueError as exc:
-            _logger.error("%s", exc)
-            raise SystemExit(1) from None
         _logger.info("Go2 を待ちます（最長 %g 秒。GO2_WAIT_READY_S で変えられます）", wait_s)
         try:
             link.wait_ready(wait_s)
@@ -463,21 +427,19 @@ def _serve() -> None:
             if link.other_senders():  # that program drives the Go2: do not cut in with StopMove
                 stop_times = 0
             raise SystemExit(1) from None
-        # The watch only once the Go2 is there (its camera needs ROS 2 up). Without a camera or a
-        # vision model the voice page runs on as before, without the watch.
+        # The watch's camera needs ROS 2 up, so it comes after the Go2. A bad setting stops the
+        # server like the others; any other failure leaves the voice page running without it.
         try:
-            watch = make_watch(os.environ, kind, link, session)
+            watch = make_watch(watch_settings, os.environ, kind, link.node, session, WATCH_SAMPLES)
         except ValueError as exc:
             _logger.error("%s", exc)
             raise SystemExit(1) from None
         except Exception as exc:
             _logger.error("見守りは使えません（%s: %s）。声の操作だけで動きます", type(exc).__name__, exc)
-            watch = None
         loop = threading.Thread(target=control_loop, args=(link, session, stop),
                                 name="control-loop", daemon=True)
         loop.start()
         if watch is not None:
-            from voice_ltl.watch import watch_loop
             threading.Thread(target=watch_loop, args=(watch, stop), name="watch-loop", daemon=True).start()
         if simulating:
             _logger.info("安全の注意（実機に移したとき）: %s", SAFETY_CAUTION)
@@ -495,11 +457,7 @@ def _serve() -> None:
         if loop is not None:
             loop.join(timeout=2.0)  # no tick may send a command after close's StopMoves
         if watch is not None:
-            watch.stop()
-            try:
-                watch.camera.close()
-            except Exception:
-                _logger.exception("closing the watch camera failed")
+            watch.close()
         link.close(stop_times)
 
 
