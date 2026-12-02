@@ -36,16 +36,34 @@
     <section class="fpane fpane-map" aria-label="Go2 とリモコンの位置">
       <canvas id="follow-map" class="fmap" role="img" aria-label="Go2 とリモコンの位置を上から見た図"></canvas>
       <div class="foverlay ftop">
+        <span class="fchip">位置地図</span>
         <span class="fchip"><i class="fkey fkey-uwb"></i>リモコン</span>
         <span class="fchip"><i class="fkey fkey-goal"></i>目標</span>
-        <span id="cloud-hint" class="fchip" hidden><i class="fkey fkey-obstacle"></i>障害物</span>
         <span id="sim-hint" class="fchip" hidden>クリックでリモコンを移動</span>
       </div>
       <dl class="foverlay fbottom ffacts">
         <div><dt>Go2</dt><dd id="go2-position">—</dd></div>
         <div><dt>リモコン</dt><dd id="uwb-position">—</dd></div>
         <div><dt>距離</dt><dd id="uwb-relative">—</dd></div>
-        <div id="obstacle-row" hidden><dt id="obstacle-label">LiDAR</dt><dd id="obstacle-info">—</dd></div>
+      </dl>
+    </section>
+    <section class="fpane fpane-lidar" aria-labelledby="lidar-title">
+      <div class="flidar-header">
+        <div>
+          <h2 id="lidar-title">LiDAR 点群</h2>
+          <p id="lidar-status" role="status">受信待ち</p>
+        </div>
+        <select id="lidar-range" aria-label="点群の表示半径">
+          <option value="1">半径 1 m</option>
+          <option value="2" selected>半径 2 m</option>
+          <option value="4">半径 4 m</option>
+        </select>
+      </div>
+      <canvas id="lidar-map" class="fmap flidar-map" role="img" aria-label="Go2 を中央に、機体の前方を上にした点群"></canvas>
+      <dl class="flidar-facts">
+        <div><dt>表示点</dt><dd id="lidar-count">—</dd></div>
+        <div><dt>最寄り</dt><dd id="lidar-nearest">—</dd></div>
+        <div><dt>前方の空き</dt><dd id="lidar-clearance">—</dd></div>
       </dl>
     </section>
     <section id="camera-card" class="fpane fpane-camera" aria-label="Go2 の前のカメラ" hidden>

@@ -30,9 +30,8 @@ from unitree_go.msg import SportModeState, UwbState
 
 from go2_nl_control.actions import ACTIONS, LYING, MOVE, SITTING, STANDING
 from go2_nl_control.executor import STOP, Command
-from go2_nl_control.supervisor import SENSOR_LOST
 from voice_ltl.camera import SimCamera, VideoHubCamera
-from voice_ltl.avoid import AvoidConfig, choose_heading, free_length, obstacle_points
+from voice_ltl.avoid import free_length, obstacle_points
 from voice_ltl.perception_config import perception_config
 from voice_ltl.ros_link import LIDAR_TOPIC, STATE_TIMEOUT, STATE_TOPIC, RosLink
 from voice_ltl.server import (MAX_AUDIO_BYTES, STATIC, LocalOnly, listen_address, sim_mode, ui_port,
@@ -50,9 +49,8 @@ MAX_TURN_WITHOUT_PROGRESS = math.radians(540)  # 進めないまま回ってよ�
 TURN_PROGRESS_M = 0.15   # 目標までの距離がこれだけ縮んだら、回った量を数え直す [m]
 MOVED_PROGRESS_M = 0.3   # Go2 がこれだけ動いても、回った量を数え直す [m]
 UWB_FRESH_S = 0.5     # 自前の制御は、これより古い UWB の測定では動かない [s]
-CLOUD_FRESH_S = 0.5   # これより古い点群では、よける向きを選ばない [s]
-MAP_GRID = 0.1        # 地図に出す点の間引きの格子 [m]
-MAP_MAX_POINTS = 3000  # 地図に出す点の数の上限
+CLOUD_FRESH_S = 0.5   # これより古い点群は表示しない [s]
+CLOUD_MAX_POINTS = 3000  # LiDAR 表示に送る点の数の上限
 CONTROL_PERIOD = 0.1  # 自前の制御が Move を送る間隔 [s]（Move は 1 秒で切れる）
 log = logging.getLogger(__name__)
 
@@ -101,7 +99,7 @@ class FollowPositions:
 
     fake = None   # シミュレーションのにせ UWB リモコン（sim.fake_uwb.FakeUwb）
     perception = None  # LiDAR の取り付け（None なら点群を受けない）
-    cloud = None  # (受けた時刻, 機体座標の障害物の点 M×2, 受けたときの Go2 の位置か None)
+    cloud = None  # (受けた時刻, 機体座標の障害物の点 M×2)
     motion = None
 
     def __init__(self, simulate_uwb=False, perception=None):
@@ -151,7 +149,7 @@ class FollowPositions:
         points = point_cloud2.read_points(msg, field_names=("x", "y", "z"), skip_nans=True)
         xyz = np.column_stack([points[name] for name in ("x", "y", "z")])
         now = time.monotonic()
-        self.cloud = (now, obstacle_points(xyz, self.perception), self._recent_pose(now))
+        self.cloud = (now, obstacle_points(xyz, self.perception))
 
     def obstacles(self, max_age=CLOUD_FRESH_S):
         """新しい点群から求めた、機体座標の障害物の点（M×2）。届いていない・古ければ None。"""
@@ -161,28 +159,20 @@ class FollowPositions:
         return cloud[1]
 
     def obstacle_snapshot(self):
-        """地図用：障害物の点（オドメトリ座標・間引き）と、Go2 から見た近さ。点群が無ければ None。"""
-        cloud = self.cloud
-        if cloud is None or time.monotonic() - cloud[0] > CLOUD_FRESH_S:
+        """LiDAR 表示用の機体座標の点と距離。点群が無いか古ければ None。"""
+        body = self.obstacles()
+        if body is None:
             return None
-        _, body, pose = cloud
-        result = {"points": [], "nearest": None, "nearest_bearing": None,
-                  "front_free": free_length(body, 0.0)}
-        if math.isinf(result["front_free"]):
-            result["front_free"] = None
+        front_free = free_length(body, 0.0)
+        step = max(1, -(-len(body) // CLOUD_MAX_POINTS))
+        result = {"points": np.round(body[::step], 2).tolist(),
+                  "nearest": None, "nearest_bearing": None,
+                  "front_free": None if math.isinf(front_free) else front_free}
         if len(body):
             ranges = np.hypot(body[:, 0], body[:, 1])
             i = int(np.argmin(ranges))
             result["nearest"] = float(ranges[i])
             result["nearest_bearing"] = float(math.atan2(body[i, 1], body[i, 0]))
-            if pose is not None:
-                shown = np.unique(np.round(body / MAP_GRID), axis=0) * MAP_GRID
-                shown = shown[::max(1, -(-len(shown) // MAP_MAX_POINTS))]
-                x, y, yaw = pose
-                c, s = math.cos(yaw), math.sin(yaw)
-                world = np.column_stack([x + c * shown[:, 0] - s * shown[:, 1],
-                                         y + s * shown[:, 0] + c * shown[:, 1]])
-                result["points"] = np.round(world, 2).tolist()
         return result
 
     def _recent_pose(self, now):
@@ -247,7 +237,7 @@ class WalkConfig:
 @dataclass(frozen=True)
 class SideConfig:
     """人（リモコン）の横に並んで歩くときの設定。"""
-    side: int = 1                 # 1: 人の左、-1: 人の右、0: 後ろからついていく（以前の動き）
+    side: int = 1                 # 1: 人の左、-1: 人の右、0: 後ろからついていく
     auto: bool = True             # 左右のうち Go2 に近い側に並ぶ（side が 0 でないとき。False なら side の側だけ）
     switch_margin: float = 0.5    # 反対側がこれだけ近くなるまで、並ぶ側を変えない [m]
     offset: float = 1.0           # 人の横へ離れる距離 [m]
@@ -258,15 +248,13 @@ class SideConfig:
     min_person: float = 0.6       # 人にこれより近いときは、人へ近づく向きに動かない [m]
     gain: float = 0.8             # 横の位置とのずれを詰める速さ [1/s]
     max_lateral: float = 0.25     # 横歩きの速さの上限 [m/s]
-    lateral_free: float = 0.3     # 並んで歩く向きにこれだけ空きがなければ動かない [m]
     heading_step: float = 0.4     # 人がこれだけ動いたら、その向きを人の進む向きとする [m]
     smooth: float = 0.3           # 人の位置・速さのならし（新しい測定の重み）
     still_speed: float = 0.1      # 人がこれより遅ければ止まっているとみなす [m/s]
-    person_radius: float = 0.3    # 回り込むとき、人を障害物としてよける半径 [m]
 
 
 def side_config(env):
-    """FOLLOW_SIDE（auto・left・right・behind、空なら auto：近い側）と FOLLOW_LEAD（人より前に出る
+    """FOLLOW_SIDE（auto・left・right・behind、空なら auto）と FOLLOW_LEAD（人より前に出る
     距離 [m]、空なら 0.4）から SideConfig を作る。"""
     value = (env.get("FOLLOW_SIDE") or "").strip().lower() or "auto"
     sides = {"auto": 1, "left": 1, "right": -1, "behind": 0}
@@ -331,11 +319,11 @@ def _clamp(value, limit):
     return max(-limit, min(limit, value))
 
 
-def walk_velocity(distance, bearing, front_blocked, walking, cfg=WalkConfig()):
+def walk_velocity(distance, bearing, walking, cfg=WalkConfig()):
     """UWB の距離・方向から (前進 [m/s], 旋回 [rad/s], 歩いているか) を求める。
 
     止まる距離に行き違いの幅（resume_margin）を持たせ、止まる・歩くを繰り返さないようにする。
-    前に障害物があれば前進しない（その場の旋回だけ）。後ろ・横へは動かない。
+    リモコンとの方向のずれが大きい間はその場で旋回する。後ろ・横へは動かない。
     """
     limit = cfg.stop_distance + (0.0 if walking else cfg.resume_margin)
     walking = distance > limit
@@ -343,7 +331,7 @@ def walk_velocity(distance, bearing, front_blocked, walking, cfg=WalkConfig()):
         return 0.0, 0.0, False
     turn = 0.0 if abs(bearing) < cfg.face_deadband else _clamp(cfg.turn_gain * bearing, cfg.max_turn)
     forward = 0.0
-    if walking and abs(bearing) < cfg.turn_only and not front_blocked:
+    if abs(bearing) < cfg.turn_only:
         forward = min(cfg.max_speed, cfg.speed_gain * (distance - cfg.stop_distance)) * math.cos(bearing)
     return max(0.0, forward), turn, walking
 
@@ -358,7 +346,7 @@ def _ramp_up(current, target, step):
 class WalkToUwb:
     """このプログラムが UWB の位置へ Go2 を歩かせる。"""
 
-    def __init__(self, link, positions, cfg=WalkConfig(), avoid=AvoidConfig(), side=SideConfig()):
+    def __init__(self, link, positions, cfg=WalkConfig(), side=SideConfig()):
         self.link = link
         self.positions = positions
         self.side_cfg = side
@@ -368,10 +356,7 @@ class WalkToUwb:
         self.waiting = False      # 人の横で止まり、人の方を向いているか
         self.beside_side = None   # いま並んでいる側（1: 人の左、-1: 右）。追尾を始めてから決める
         self.moved_from = None  # 回った量を数え始めたときの Go2 の位置
-        self.use_pc_lidar = link.obstacle_authority == "pc"
         self.cfg = cfg
-        self.avoid = avoid
-        self.side = 0   # 障害物をよけている側（choose_heading）
         self.heading = None  # 地図用：いま進もうとしている向き（オドメトリ座標の角度）
         self.goal = None     # 地図用：並ぼうとしている人の横の位置（オドメトリ座標）
         self.lock = threading.Lock()
@@ -402,8 +387,6 @@ class WalkToUwb:
             check_robot(self.link)
             if self.positions.measurement() is None:
                 raise RuntimeError("UWB リモコンの測位が届いていません")
-            if self.use_pc_lidar and self._pc_obstacles() is None:
-                raise RuntimeError("LiDAR の点群が届いていません")
             if owner.is_set():
                 raise RuntimeError("ブラウザとの通信が途切れました")
             self.owner = owner
@@ -411,7 +394,6 @@ class WalkToUwb:
             self.message = "追尾を始めます"
             self.velocity = (0.0, 0.0, 0.0)
             self.walking = False
-            self.side = 0
             self.turn_budget_used = 0.0
             self.progress_distance = math.inf
             self.moved_from = None
@@ -532,28 +514,18 @@ class WalkToUwb:
         measured = self.positions.measurement()
         if measured is None:
             self.heading = None
-            target = (0.0, 0.0)
+            target = (0.0, 0.0, 0.0)
             self.walking = False
             self.message = "UWB リモコンを見失いました。止まって待っています"
         else:
-            points = self._pc_obstacles() if self.use_pc_lidar else None
-            if self.use_pc_lidar and points is None:
-                self.heading = None
-                self.walking = False
-                self.message = "LiDAR の点群が途切れました。止まって待っています"
-                target = (0.0, 0.0)
+            distance, bearing = measured
+            pose = self.link.pose()
+            if self.side_cfg.side and pose is not None:
+                target, progress = self._steer_beside(distance, bearing, pose)
             else:
-                distance, bearing = measured
-                pose = self.link.pose()
-                if self.side_cfg.side and pose is not None:
-                    target, progress = self._steer_beside(distance, bearing, pose, points)
-                else:
-                    target = self._steer(distance, bearing, points)
-                    progress = distance
-                    target = (target[0], 0.0, target[1])
-                self._count_turn(progress, pose, abs(target[2]) * dt)
-        if len(target) == 2:
-            target = (target[0], 0.0, target[1])
+                forward, turn = self._steer(distance, bearing)
+                target, progress = (forward, 0.0, turn), distance
+            self._count_turn(progress, pose, abs(target[2]) * dt)
         previous = self.velocity
         self.velocity = (_ramp_up(previous[0], target[0], self.cfg.acc * dt),
                          _ramp_up(previous[1], target[1], self.cfg.acc * dt),
@@ -580,52 +552,26 @@ class WalkToUwb:
         if self.turn_budget_used >= MAX_TURN_WITHOUT_PROGRESS:
             raise RuntimeError("進む方向が見つからないまま 1.5 周回ったため追尾を中止しました")
 
-    def _pc_obstacles(self):
-        if self.link.reading(time.time()).front == SENSOR_LOST:
-            return None
-        return self.positions.obstacles()
-
-    def _steer(self, distance, bearing, points, cfg=None, goal="リモコン"):
+    def _steer(self, distance, bearing, cfg=None, goal="リモコン"):
         """目標（既定はリモコン）の距離・方向から前進と旋回の速度を決める。"""
         cfg = cfg or self.cfg
         self.heading = None
-        blocked = self.use_pc_lidar and self.link.reading(time.time()).front_blocked
-        forward, turn, self.walking = walk_velocity(distance, bearing, blocked, self.walking, cfg)
+        forward, turn, self.walking = walk_velocity(distance, bearing, self.walking, cfg)
         if not self.walking:
-            self.side = 0
             self.message = f"リモコンのそばで待っています（{distance:.1f} m）"
             return forward, turn
 
-        heading = bearing
-        if self.use_pc_lidar:
-            travel = distance - cfg.stop_distance
-            heading, free, self.side = choose_heading(points, bearing, travel, self.side, self.avoid)
-            if heading is None:
-                self.message = f"回り込める道が見つかりません。止まっています（{goal}まで {distance:.1f} m）"
-                return 0.0, 0.0
-            forward, turn, self.walking = walk_velocity(distance, heading, blocked, True, cfg)
-            # 空きが少ないほど遅く進む（空きの手前 0.1 m で止まる速さ）。
-            forward = min(forward, max(0.0, cfg.speed_gain * (free - 0.1)))
-
         pose = self.link.pose()
         if pose is not None:
-            self.heading = pose[2] + heading
-        if not self.use_pc_lidar:
-            self.message = f"追尾指令を送っています（{goal}まで {distance:.1f} m、障害物判定は Go2 本体）"
-        elif blocked:
-            self.message = f"前に障害物があるため、向きを変えています（{goal}まで {distance:.1f} m）"
-        elif self.side:
-            self.message = (f"障害物を{'左' if self.side > 0 else '右'}によけて、"
-                            f"{goal}へ向かっています（{distance:.1f} m）")
-        else:
-            self.message = f"{goal}へ歩いています（{distance:.1f} m）"
+            self.heading = pose[2] + bearing
+        self.message = f"{goal}への追尾指令を送っています（残り {distance:.1f} m）"
         return forward, turn
 
-    def _steer_beside(self, distance, bearing, pose, points):
+    def _steer_beside(self, distance, bearing, pose):
         """人（リモコン）の横に並ぶ速度 (前進, 横, 旋回) と、横の位置までの距離（並んでいれば None）。
 
         人の位置と進む向きをオドメトリ座標で推定し、その横 offset [m] の位置を目標にする。
-        遠ければ、その位置へ向きを変えてから歩いて回り込む（障害物と人をよける）。
+        遠ければ、その位置へ向きを変えてから歩く。
         近ければ、人の進む向きを向き、人の速さに合わせて前・横へ歩いてずれを詰める。
         人が止まって横に着いたら、人の方を向いて待つ（前のカメラに人を映す）。
         """
@@ -667,14 +613,12 @@ class WalkToUwb:
             self.beside = True
         if not self.beside:
             gap_bearing = math.atan2(-s * ex + c * ey, c * ex + s * ey)
-            body_points = self._with_person(points, distance, bearing)
             # 横の位置の手前（near の半分）で並ぶ動きに切り替わるので、そこまでは止まらずに歩く。
             approach = replace(self.cfg, stop_distance=sc.near / 2, resume_margin=0.0)
             self.walking = True
-            forward, turn = self._steer(gap, gap_bearing, body_points, approach, goal=f"人の{where}横")
+            forward, turn = self._steer(gap, gap_bearing, approach, goal=f"人の{where}横")
             return self._keep_off_person((forward, 0.0, turn), distance, bearing), gap
 
-        self.side = 0
         speed = self.person.speed_along(facing)
         wx = speed * math.cos(facing) + sc.gain * ex
         wy = speed * math.sin(facing) + sc.gain * ey
@@ -700,24 +644,8 @@ class WalkToUwb:
                             if turn else
                             f"人の{where}横で、人の方を向いて待っています（リモコンまで {distance:.1f} m）")
             return (0.0, 0.0, turn), None
-        if self.use_pc_lidar:
-            if self.link.reading(time.time()).front_blocked:
-                forward = 0.0
-            if (forward or lateral) and free_length(points, math.atan2(lateral, forward)) < sc.lateral_free:
-                self.message = f"並んで歩く向きに障害物があるため止まっています（リモコンまで {distance:.1f} m）"
-                return (0.0, 0.0, turn), None
         self.message = f"人の{where}横を歩いています（リモコンまで {distance:.1f} m）"
         return self._keep_off_person((forward, lateral, turn), distance, bearing), None
-
-    def _with_person(self, points, distance, bearing):
-        """機体座標の障害物の点に、人のまわりの輪を足す（回り込むとき人にぶつからないように）。"""
-        if points is None:
-            return None
-        r = self.side_cfg.person_radius
-        angles = np.linspace(0, 2 * math.pi, 16, endpoint=False)
-        ring = np.column_stack([distance * math.cos(bearing) + r * np.cos(angles),
-                                distance * math.sin(bearing) + r * np.sin(angles)])
-        return np.vstack([points, ring]) if len(points) else ring
 
     def _keep_off_person(self, velocity, distance, bearing):
         """人に min_person より近いときは、人へ近づく向きの動きを除く。"""
@@ -1039,7 +967,8 @@ def main():
         transcriber = Transcriber((os.environ.get("WHISPER_MODEL") or "").strip() or "small")
         # 最初の「止まって」が遅れないよう、裏でモデルを読み込んでおく。
         threading.Thread(target=_preload, args=(transcriber,), name="go2-follow-stt", daemon=True).start()
-        link = RosLink(perception, obstacle_authority="pc" if simulating else "go2")
+        link = RosLink(perception, obstacle_authority="pc" if simulating else "go2",
+                       subscribe_lidar=False)
     except (ValueError, RuntimeError) as exc:
         raise SystemExit(str(exc)) from None
     stop_times = 0
@@ -1047,7 +976,8 @@ def main():
         link.wait_ready(wait_s)
         link.prepare_onboard_avoidance()
         stop_times = 3
-        with (closing(FollowPositions(simulate_uwb=simulating, perception=perception)) as positions,
+        map_perception = perception_config(ignore_left_front_reflection=not simulating)
+        with (closing(FollowPositions(simulate_uwb=simulating, perception=map_perception)) as positions,
               closing(SpinningLink(link)) as spinning):
             with (closing(WalkToUwb(spinning, positions, side=side)) as track,
                   closing(SimCamera(positions.node) if simulating else VideoHubCamera()) as camera):

@@ -16,7 +16,6 @@ async function loadConfig() {
     const config = await (await fetch("/api/config")).json();
     document.getElementById("follow-mode").textContent = config.sim ? "シミュレーション" : "実機";
     simulating = config.sim;
-    document.getElementById("obstacle-label").textContent = simulating ? "LiDAR" : "LiDAR（参考）";
     document.getElementById("sim-hint").hidden = !simulating;
     map.classList.toggle("sim-drag", simulating);
     if (config.camera) startCamera(config.sim);
@@ -304,22 +303,30 @@ const degrees = (radians) => Math.round(radians * 180 / Math.PI);
 // 最後に描いた地図の座標変換（シミュレーションでクリック位置をオドメトリ座標に直す）
 let view = null;
 
-function drawPositions(go2, target, simTag = null, obstacles = null, heading = null, goal = null) {
-  const w = map.clientWidth, h = map.clientHeight;
-  if (!w || !h) return;
+function prepareCanvas(canvas) {
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if (!w || !h) return null;
   const ratio = window.devicePixelRatio || 1;
   const width = Math.round(w * ratio), height = Math.round(h * ratio);
-  if (map.width !== width || map.height !== height) {
-    map.width = width;
-    map.height = height;
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
   }
-  const ctx = map.getContext("2d");
-  const css = getComputedStyle(map);
+  const ctx = canvas.getContext("2d");
+  const css = getComputedStyle(canvas);
   const color = (name) => css.getPropertyValue(name).trim();
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
   ctx.clearRect(0, 0, w, h);
   ctx.font = `12px ${color("--font")}`;
+  return { ctx, color, w, h };
+}
+
+function drawPositions(go2, target, simTag, heading, goal) {
+  const canvas = prepareCanvas(map);
+  if (!canvas) return;
+  const { ctx, color, w, h } = canvas;
   if (!go2) {
+    view = null;
     ctx.fillStyle = color("--muted");
     ctx.fillText("Go2 の位置を待っています", 16, 26);
     return;
@@ -349,20 +356,7 @@ function drawPositions(go2, target, simTag = null, obstacles = null, heading = n
   const origin = point(gx, gy);
   const tag = point(tx, ty);
 
-  // 点群の障害物：Go2 に近いほど目立つ色
-  if (obstacles?.points?.length) {
-    const near = color("--stop"), mid = color("--warn"), far = color("--edge");
-    const size = Math.max(3, Math.min(8, 0.1 * scale));
-    for (const [x, y] of obstacles.points) {
-      const [px, py] = point(x, y);
-      if (px < -size || py < -size || px > w + size || py > h + size) continue;
-      const d = Math.hypot(x - gx, y - gy);
-      ctx.fillStyle = d < 0.9 ? near : d < 1.5 ? mid : far;
-      ctx.fillRect(px - size / 2, py - size / 2, size, size);
-    }
-  }
-
-  // 追尾中に進もうとしている向き（障害物をよけるときはリモコンの方向からそれる）
+  // 追尾中に進もうとしている向き
   if (heading != null) {
     const len = Math.max(36, scale);
     const [ox, oy] = origin;
@@ -451,36 +445,91 @@ function drawPositions(go2, target, simTag = null, obstacles = null, heading = n
   ctx.fillText(`${ruler} m`, 16, h - 22);
 }
 
-const obstacleRow = document.getElementById("obstacle-row");
-const obstacleInfo = document.getElementById("obstacle-info");
+const lidarMap = document.getElementById("lidar-map");
+const lidarRange = document.getElementById("lidar-range");
+const lidarStatus = document.getElementById("lidar-status");
+const lidarCount = document.getElementById("lidar-count");
+const lidarNearest = document.getElementById("lidar-nearest");
+const lidarClearance = document.getElementById("lidar-clearance");
+let latestObstacles = null;
 const direction = (radians) => {
   const angle = degrees(radians);
   return Math.abs(angle) <= 10 ? "正面" : `${angle > 0 ? "左" : "右"} ${Math.abs(angle)}°`;
 };
 
-function renderObstacles(data, disconnected) {
-  const shown = !disconnected && "obstacles" in data;
-  obstacleRow.hidden = !shown;
-  document.getElementById("cloud-hint").hidden = !shown;
-  if (!shown) return;
-  const o = data.obstacles;
-  obstacleInfo.style.color = "";
-  if (!o) {
-    obstacleInfo.textContent = "点群なし";
-    obstacleInfo.style.color = "var(--warn)";
-    return;
+function drawLidar(obstacles) {
+  const canvas = prepareCanvas(lidarMap);
+  if (!canvas) return;
+  const { ctx, color, w, h } = canvas;
+  const range = Number(lidarRange.value);
+  const radius = Math.max(1, Math.min(w - 56, h - 52) / 2);
+  const cx = w / 2, cy = h / 2;
+  const scale = radius / range;
+  const ringStep = range / 2;
+
+  ctx.strokeStyle = color("--line-strong");
+  ctx.beginPath();
+  ctx.moveTo(cx - radius, cy);
+  ctx.lineTo(cx + radius, cy);
+  ctx.moveTo(cx, cy - radius);
+  ctx.lineTo(cx, cy + radius);
+  ctx.stroke();
+  ctx.setLineDash([3, 4]);
+  for (const meters of [ringStep, range]) {
+    ctx.beginPath();
+    ctx.arc(cx, cy, meters * scale, 0, 2 * Math.PI);
+    ctx.stroke();
   }
-  const free = o.front_free;
-  const front = free == null ? "前 空き" : `前 ${free.toFixed(1)} m`;
-  const nearest = o.nearest == null ? "" : ` ・ 最寄り ${o.nearest.toFixed(1)} m ${direction(o.nearest_bearing)}`;
-  obstacleInfo.textContent = `${front}${nearest}`;
-  if (free != null && free < 0.3) obstacleInfo.style.color = "var(--stop-text)";
-  else if (free != null && free < 1.0) obstacleInfo.style.color = "var(--warn)";
+  ctx.setLineDash([]);
+
+  let count = 0;
+  const near = color("--stop"), far = color("--accent-text");
+  for (const [forward, left] of obstacles?.points ?? []) {
+    const distance = Math.hypot(forward, left);
+    if (distance > range) continue;
+    ctx.fillStyle = distance < 0.9 ? near : far;
+    ctx.fillRect(cx - left * scale - 1.5, cy - forward * scale - 1.5, 3, 3);
+    count++;
+  }
+  lidarCount.textContent = obstacles ? count.toLocaleString("ja-JP") : "—";
+
+  ctx.fillStyle = color("--muted");
+  ctx.textAlign = "center";
+  ctx.fillText("前", cx, cy - radius - 9);
+  ctx.fillText("後", cx, cy + radius + 18);
+  ctx.fillText("左", cx - radius - 14, cy + 4);
+  ctx.fillText("右", cx + radius + 14, cy + 4);
+  ctx.fillText(`${ringStep} m`, cx + ringStep * scale / Math.SQRT2, cy - ringStep * scale / Math.SQRT2 - 6);
+  ctx.fillStyle = color("--robot");
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - 10);
+  ctx.lineTo(cx - 7, cy + 7);
+  ctx.lineTo(cx + 7, cy + 7);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillText("Go2", cx, cy + 21);
+  ctx.textAlign = "start";
 }
+
+function renderLidar(obstacles, disconnected) {
+  latestObstacles = disconnected ? null : obstacles;
+  const cloud = latestObstacles;
+  const status = disconnected ? "通信断" : cloud
+    ? (cloud.points.length ? "障害物点群を受信中" : "受信中・障害物点なし")
+    : "点群を受信していません";
+  if (lidarStatus.textContent !== status) lidarStatus.textContent = status;
+  lidarNearest.textContent = cloud?.nearest == null ? "—"
+    : `${cloud.nearest.toFixed(2)} m ${direction(cloud.nearest_bearing)}`;
+  lidarClearance.textContent = !cloud ? "—" : cloud.front_free == null
+    ? "検知点なし" : `${cloud.front_free.toFixed(2)} m`;
+  drawLidar(cloud);
+}
+
+lidarRange.addEventListener("change", () => drawLidar(latestObstacles));
 
 function renderPositions(data, disconnected = false) {
   const { go2 = null, uwb = null, sim_tag: simTag = null, obstacles = null, heading = null, goal = null } = data;
-  renderObstacles(data, disconnected);
+  renderLidar(obstacles, disconnected);
   const target = uwb?.position ?? null;
   go2Position.textContent = go2 ? `${xy(go2)} m ・ ${degrees(go2[2])}°` : "未受信";
   uwbPosition.textContent = target ? `${xy(target)} m` : "—";
@@ -489,7 +538,7 @@ function renderPositions(data, disconnected = false) {
     : uwb?.distance != null
       ? `${uwb.distance.toFixed(1)} m ${Math.abs(angle) <= 5 ? "正面" : `${angle > 0 ? "左" : "右"} ${Math.abs(angle)}°`}`
     : uwb?.error ? `エラー ${uwb.error}` : "測位なし";
-  drawPositions(go2, target, simTag, obstacles, heading, goal);
+  drawPositions(go2, target, simTag, heading, goal);
 }
 
 // シミュレーション：地図のクリック・ドラッグでにせ UWB リモコンを動かす（送るのは 10 Hz まで）

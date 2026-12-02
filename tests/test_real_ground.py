@@ -3,6 +3,8 @@ import numpy as np
 from go2_nl_control.perception import ObstacleMonitor, PerceptionConfig, remove_ground
 from go2_nl_control.supervisor import BLOCKED, CLEAR
 from voice_ltl.perception_config import perception_config
+from voice_ltl.sensor_check import config_from_args
+from voice_ltl.sensing import Sensing
 
 
 def floor():
@@ -41,3 +43,19 @@ def test_simulation_keeps_its_config_and_real_uses_separate_mount():
     assert perception_config({}) == PerceptionConfig()
     cfg = perception_config({"GO2_LIDAR_PROFILE": "go2"})
     assert cfg.remove_ground and cfg.lidar_pitch == 2.8782
+
+
+def test_diagnostic_reflection_filter_keeps_other_front_and_rear_points(monkeypatch):
+    monkeypatch.delenv("GO2_LIDAR_PROFILE", raising=False)
+    mount = ["--lidar-x", "0", "--lidar-z", "0"]
+    reflection = np.tile([.31, .27, -.19], (8, 1))
+    assert Sensing(config_from_args(mount)).update(reflection, 0).front == BLOCKED
+
+    cfg = config_from_args([*mount, "--ignore-left-front-reflection"])
+    sensing = Sensing(cfg)
+    reading = sensing.update(np.vstack([reflection, reflection * [-1, -1, 1]]), 0)
+    assert reading.front == CLEAR
+    assert reading.back == BLOCKED
+    for point in ([.31, 0, -.19], [.40, .27, -.19], [.31, .27, 0]):
+        obstacle = np.tile(point, (8, 1))
+        assert sensing.update(np.vstack([reflection, obstacle]), .1).front == BLOCKED

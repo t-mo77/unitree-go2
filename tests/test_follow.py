@@ -10,7 +10,6 @@ from fastapi.testclient import TestClient
 from go2_nl_control.actions import (BALANCE_STAND, LYING, RISE_SIT, SIT, SITTING, STAND_DOWN, STAND_UP,
                                    STANDING)
 from go2_nl_control.executor import STOP
-from go2_nl_control.supervisor import CLEAR
 from voice_ltl import follow
 
 PAGE = "http://localhost:8810"
@@ -69,22 +68,20 @@ def test_positions_are_available_before_start_and_expire(monkeypatch):
 def test_walk_velocity_turns_first_walks_then_stops_with_hysteresis():
     cfg = follow.WalkConfig()
     # 横にいる：その場で回るだけ（左が正）
-    forward, turn, walking = follow.walk_velocity(3.0, math.radians(90), False, False, cfg)
+    forward, turn, walking = follow.walk_velocity(3.0, math.radians(90), False, cfg)
     assert forward == 0 and turn == pytest.approx(cfg.max_turn) and walking
     # 正面の遠く：最高速で前進
-    forward, turn, walking = follow.walk_velocity(3.0, 0.0, False, False, cfg)
+    forward, turn, walking = follow.walk_velocity(3.0, 0.0, False, cfg)
     assert forward == pytest.approx(cfg.max_speed) and turn == 0 and walking
-    # 前に障害物：前進しない
-    assert follow.walk_velocity(3.0, 0.0, True, True, cfg)[0] == 0
     # 近づくほど遅く、止まる距離で止まる
-    slow = follow.walk_velocity(1.2, 0.0, False, True, cfg)[0]
+    slow = follow.walk_velocity(1.2, 0.0, True, cfg)[0]
     assert 0 < slow < cfg.max_speed
-    assert follow.walk_velocity(0.9, 0.0, False, True, cfg)[:3] == (0.0, 0.0, False)
+    assert follow.walk_velocity(0.9, 0.0, True, cfg) == (0.0, 0.0, False)
     # 止まった後は、行き違いの幅を越えるまで歩き出さない
-    assert follow.walk_velocity(1.2, 0.0, False, False, cfg)[2] is False
-    assert follow.walk_velocity(1.4, 0.0, False, False, cfg)[2] is True
+    assert follow.walk_velocity(1.2, 0.0, False, cfg)[2] is False
+    assert follow.walk_velocity(1.4, 0.0, False, cfg)[2] is True
     # 到着後は方位がずれても旋回しない
-    assert follow.walk_velocity(0.8, math.radians(-40), False, False, cfg) == (0.0, 0.0, False)
+    assert follow.walk_velocity(0.8, math.radians(-40), False, cfg) == (0.0, 0.0, False)
 
 
 def test_ramp_limits_speeding_up_only():
@@ -98,14 +95,11 @@ def test_ramp_limits_speeding_up_only():
 def walker():
     link = Mock()
     link.obstacle_authority = "pc"
-    link.reading.return_value = SimpleNamespace(front=CLEAR, front_blocked=False)
     link.posture.return_value = STANDING
     link.pose.return_value = (0.0, 0.0, 0.0)
     positions = Mock()
     positions.measurement.return_value = (3.0, 0.0)
-    positions.obstacles.return_value = np.empty((0, 2))
-    # 既存のテストは後ろからついていく動き。横に並ぶ動きは beside_walker で確かめる。
-    return follow.WalkToUwb(link, positions, side=follow.SideConfig(side=0))
+    return follow.WalkToUwb(link, positions, side=follow.side_config({"FOLLOW_SIDE": "behind"}))
 
 
 def test_walker_sends_ramped_moves_and_stops_when_uwb_is_lost(walker):
@@ -117,7 +111,7 @@ def test_walker_sends_ramped_moves_and_stops_when_uwb_is_lost(walker):
     walker._tick(0.1)
     move = walker.link.send.call_args.args[0]
     assert move.api_id == follow.MOVE and move.parameter == {"x": 0.06, "y": 0.0, "z": 0.0}
-    assert "歩いています" in walker.status(owner)
+    assert "追尾指令" in walker.status(owner)
     walker.positions.measurement.return_value = None
     walker._tick(0.1)
     assert walker.link.send.call_args.args[0] == STOP
@@ -130,25 +124,23 @@ def test_walker_sends_ramped_moves_and_stops_when_uwb_is_lost(walker):
     assert walker.status(owner) is None
 
 
-def test_walker_requires_fresh_lidar_to_start_and_keep_moving(walker):
+def test_walker_follows_uwb_with_missing_or_blocked_lidar(walker):
     owner = threading.Event()
     walker.positions.obstacles.return_value = None
-    with pytest.raises(RuntimeError, match="LiDAR"):
-        walker.start(owner)
-    walker.link.send.assert_not_called()
-
-    walker.positions.obstacles.return_value = np.empty((0, 2))
     walker.start(owner)
     walker.halt.set()
     walker.thread.join()
     walker.halt.clear()
     walker._tick(0.1)
-    assert walker.link.send.call_args.args[0].api_id == follow.MOVE
+    move = walker.link.send.call_args.args[0]
+    assert move.api_id == follow.MOVE and move.parameter["x"] > 0
 
-    walker.positions.obstacles.return_value = None
+    walker.positions.obstacles.return_value = np.array([(0.6, y) for y in np.arange(-3, 3, 0.05)])
     walker._tick(0.1)
-    assert walker.link.send.call_args.args[0] == STOP
-    assert "LiDAR" in walker.status(owner)
+    move = walker.link.send.call_args.args[0]
+    assert move.api_id == follow.MOVE and move.parameter["x"] > 0 and move.parameter["z"] == 0
+    walker.positions.obstacles.assert_not_called()
+    walker.link.reading.assert_not_called()
     assert walker.stop(owner)
 
 
@@ -156,7 +148,6 @@ def test_onboard_follow_leaves_obstacle_decisions_to_go2_and_stops_on_uwb_loss(w
     link, positions = walker.link, walker.positions
     link.obstacle_authority = "go2"
     positions.obstacles.return_value = None
-    link.reading.return_value = SimpleNamespace(front=follow.SENSOR_LOST, front_blocked=True)
     track = follow.WalkToUwb(link, positions)
     owner = threading.Event()
     track.start(owner)
@@ -184,10 +175,12 @@ def test_real_follow_refuses_to_start_when_onboard_avoidance_is_unavailable(monk
     run = Mock()
     monkeypatch.setattr(follow, "RosLink", ros_link)
     monkeypatch.setattr(follow.uvicorn, "run", run)
+    monkeypatch.setattr(follow, "_preload", Mock())
 
     with pytest.raises(SystemExit, match="障害物回避が無効"):
         follow.main()
     assert ros_link.call_args.kwargs["obstacle_authority"] == "go2"
+    assert ros_link.call_args.kwargs["subscribe_lidar"] is False
     link.prepare_onboard_avoidance.assert_called_once()
     link.close.assert_called_once_with(stop_times=0)
     run.assert_not_called()
@@ -256,8 +249,6 @@ def test_fails_when_rotating_without_progress(walker):
 
 def test_rotating_in_place_stops_only_after_one_and_a_half_turns(walker):
     walker.positions.measurement.return_value = (3.0, math.pi / 2)
-    walker.positions.obstacles.return_value = np.array([(0.6, y) for y in np.arange(-3, 3, 0.05)])
-    walker.link.reading.return_value = SimpleNamespace(front=CLEAR, front_blocked=True)
     turned = 0.0
     with pytest.raises(RuntimeError, match="1.5 周"):
         for _ in range(1000):
@@ -286,7 +277,8 @@ def test_person_tracker_learns_the_walking_direction():
 
 
 def test_side_config_from_env():
-    assert follow.side_config({}).auto and follow.side_config({}).side != 0
+    assert follow.side_config({}) == follow.SideConfig()
+    assert follow.side_config({"FOLLOW_SIDE": " "}) == follow.SideConfig()
     assert not follow.side_config({"FOLLOW_SIDE": "left"}).auto
     assert follow.side_config({"FOLLOW_SIDE": "right"}).side == -1
     assert follow.side_config({"FOLLOW_SIDE": "behind"}).side == 0
@@ -306,7 +298,6 @@ def _simulate(walker, monkeypatch, person_at, robot, seconds, on_tick=None):
                                                        sleep=lambda s: None))
     state = list(robot)
     walker.link.pose.side_effect = lambda: tuple(state)
-    walker.link.reading.return_value = SimpleNamespace(front=CLEAR, front_blocked=False)
 
     def measure():
         px, py = person_at(clock.now - 100.0)
@@ -339,12 +330,14 @@ def test_walks_beside_a_person_walking_away(walker, monkeypatch, side):
     assert state[1] == pytest.approx(side * 1.0, abs=0.3)  # 選んだ側に 1 m 離れて
     assert abs(state[2]) < math.radians(15)               # 人と同じ向き
     assert closest > 0.6
+    commands = [call.args[0] for call in walker.link.send.call_args_list]
+    assert any(command.api_id == follow.MOVE and command.parameter["y"] * side > 0
+               for command in commands)
     assert ("左" if side > 0 else "右") + "横を歩いています" in walker.message
 
 
 def test_waits_beside_a_person_who_stopped(walker, monkeypatch):
-    walker.side_cfg = follow.SideConfig()
-    walker.person = follow.PersonTracker(walker.side_cfg)
+    walker = follow.WalkToUwb(walker.link, walker.positions, side=follow.side_config({}))
     state, _ = _simulate(walker, monkeypatch, lambda t: (2.0 + 0.3 * min(t, 10.0), 0.0), (0.0, 0.0, 0.0), 40.0)
     assert state[0] == pytest.approx(5.4, abs=0.4) and state[1] == pytest.approx(1.0, abs=0.3)
     assert walker.velocity == (0.0, 0.0, 0.0)
@@ -449,54 +442,36 @@ def test_spinning_link_keeps_receiving_and_reports_background_errors():
     spinning.spin_once()                       # 伝えた異常は消える
 
 
-def test_walker_detours_around_obstacles_and_stops_when_boxed_in(walker):
-    from tests.test_avoid import square
-    walker.positions.obstacles.return_value = square(1.5, 0.1)
-    walker.walking = True
-    forward, turn = walker._steer(3.0, 0.0, walker.positions.obstacles())
-    assert turn < 0 and walker.side == -1 and "右によけて" in walker.message
-    walker.avoid = follow.AvoidConfig(max_detour=math.radians(60))   # 三方を壁に囲まれた
-    walker.positions.obstacles.return_value = np.array(
-        [(0.6, y) for y in np.arange(-3, 3, 0.05)]
-        + [(x, side) for x in np.arange(-3, 0.6, 0.05) for side in (0.5, -0.5)])
-    assert walker._steer(3.0, 0.0, walker.positions.obstacles()) == (0.0, 0.0)
-    assert "道が見つかりません" in walker.message
-    walker.positions.obstacles.return_value = np.empty((0, 2))   # 点群から障害物が検出されなければまっすぐ
-    forward, turn = walker._steer(3.0, 0.0, walker.positions.obstacles())
-    assert forward > 0 and turn == 0 and walker.side == 0
-
-
-def test_obstacles_on_the_map_in_odometry_with_nearest_and_front_free(monkeypatch):
+def test_lidar_snapshot_in_robot_coordinates_with_nearest_and_front_free(monkeypatch):
     from tests.test_avoid import square
     clock = SimpleNamespace(now=5.0)
     monkeypatch.setattr(follow, "time", SimpleNamespace(monotonic=lambda: clock.now))
     positions = follow.FollowPositions.__new__(follow.FollowPositions)
-    positions.pose = (clock.now, (1.0, 2.0, math.pi / 2))   # 北を向いている
+    positions.pose = None   # 点群はオドメトリが途切れていても表示できる
     positions.uwb = None
     positions.perception = object()
-    positions.cloud = (clock.now, square(2.0, 0.0), positions._recent_pose(clock.now))
+    points = square(2.0, 0.0)
+    positions.cloud = (clock.now, points)
     obstacles = positions.snapshot()["obstacles"]
     assert obstacles["front_free"] == pytest.approx(2.0 - 0.225 - 0.35)
     assert obstacles["nearest"] == pytest.approx(1.775, abs=0.01)
     assert obstacles["nearest_bearing"] == pytest.approx(0, abs=0.03)
-    xs, ys = zip(*obstacles["points"])
-    # 機体の前 2 m の椅子は、オドメトリでは (1, 4) のまわり
-    assert min(ys) == pytest.approx(3.8, abs=0.06) and max(ys) == pytest.approx(4.2, abs=0.06)
-    assert min(xs) == pytest.approx(0.8, abs=0.06) and max(xs) == pytest.approx(1.2, abs=0.06)
+    np.testing.assert_allclose(obstacles["points"], points, atol=0.0051)
+    positions.cloud = (clock.now, np.empty((0, 2)))
+    assert positions.snapshot()["obstacles"] == {
+        "points": [], "nearest": None, "nearest_bearing": None, "front_free": None}
     clock.now += 1
     assert positions.snapshot()["obstacles"] is None
 
 
 def test_walker_reports_its_heading_for_the_map(walker):
-    from tests.test_avoid import square
     walker.link.pose.return_value = (0.0, 0.0, 1.0)
-    walker.positions.obstacles.return_value = square(1.5, 0.1)
     walker.walking = True
-    assert walker.plan() is None        # 追尾していなければ出さない
+    assert walker.plan() is None
     walker.owner = threading.Event()
-    walker._steer(3.0, 0.0, walker.positions.obstacles())
-    assert walker.plan() < 1.0          # 右へよける向き
-    walker._steer(0.5, 0.0, walker.positions.obstacles())             # 着いたら消える
+    walker._steer(3.0, 0.3)
+    assert walker.plan() == pytest.approx(1.3)
+    walker._steer(0.5, 0.0)
     assert walker.plan() is None
 
 

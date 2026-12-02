@@ -86,7 +86,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", nargs="?", default="fake",
                         choices=("fake", "robot", "follow", "follow-fake", "check", "sensors", "test"))
+    parser.add_argument("--ignore-left-front-reflection", action="store_true",
+                        help="左前の反射を除いて表示する（sensors のみ）")
     args = parser.parse_args()
+    if args.ignore_left_front_reflection and args.mode != "sensors":
+        parser.error("--ignore-left-front-reflection は sensors 専用です")
     processes = []
     try:
         env = environment(args.mode)
@@ -102,6 +106,8 @@ def main():
         elif args.mode in ("check", "sensors"):
             module = "robot_check" if args.mode == "check" else "sensor_check"
             command = [sys.executable, "-m", f"voice_ltl.{module}"]
+            if args.ignore_left_front_reflection:
+                command.append("--ignore-left-front-reflection")
         else:
             if args.mode == "fake":
                 processes.append(subprocess.Popen(

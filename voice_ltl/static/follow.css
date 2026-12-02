@@ -1,4 +1,4 @@
-/* UWB 追尾のページ：1 画面に収める。主役は地図とカメラ。色は style.css のトークンを使う。 */
+/* UWB 追尾のページ。色は style.css のトークンを使う。 */
 body.follow {
   height: 100dvh;
   margin: 0;
@@ -11,6 +11,7 @@ body.follow {
 /* ---------------- 上のバー ---------------- */
 .fbar {
   display: flex;
+  flex: 0 0 auto;
   align-items: center;
   gap: 12px;
   padding: 8px 16px;
@@ -96,7 +97,7 @@ body.follow {
 .fmic-sub:empty::before { content: "\00a0"; }
 @keyframes fpulse { 0% { box-shadow: 0 0 0 0 var(--stop-ring); } 100% { box-shadow: 0 0 0 10px transparent; } }
 
-/* ---------------- 地図とカメラ ---------------- */
+/* ---------------- 地図・LiDAR・カメラ ---------------- */
 .fmain {
   flex: 1 1 auto;
   min-height: 0;
@@ -108,6 +109,7 @@ body.follow {
 }
 .fpane {
   position: relative;
+  min-width: 0;
   min-height: 0;
   border-radius: var(--r-md);
   overflow: hidden;
@@ -115,6 +117,40 @@ body.follow {
 }
 .fpane[hidden] { display: none; }
 .fpane-map { background: var(--surface-3); }
+.fpane-lidar {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  background: var(--surface);
+}
+.flidar-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 14px;
+}
+.flidar-header h2 { margin: 0; font-size: 15px; font-weight: 600; }
+.flidar-header p { margin: 3px 0 0; color: var(--muted); font-size: 12px; }
+.flidar-header select {
+  padding: 5px 7px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+}
+.flidar-map { background: var(--surface-3); border-block: 1px solid var(--line); }
+.flidar-facts {
+  display: grid;
+  grid-template-columns: auto 1fr 1fr;
+  gap: 8px 14px;
+  margin: 0;
+  padding: 10px 14px;
+  font-size: 12px;
+}
+.flidar-facts dt { color: var(--muted); }
+.flidar-facts dd { margin: 2px 0 0; font-variant-numeric: tabular-nums; }
 .fpane-camera { background: #0B0B0C; display: grid; place-items: center; }
 .fmap { display: block; width: 100%; height: 100%; }
 .fmap.sim-drag { cursor: crosshair; touch-action: none; }
@@ -127,7 +163,6 @@ body.follow {
 .fkey { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
 .fkey-uwb { background: var(--accent); }
 .fkey-goal { background: var(--ok); }
-.fkey-obstacle { background: var(--warn); border-radius: 2px; }
 
 .ffacts { margin: 0; }
 .ffacts div {
@@ -146,7 +181,13 @@ body.follow {
 
 /* 縦長・狭い画面：上下に並べる。ボタンの文字は詰める */
 @media (max-width: 860px), (orientation: portrait) {
-  .fmain { grid-auto-flow: row; grid-template-columns: 1fr; grid-template-rows: repeat(auto-fit, minmax(0, 1fr)); }
+  .fmain {
+    grid-auto-flow: row;
+    grid-template-columns: 1fr;
+    grid-template-rows: none;
+    grid-auto-rows: minmax(300px, 40dvh);
+    overflow-y: auto;
+  }
 }
 @media (max-width: 640px) {
   .fbar { flex-wrap: wrap; padding: 8px 12px; gap: 8px; }
