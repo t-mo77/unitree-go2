@@ -1,0 +1,369 @@
+"""見守り：一人暮らしの高齢者が倒れていたら、家族に知らせる（設計書 docs/superpowers/specs/2026-12-02-fall-alert-design.md）。
+
+その場で見回し（撮る → AI に聞く → 左に 90° 回る、を 4 枚分）、倒れていそうな写真があれば
+しばらく待って撮り直し、まだ倒れていれば家族に連絡する（今はモック）。
+
+- 旋回は Session.submit_formula で、声の指示と同じ安全の仕組みを通す。声の指示が来ている・
+  文字起こし中のときは頼まず、見回しの途中で声の指示が入ったら見回しをやめる。
+  Session が止まったら（停止ボタン・「止まって」）見守りも止まる。
+- step() は 1 つのスレッド（watch_loop）からだけ呼ぶ。AI に聞いている数秒の間はロックを放し、
+  画面の snapshot を待たせない。
+"""
+import logging
+import math
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Mapping
+
+from voice_ltl.notify import Alert, MockNotifier, Notifier
+from voice_ltl.session import BUSY
+from voice_ltl.still_images import StillCamera, load_still_images, placeholder_images
+from voice_ltl.vision import FakeVision, Judge, Verdict, VisionError, make_vision
+
+log = logging.getLogger(__name__)
+
+TURN_FORMULA = "F turned_left"
+TURN_LABEL = "（見守り）左に回る"
+CONFIRM_LABEL = "確かめ"
+
+MSG_VOICE_FIRST = "声の指示を優先しました"
+MSG_NO_FRAME = "カメラから写真が来ません"
+MSG_TURN_FAILED = "旋回できませんでした"
+MSG_TURN_TIMEOUT = "旋回が終わりません"
+MSG_NOBODY_FALLEN = "見回しました：倒れている人は見つかりませんでした"
+MSG_CONFIRM_NO = "確かめたところ、倒れていませんでした"
+MSG_ALERTED = "転倒を確認し、メール通知のモックを記録しました"
+MSG_STOPPED = "見守りを止めました"
+MSG_MOVED_RESCAN = "確かめる前に声の指示で Go2 が動いたので、見回しからやり直します"
+MSG_FAKE_VISION_REFUSED = "Gazebo と実機では偽の AI は使えません（env.txt の WATCH_VISION=openrouter）"
+
+
+@dataclass(frozen=True)
+class WatchConfig:
+    interval_s: float = 60.0       # 見回しの間隔（見回しが終わってから数える）
+    confirm_s: float = 30.0        # 倒れていそうな写真から、確かめの撮り直しまで
+    suspect: float = 0.4           # 見回しの 1 枚で確かめに回る、倒れている見込みの下限
+    min_confidence: float = 0.6    # 確かめの 1 枚で連絡する、倒れている見込みの下限
+    shots: int = 4                 # 一周の枚数
+    settle_s: float = 0.5          # 旋回が終わってから、この秒数より後の写真だけ使う（ぶれ防止）
+    frame_timeout_s: float = 3.0
+    turn_timeout_s: float = 60.0
+
+
+def _env_number(env: Mapping[str, str], name: str, default: float, ok: Callable[[float], bool],
+                rule: str) -> float:
+    raw = (env.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not ok(value):
+        raise ValueError(f"{name} は{rule}にしてください（今: {raw!r}）")
+    return value
+
+
+def watch_config(env: Mapping[str, str]) -> WatchConfig:
+    """env.txt の WATCH_INTERVAL_S・WATCH_CONFIRM_S・WATCH_SUSPECT・WATCH_MIN_CONFIDENCE。空は既定。"""
+    d = WatchConfig()
+    seconds = lambda v: 0.0 < v < math.inf    # noqa: E731（nan も外れる）
+    ratio = lambda v: 0.0 <= v <= 1.0         # noqa: E731
+    return WatchConfig(
+        interval_s=_env_number(env, "WATCH_INTERVAL_S", d.interval_s, seconds, " 0 より大きい秒数"),
+        confirm_s=_env_number(env, "WATCH_CONFIRM_S", d.confirm_s, seconds, " 0 より大きい秒数"),
+        suspect=_env_number(env, "WATCH_SUSPECT", d.suspect, ratio, " 0〜1 の数"),
+        min_confidence=_env_number(env, "WATCH_MIN_CONFIDENCE", d.min_confidence, ratio, " 0〜1 の数"),
+    )
+
+
+@dataclass
+class _Shot:
+    id: int
+    label: str
+    at: float                 # time.time()
+    content_type: str
+    image: bytes
+    verdict: Verdict | None
+    error: str | None
+
+    def row(self) -> dict:
+        v = self.verdict
+        return {"id": self.id, "label": self.label, "at": self.at,
+                "person_visible": v.person_visible if v else None,
+                "fallen_likelihood": v.fallen_likelihood if v else None,
+                "description": v.description if v else None,
+                "error": self.error}
+
+
+class Watch:
+    """状態（snapshot の "state"）：off・waiting・scanning・confirming・alerted。
+    scanning と confirming の中の段階（_phase）：capture → judging → turn → turning。"""
+
+    def __init__(self, session, camera, judge: Judge, notifier: Notifier, config: WatchConfig,
+                 vision_label: str, refuse_start: str | None = None,
+                 wall: Callable[[], float] = time.time):
+        self.session = session
+        self.camera = camera
+        self.judge = judge
+        self.notifier = notifier
+        self.config = config
+        self.vision_label = vision_label
+        self.refuse_start = refuse_start
+        self.wall = wall
+        self._lock = threading.Lock()
+        self._state = "off"
+        self._phase: str | None = None
+        self._message = ""
+        self._stops_seen = session.stop_count()
+        # Session の generation：今の向きが決まったとき（見回しの始め・旋回の終わり）のもの。
+        # これが変わっていたら、止め・声の指示が間に入った（旋回は断られ、確かめはやり直す）
+        self._gen = 0
+        self._next_scan = 0.0
+        self._confirm_at = 0.0
+        self._turn_started = 0.0
+        self._oldest = 0.0             # 撮る段階で使える写真の、いちばん古い時刻
+        self._deadline = 0.0           # 撮る段階の締め切り
+        self._frame: tuple[str, bytes] | None = None   # AI に聞く写真（Content-Type, バイト列）
+        self._index = 0                # 一周の何枚目か（0 から）
+        self._shots: list[_Shot] = []  # 最後の見回しと確かめの写真
+        self._kept: dict[int, _Shot] = {}   # 連絡に使った写真（画面から引けるように残す）
+        self._alerts: list[dict] = []
+        self._next_id = 1
+
+    # ---------------- 画面から ----------------
+    def start(self, now: float) -> str | None:
+        """始める（最初の見回しはすぐ）。始められなければ、その理由の文を返す。"""
+        if self.refuse_start:
+            return self.refuse_start
+        with self._lock:
+            if self._state == "off":
+                self._stops_seen = self.session.stop_count()   # 止まっている間の止めは数えない
+                self._to_waiting(now, "", next_scan=now)
+        return None
+
+    def stop(self) -> None:
+        with self._lock:
+            self._to_off(MSG_STOPPED)
+
+    def scan_now(self, now: float) -> None:
+        with self._lock:
+            if self._state == "waiting":
+                self._next_scan = now
+
+    def acknowledge(self, now: float) -> None:
+        with self._lock:
+            if self._state == "alerted":
+                self._to_waiting(now, "")
+
+    def close(self) -> None:
+        self.stop()
+        try:
+            self.camera.close()
+        except Exception:
+            log.exception("closing the watch camera failed")
+
+    # ---------------- 進める ----------------
+    def step(self, now: float) -> None:
+        with self._lock:
+            if self._session_stopped():
+                return
+            self._advance(now)
+            if self._phase != "judging":
+                return
+            kind, data = self._frame
+        verdict, error = self._ask(data, kind)    # ロックの外（数秒かかることがある）
+        with self._lock:
+            # 返事を待つ間に Session が止まったら・画面で止められたら、答えは使わない
+            if not self._session_stopped() and self._phase == "judging":
+                self._judged(now, kind, data, verdict, error)
+
+    def _session_stopped(self) -> bool:
+        count = self.session.stop_count()
+        if count == self._stops_seen:
+            return False
+        self._stops_seen = count
+        if self._state != "off":
+            self._to_off(MSG_STOPPED)
+        return True
+
+    def _advance(self, now: float) -> None:
+        if self._phase == "capture":
+            self._capture(now)
+        elif self._phase == "turn":
+            self._turn(now)
+        elif self._phase == "turning":
+            self._check_turn(now)
+        elif self._state == "waiting":
+            if now >= self._next_scan and self.session.status() not in BUSY:
+                self._state = "scanning"
+                self._shots = []
+                self._index = 0
+                self._gen = self.session.generation()
+                self._begin_capture(now, settle=False)
+        elif self._state == "confirming":
+            if now < self._confirm_at or self.session.status() in BUSY:
+                return
+            if self.session.generation() != self._gen:
+                self._to_waiting(now, MSG_MOVED_RESCAN, next_scan=now)
+            else:
+                self._begin_capture(now, settle=False)
+
+    def _begin_capture(self, now: float, settle: bool) -> None:
+        cfg = self.config
+        self._phase = "capture"
+        self._oldest = now + (cfg.settle_s if settle else 0.0)
+        self._deadline = now + cfg.settle_s + cfg.frame_timeout_s
+        self._capture(now)
+
+    def _capture(self, now: float) -> None:
+        try:
+            frame = self.camera.latest()
+        except Exception:
+            log.exception("camera failed")
+            frame = None
+        if frame is not None and frame[0] >= self._oldest:
+            self._frame = (frame[1], frame[2])
+            self._phase = "judging"
+        elif now > self._deadline:
+            self._to_waiting(now, MSG_NO_FRAME)
+
+    def _ask(self, data: bytes, kind: str) -> tuple[Verdict | None, str | None]:
+        try:
+            return self.judge(data, kind), None
+        except VisionError as exc:
+            return None, str(exc)
+        except Exception as exc:   # 黙って「倒れていない」にしない
+            log.exception("vision failed")
+            return None, f"画像の判断でエラーが起きました（{type(exc).__name__}）"
+
+    def _judged(self, now: float, kind: str, data: bytes, verdict: Verdict | None,
+                error: str | None) -> None:
+        confirming = self._state == "confirming"
+        label = CONFIRM_LABEL if confirming else f"{self._index + 1}/{self.config.shots}"
+        shot = _Shot(self._next_id, label, self.wall(), kind, data, verdict, error)
+        self._next_id += 1
+        self._shots.append(shot)
+        if verdict is None:
+            self._to_waiting(now, error or MSG_NO_FRAME)
+        elif confirming:
+            if verdict.fallen_likelihood >= self.config.min_confidence:
+                self._alert(shot)
+            else:
+                self._to_waiting(now, MSG_CONFIRM_NO)
+        elif verdict.fallen_likelihood >= self.config.suspect:
+            self._state = "confirming"
+            self._phase = None
+            self._confirm_at = now + self.config.confirm_s
+            self._message = f"倒れているかもしれません。{self.config.confirm_s:g} 秒後に確かめます"
+        elif self._index + 1 >= self.config.shots:
+            self._to_waiting(now, MSG_NOBODY_FALLEN)
+        else:
+            self._phase = "turn"
+
+    def _turn(self, now: float) -> None:
+        gen = self.session.submit_formula(TURN_FORMULA, TURN_LABEL, expect_gen=self._gen)
+        if gen is None:
+            self._to_waiting(now, MSG_VOICE_FIRST)
+            return
+        self._gen = gen
+        self._turn_started = now
+        self._phase = "turning"
+
+    def _check_turn(self, now: float) -> None:
+        if self.session.generation() != self._gen:
+            self._to_waiting(now, MSG_VOICE_FIRST)
+            return
+        status = self.session.status()
+        if status == "done":
+            self._index += 1
+            self._begin_capture(now, settle=True)
+        elif status == "error":
+            self._to_waiting(now, MSG_TURN_FAILED)
+        elif now - self._turn_started > self.config.turn_timeout_s:
+            self._to_waiting(now, MSG_TURN_TIMEOUT)
+
+    def _alert(self, shot: _Shot) -> None:
+        v = shot.verdict
+        self._kept[shot.id] = shot
+        self._alerts.append({"at": shot.at, "description": v.description,
+                             "likelihood": v.fallen_likelihood, "shot_id": shot.id})
+        self._state = "alerted"
+        self._phase = None
+        self._message = MSG_ALERTED
+        try:
+            self.notifier.send(Alert(shot.at, v.description, v.fallen_likelihood, shot.image,
+                                     shot.content_type))
+        except Exception as exc:
+            log.exception("notify failed")
+            self._message = f"家族への連絡に失敗しました（{type(exc).__name__}）"
+
+    def _to_waiting(self, now: float, message: str, next_scan: float | None = None) -> None:
+        self._state = "waiting"
+        self._phase = None
+        self._message = message
+        self._next_scan = now + self.config.interval_s if next_scan is None else next_scan
+
+    def _to_off(self, message: str) -> None:
+        self._state = "off"
+        self._phase = None
+        self._message = message
+
+    # ---------------- 画面へ ----------------
+    def snapshot(self, now: float) -> dict:
+        with self._lock:
+            camera = None
+            if isinstance(self.camera, StillCamera):
+                camera = {"names": self.camera.names(), "current": self.camera.current()}
+            return {
+                "state": self._state,
+                "next_scan_in": max(0.0, self._next_scan - now) if self._state == "waiting" else None,
+                "message": self._message,
+                "vision": self.vision_label,
+                "shots": [s.row() for s in self._shots],
+                "alerts": [dict(a) for a in self._alerts],
+                "camera": camera,
+            }
+
+    def shot_image(self, shot_id: int) -> tuple[str, bytes] | None:
+        with self._lock:
+            shot = next((s for s in self._shots if s.id == shot_id), None) or self._kept.get(shot_id)
+            return (shot.content_type, shot.image) if shot is not None else None
+
+
+def make_watch(config: WatchConfig, env: Mapping[str, str], kind: str, node, session,
+               samples: Path) -> Watch:
+    """kind（fake・gazebo・robot）に合ったカメラ、WATCH_VISION の AI、連絡のモックで作る。
+    偽の Go2 のカメラは、描いた絵と samples フォルダの写真を写す。設定がおかしければ ValueError。"""
+    from voice_ltl.camera import SimCamera, VideoHubCamera   # ROS 2 が要る
+
+    if kind == "fake":
+        camera = StillCamera({**placeholder_images(), **load_still_images(samples)}, "fallen_person")
+        name_of = camera.current
+    else:
+        camera = SimCamera(node) if kind == "gazebo" else VideoHubCamera()
+        name_of = lambda: ""   # noqa: E731
+    try:
+        judge, label = make_vision(env, name_of)
+    except ValueError:
+        camera.close()
+        raise
+    # 偽の AI は写真の名前で答えるので、名前の無いカメラ（Gazebo・実機）では使えない
+    refuse = MSG_FAKE_VISION_REFUSED if isinstance(judge, FakeVision) and kind != "fake" else None
+    return Watch(session, camera, judge, MockNotifier(), config, label, refuse)
+
+
+def watch_loop(watch: Watch, stop: threading.Event, period: float = 0.2) -> None:
+    """stop が立つまで period ごとに watch.step。例外はログに出し、見守りを止めて続ける。"""
+    while not stop.is_set():
+        try:
+            watch.step(time.monotonic())
+        except Exception:
+            log.exception("watch step failed")
+            try:
+                watch.stop()
+            except Exception:
+                log.exception("watch stop failed")
+        stop.wait(period)

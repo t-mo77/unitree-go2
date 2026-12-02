@@ -10,6 +10,7 @@
 - [3. Gazebo で動かす](#3-gazebo-で動かす)
 - [4. 実機の Go2 で動かす（有線・Linux の PC）](#4-実機の-go2-で動かす有線linux-の-pc)
 - [5. テスト](#5-テスト)
+- [6. 見守り（倒れた人に気づいて家族に知らせる）](#6-見守り倒れた人に気づいて家族に知らせる)
 - [詳しい説明](#詳しい説明)
 
 ## Linux PCで直接動かす（Dockerなし）
@@ -210,6 +211,54 @@ docker compose -f compose.robot.yaml up                                         
 ```bash
 docker compose run --rm --no-deps app python3 -m pytest -q -m "not slow" tests nl_control/tests
 ```
+
+## 6. 見守り（倒れた人に気づいて家族に知らせる）
+
+Go2 がその場で左に回りながら前のカメラで写真を撮り、画像を読める AI に「床に倒れている人がいるか」を聞きます。倒れていそうなら 30 秒後に撮り直して確かめ、まだ倒れていれば画面とログに「ここで家族にメールを送ります（モック）」と出します。設計は [docs/superpowers/specs/2026-12-02-fall-alert-design.md](docs/superpowers/specs/2026-12-02-fall-alert-design.md)。
+
+偽の Go2 で試す（声の操作と同じサーバーで、画面は `/watch`）：
+
+```bash
+docker compose --profile fake up -d      # Windows（PowerShell）でも Mac・Linux でも同じ
+docker compose --profile fake down       # 全部止める
+```
+
+<http://localhost:8810/watch> を開き「見守りを始める」を押します。偽のカメラは「倒れている人」の絵から始まるので、約 30 秒後に連絡（モック）が 1 件出ます。画面の下で、写す絵を「立っている人」「誰もいない部屋」に替えられます。
+
+- 自分で撮った写真は `watch_samples/` に置くと、偽のカメラで選べます（git に入りません。**人が写った写真をリポジトリに入れないでください**）。偽の AI は画像の名前で答えます（`fallen` で始まると「倒れている」）。
+- 声の操作の「止める」・「止まって」で、見守りも止まります。声の指示を実行している間は、見守りは Go2 を動かしません。
+- Windows で clone するときは、改行を変えない設定にします（`git clone -c core.autocrlf=false <URL>`）。シェルスクリプトが CRLF になると、コンテナが起動しません。`cp` は PowerShell では `Copy-Item` です。
+
+本物の AI（OpenRouter）を使うときは、`env.txt` に書いてから起動し直します（項目の説明は `env.txt.example`）：
+
+```
+WATCH_VISION=openrouter
+OPENROUTER_API_KEY=（自分のキー）
+VISION_MODEL=                            # 空なら google/gemini-3-flash-preview
+```
+
+- **家の中の写真が OpenRouter（とその先の AI の会社）に送られます。** 写真はファイルには残しません。
+- 費用の目安：1 枚約 0.2 円。既定（見回し 1 回で 4 枚、60 秒おき）で 1 時間に約 35 円。間隔は `WATCH_INTERVAL_S` で変えられます。
+
+写真だけを AI に送って答えを一覧にする（指示文の確かめ用。1 枚ごとに課金）：
+
+```bash
+docker compose run --rm --no-deps app python3 -m voice_ltl.watch_check watch_samples/a.jpg watch_samples/b.png
+```
+
+実機の前カメラから取得した1枚を、Go2 を動かさずに OpenRouter に送って確かめる（Linux 直接実行）:
+
+```bash
+bash scripts/run_local.sh watch-photo
+```
+
+`OPENROUTER_API_KEY` は `env.txt` または `.env` で設定できます。写真はファイルに保存せず、判定を端末に表示します。
+
+実機（班の Linux PC）で確かめる。**まだ実機で試していません。** 安全の約束は [docs/real_robot.md](docs/real_robot.md) のとおりです（前方 1 m と周りを空ける、リモコンを持った人がそばにいる）。
+
+1. `env.txt` を本物の AI にします（Gazebo と実機では偽の AI は使えず、「見守りを始める」が断られます）。
+2. `docker compose -f compose.robot.yaml up`（Docker なしなら `bash scripts/run_local.sh robot`）で起動します。ログに「見守り: http://localhost:8810/watch」と出ます（「見守りは使えません」と出たら、見守りを作れていません）。始めたあとに「カメラから写真が来ません」と出たら、実機のカメラから写真が届いていません。
+3. <http://localhost:8810/watch> で「見守りを始める」を押し、最初の写真が出るか（実機のカメラ）、Go2 が左に 3 回回って 4 枚撮るかを見ます。
 
 ## 詳しい説明
 

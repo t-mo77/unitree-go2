@@ -13,3 +13,6 @@ out/
 
 # subagent-driven-development scratch
 .superpowers/
+
+# watch: the user's own photos for the fake camera (people in them: never commit)
+watch_samples/

@@ -20,6 +20,11 @@ def environment(mode, original=None):
     for key, value in dotenv_values(ROOT / "env.txt").items():
         if value is not None:
             env[key] = value
+    if mode == "watch-photo":
+        fallback = dotenv_values(ROOT / ".env")
+        for key in ("OPENROUTER_API_KEY", "VISION_MODEL"):
+            if not (env.get(key) or "").strip() and fallback.get(key):
+                env[key] = fallback[key]
     env["GO2_NATIVE"] = "1"
     # このPCのCUDA 13とWhisperのCUDA 12依存を混在させず、既定はCPUで動かす。
     env.setdefault("WHISPER_DEVICE", "cpu")
@@ -85,7 +90,8 @@ def stop(process):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", nargs="?", default="fake",
-                        choices=("fake", "robot", "follow", "follow-fake", "check", "sensors", "test"))
+                        choices=("fake", "robot", "follow", "follow-fake", "check", "sensors",
+                                 "watch-photo", "test"))
     parser.add_argument("--ignore-left-front-reflection", action="store_true",
                         help="左前の反射を除いて表示する（sensors のみ）")
     args = parser.parse_args()
@@ -108,6 +114,8 @@ def main():
             command = [sys.executable, "-m", f"voice_ltl.{module}"]
             if args.ignore_left_front_reflection:
                 command.append("--ignore-left-front-reflection")
+        elif args.mode == "watch-photo":
+            command = [sys.executable, "-m", "voice_ltl.watch_check", "--camera"]
         else:
             if args.mode == "fake":
                 processes.append(subprocess.Popen(
