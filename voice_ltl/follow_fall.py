@@ -20,7 +20,7 @@ from typing import Callable, Mapping
 
 from voice_ltl.env_numbers import env_number, positive_seconds, ratio
 from voice_ltl.notify import Alert, MockNotifier, Notifier
-from voice_ltl.reply_judge import ReplyVerdict, judge_reply, make_reply_judge
+from voice_ltl.reply_judge import ReplyVerdict, judge_reply, make_reply_judge, normalize
 from voice_ltl.still_images import StillCamera
 from voice_ltl.vision import FakeVision, Judge, Verdict, VisionError, make_vision
 
@@ -36,6 +36,17 @@ MSG_SILENT_NOT_FALLEN = "返事はありませんでしたが、倒れていな�
 MSG_FAKE_VISION_REFUSED = "Gazebo と実機では偽の AI は使えません（env.txt の WATCH_VISION=openrouter）"
 MSG_NO_GO2_SPEAKER = "Go2 のスピーカーが使えません。"
 REASON_NO_REPLY = "返事がありません"
+
+
+# Go2 やページが話した声を、追従のページのマイク（いつも聞いている）が拾うことがある。
+# それを返事にすると、問いかけの「大丈夫」で連絡が消えるので、問いかけ・知らせの言い回しを含む文は除く。
+_OWN_PHRASES = tuple(normalize(p) for p in ("聞こえたら", "返事をして", "ご家族に連絡"))
+_OWN_QUESTION = normalize("大丈夫ですか")
+
+
+def own_voice(text: str) -> bool:
+    t = normalize(text)
+    return any(p in t for p in _OWN_PHRASES) or t.endswith(_OWN_QUESTION)
 
 
 @dataclass(frozen=True)
@@ -153,6 +164,8 @@ class FallCheck:
             if self._state != "asking" or self.refuse:
                 return None
             round_ = self._round
+        if own_voice(text):
+            return ReplyVerdict("unclear", "Go2 の声を拾ったようです（返事として扱いません）", "echo")
         verdict = judge_reply(text, self.reply_judge)      # ロックの外（AI に聞くと 1〜2 秒）
         with self._lock:
             if self._state != "asking" or self._round != round_ or not self._following():
@@ -365,6 +378,16 @@ class FallCheck:
             return None
 
 
+def check_fall_settings(env: Mapping[str, str], kind: str) -> None:
+    """起動の最初に、倒れの確かめの設定を確かめる（おかしければ ValueError。ほかの設定と同じ扱い）。"""
+    if (env.get("FALL_CHECK") or "1").strip() == "0":
+        return
+    fall_config(env)
+    fall_voices(env, kind)
+    make_vision(env, lambda: "")
+    make_reply_judge(env)
+
+
 def _default_go2_speaker():
     from voice_ltl.go2_speaker import Go2Speaker, load_sounds
     return Go2Speaker(load_sounds())
@@ -394,6 +417,75 @@ def make_fall_check(env: Mapping[str, str], kind: str, track, camera,
     check = FallCheck(track, camera, judge, reply_judge, speakers, MockNotifier(), config, label, refuse)
     check.note = note
     return check
+
+
+_KIND_TEXT = {"ok": "大丈夫", "help": "助けが要る", "unclear": "はっきりしない"}
+
+
+def reply_message(verdict: ReplyVerdict | None) -> str:
+    """追従のページの声の操作に返す文（返事を待つ間に聞こえた声）。"""
+    if verdict is None:
+        return "返事を待つ時間は終わっていました"
+    return f"返事として聞きました（{_KIND_TEXT.get(verdict.kind, verdict.kind)}：{verdict.reason}）"
+
+
+FALL_WS_PERIOD = 0.5
+
+
+def add_fall_routes(app, check: FallCheck) -> None:
+    """追従のアプリに、倒れの確かめの API と WebSocket を足す（アプリの LocalOnly をそのまま通る）。"""
+    import asyncio
+
+    from fastapi import HTTPException, Response, WebSocket, WebSocketDisconnect
+    from pydantic import BaseModel
+    from starlette.concurrency import run_in_threadpool
+
+    class TextIn(BaseModel):
+        text: str
+
+    class NameIn(BaseModel):
+        name: str
+
+    @app.post("/api/fall/reply")
+    async def fall_reply(req: TextIn):
+        verdict = await run_in_threadpool(check.hear, req.text)
+        if verdict is None:
+            raise HTTPException(409, "いまは返事を待っていません")
+        return {"kind": verdict.kind, "reason": verdict.reason, "by": verdict.by,
+                "message": reply_message(verdict)}
+
+    @app.post("/api/fall/ack", status_code=204)
+    def fall_ack():
+        check.acknowledge(time.monotonic())
+        return Response(status_code=204)
+
+    @app.post("/api/fall/camera", status_code=204)
+    def fall_camera(req: NameIn):
+        if not isinstance(check.camera, StillCamera):
+            raise HTTPException(404, "偽のカメラではないので、絵は選べません")
+        try:
+            check.camera.select(req.name)
+        except KeyError:
+            raise HTTPException(400, f"その絵はありません：{req.name}") from None
+        return Response(status_code=204)
+
+    @app.get("/api/fall/shot/{shot_id}")
+    def fall_shot(shot_id: int):
+        found = check.shot_image(shot_id)
+        if found is None:
+            raise HTTPException(404, "この写真はもうありません")
+        kind, data = found
+        return Response(data, media_type=kind, headers={"Cache-Control": "no-store"})
+
+    @app.websocket("/ws/fall")
+    async def fall_ws(socket: WebSocket):
+        await socket.accept()
+        try:
+            while True:
+                await socket.send_json(await run_in_threadpool(check.snapshot, time.monotonic()))
+                await asyncio.sleep(FALL_WS_PERIOD)
+        except (WebSocketDisconnect, OSError):
+            pass
 
 
 def fall_loop(check: FallCheck, stop: threading.Event, period: float = 0.2) -> None:

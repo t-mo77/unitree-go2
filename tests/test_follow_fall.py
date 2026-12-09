@@ -320,3 +320,19 @@ def test_fake_reply_judge_end_to_end_with_still_camera():
     assert check.snapshot(t)["say"][-1]["text"] == TEXTS["are_you_ok"]
     assert check.hear("大丈夫です").kind == "ok"
     assert isinstance(check.reply_judge, FakeReplyJudge)
+
+
+@pytest.mark.parametrize("text", ["大丈夫ですか？聞こえたら、返事をしてください。", "聞こえたら返事をしてください",
+                                  "大丈夫ですか", "ご家族に連絡しました"])
+def test_own_voice_is_not_a_reply(text):
+    # Go2 やページが話した声を、追従のページのマイクが拾っても、返事として扱わない
+    rig = asking_rig(replies=[ReplyVerdict("ok", "x", "ai")])
+    verdict = rig.check.hear(text)
+    assert verdict.by == "echo" and verdict.kind == "unclear"
+    assert rig.reply.calls == [] and rig.state() == "asking" and rig.snap()["heard"] == []
+
+
+@pytest.mark.parametrize("text", ["大丈夫", "大丈夫です", "はい、大丈夫です"])
+def test_real_ok_replies_are_not_taken_for_own_voice(text):
+    rig = asking_rig(replies=[ReplyVerdict("ok", "大丈夫と言っている", "ai")])
+    assert rig.check.hear(text).kind == "ok" and rig.state() == "watching"
