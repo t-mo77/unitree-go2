@@ -270,6 +270,15 @@ def test_move_input_follows_controller_table():
     assert move_input(-1.0, -1.0, 0.0).ly == -1.0 and move_input(-1.0, -1.0, 0.0).lx == 1.0
 
 
+def test_gazebo_follow_can_send_above_the_normal_stick_range():
+    bridge = standing_core()
+    bridge.handle(MOVE, '{"x":0.8,"y":0.45,"z":0.8,"gazebo_follow":true}', 5.0)
+    first = bridge.step(5.0)
+    assert 1.0 < first.ly < 2.0  # 立ち上がりの加速は維持する。
+    sent = bridge.step(5.6)
+    assert (sent.ly, sent.lx, sent.rx) == pytest.approx((2.0, -1.5, -1.6))
+
+
 def test_stop_and_bad_move_parameters():
     b = standing_core()
     b.handle(MOVE, '{"x":NaN,"y":0,"z":0}', 5.0)

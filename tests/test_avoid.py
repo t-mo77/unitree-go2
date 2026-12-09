@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from go2_nl_control.perception import PerceptionConfig
-from voice_ltl.avoid import AvoidConfig, choose_heading, free_length, obstacle_points
+from voice_ltl.avoid import AvoidConfig, VIEW_Z_TOP, choose_heading, free_length, obstacle_points, view_points
 from voice_ltl.perception_config import perception_config
 
 
@@ -59,6 +59,19 @@ def test_obstacle_points_keep_obstacle_heights_and_drop_own_body():
                       [np.nan, 0, 0]])
     pts = obstacle_points(lidar, cfg)
     assert pts.shape == (1, 2) and pts[0] == pytest.approx([1.3, 0.0])
+
+
+def test_view_points_keep_height_above_the_obstacle_band_but_not_body_or_ground():
+    cfg = PerceptionConfig()   # 機体座標 = LiDAR 座標 + (0.28, 0, 0.10)
+    lidar = np.array([[1.0, 0.0, 0.0],      # 障害物の高さ（z 0.10）
+                      [1.0, 0.0, 0.6],      # 判定より上（z 0.70）：表示だけに出る
+                      [1.0, 0.0, VIEW_Z_TOP],  # 表示の上限より上
+                      [1.0, 0.0, -0.5],     # 地面より下
+                      [0.0, 0.0, 0.0],      # 自分の体
+                      [np.nan, 0, 0]])
+    np.testing.assert_allclose(view_points(lidar, cfg), [[1.3, 0.0, 0.1], [1.3, 0.0, 0.7]])
+    assert obstacle_points(lidar, cfg).shape == (1, 2)   # 判定に使う点は増えない
+    assert view_points(np.empty((0, 3)), cfg).shape == (0, 3)
 
 
 def test_follow_map_excludes_left_front_reflection_at_its_measured_height():

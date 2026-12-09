@@ -50,6 +50,16 @@ class FakeElement extends Listeners {
     this.dispatch("click");
   }
 
+  // 追尾・LiDAR の設定の欄（<details> の中の form）。開いたときだけ中身を作るので、ここでは空
+  closest(selector) {
+    this.parents ??= new Map();
+    if (!this.parents.has(selector)) this.parents.set(selector, new FakeElement(`${this.id} ${selector}`));
+    return this.parents.get(selector);
+  }
+
+  querySelectorAll() { return []; }
+  before() {}
+  append() {}
   setAttribute(name, value) { this.attributes[name] = String(value); }
   getAttribute(name) { return this.attributes[name] ?? null; }
   setPointerCapture() {}
@@ -120,7 +130,8 @@ function loadPage({ voice = true, voiceParts = true, answers = {} } = {}) {
   const stored = new Map();
   const page = new Listeners();
   Object.assign(page, {
-    document: { getElementById: element, hidden: false },
+    // createElement：シミュレーションの人の速さの欄に ▲▼ を足す（中身は見ない）
+    document: { getElementById: element, createElement: (tag) => new FakeElement(tag), hidden: false },
     location: { host: "localhost:8810" },
     navigator: {
       mediaDevices: {
