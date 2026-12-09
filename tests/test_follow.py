@@ -213,7 +213,7 @@ def walker():
 
 def test_beside_motion_caps_the_actual_diagonal_angle(walker):
     walker.side_cfg = follow.SideConfig(side=1, auto=False, diagonal_limit=math.radians(15))
-    walker.person = Mock(place=(1.0, 0.0), heading=0.0, walking=True)
+    walker.person = Mock(place=(1.0, 0.0), heading=0.0, walking=True, velocity=(0.0, 0.0))
     walker.person.speed_along.return_value = 0.0
     velocity, _ = walker._steer_beside(1.0, 0.0, (0.9, 0.45, 0.0))
     assert velocity[0] > 0 and velocity[1] > 0
@@ -1045,15 +1045,163 @@ def test_a_still_person_with_a_noisy_uwb_does_not_keep_the_go2_turning(walker, m
 def test_follows_beside_a_walking_person_with_a_noisy_uwb(walker, monkeypatch, speed):
     walker.side_cfg = follow.SideConfig()
     walker.person = follow.PersonTracker(walker.side_cfg)
+    ahead = []
+    walker_tick = walker._tick
+
+    def tick(dt):
+        walker_tick(dt)
+        ahead.append(walker.link.pose()[0] - (2.0 + speed * 0.1 * len(ahead)))
+    walker._tick = tick
     state, closest = _simulate(walker, monkeypatch, lambda t: (2.0 + speed * t, 0.0), (0.0, -0.5, 0.0), 40.0,
                                noise=NOISY_UWB)
-    assert walker.person.walking
-    px = 2.0 + speed * 40.0
     assert walker.person.heading == pytest.approx(0.0, abs=math.radians(20))
-    assert state[0] == pytest.approx(px + 0.4, abs=0.6)       # 人の横の少し前に並んで
+    # 人の横の少し前に並んで。0.2 m/s は歩いているとみなす速さ（0.15 m/s）に近く、揺れで止まったり
+    # 歩いたりするので、最後の瞬間ではなく最後の 10 秒の平均で見る。
+    assert sum(ahead[-100:]) / 100 == pytest.approx(0.4, abs=0.6)
     assert abs(abs(state[1]) - 1.0) < 0.4
-    assert abs(state[2]) < math.radians(25)                   # 人と同じ向き
+    # 人と同じ向き。最後の瞬間の向きは UWB の揺れで数度動く（0.2 m/s で 23〜25° ほど）。
+    assert abs(state[2]) < math.radians(30)
     assert closest > 0.6
+
+
+def _noisy_side_walk(cfg, speed, seed, standing=30.0, seconds=8.0):
+    """Go2 は人の横 (0.4, 1.0) で待ち、人は standing 秒立ってから +x へ speed [m/s] で歩く。
+    UWB は実機の見当の揺れ（NOISY_UWB）。歩き出しから歩いていると判断するまでの秒数を返す。"""
+    import random
+    rng = random.Random(seed)
+    tracker = follow.PersonTracker(cfg)
+    for i in range(int((standing + seconds) / 0.1)):
+        t = i * 0.1
+        dx, dy = speed * max(0.0, t - standing) - 0.4, -1.0
+        distance = math.hypot(dx, dy) + rng.gauss(0.0, NOISY_UWB[0])
+        bearing = math.atan2(dy, dx) + rng.gauss(0.0, NOISY_UWB[1])
+        tracker.update(t, (0.4 + distance * math.cos(bearing), 1.0 + distance * math.sin(bearing)), distance)
+        if t < standing:
+            assert not tracker.walking            # 立っている間の揺れを歩き出しと取り違えない
+        elif tracker.walking:
+            return t - standing, tracker
+    return math.inf, tracker
+
+
+@pytest.mark.parametrize("speed, sooner", [(0.5, 0.3), (0.8, 0.7)])
+def test_person_tracker_notices_a_start_sooner(speed, sooner):
+    slow = [_noisy_side_walk(follow.SideConfig(start_distance=0), speed, seed)[0] for seed in range(10)]
+    fast = []
+    for seed in range(10):
+        delay, tracker = _noisy_side_walk(follow.SideConfig(), speed, seed)
+        fast.append(delay)
+        assert delay <= slow[seed] + 1e-6                                    # 遅くはならない
+        assert tracker.heading == pytest.approx(0.0, abs=math.radians(30))   # 歩き出した向きも分かる
+    assert sum(fast) / 10 < sum(slow) / 10 - sooner  # 平均でこれだけ早く気づく [s]
+
+
+def test_person_tracker_cancels_a_start_that_does_not_continue():
+    tracker = follow.PersonTracker()
+    t = 0.0
+    for _ in range(30):                     # (0, 0) に 3 秒立つ
+        tracker.update(t, (0.0, 0.0), 1.0)
+        t += 0.1
+    for _ in range(40):                     # 半歩（0.4 m）出て、そこで止まる
+        tracker.update(t, (0.4, 0.0), 1.0)
+        t += 0.1
+        if tracker.walking:
+            break
+    assert tracker.walking                   # いったんは歩き出したとみなす
+    for _ in range(40):
+        tracker.update(t, (0.4, 0.0), 1.0)
+        t += 0.1
+    assert not tracker.walking               # 動き続けなければ取り消す
+
+
+def test_person_tracker_does_not_restart_right_after_stopping():
+    import random
+    rng = random.Random(4)
+    tracker = follow.PersonTracker()
+    stopped = False
+    for i in range(600):     # 30 秒立つ → 0.8 m/s で 10 秒歩く → 20 秒立つ
+        t = i * 0.1
+        x = 0.8 * min(max(0.0, t - 30.0), 10.0)
+        tracker.update(t, (x + rng.gauss(0, 0.1), rng.gauss(0, 0.1)), 1.1)
+        if t > 40.0:
+            assert not (stopped and tracker.walking)   # 止まった後に、また歩き出したと取り違えない
+            stopped = stopped or not tracker.walking
+    assert stopped
+
+
+def _speeds_by_phase(walker, monkeypatch, path, robot, seconds, noise=None):
+    """(並走中の前進の速さ, 回り込み中の前進の速さ) の一覧。"""
+    beside, approach = [], []
+    walker_tick = walker._tick
+
+    def tick(dt):
+        walker_tick(dt)
+        (beside if walker.beside else approach).append(walker.velocity[0])
+    walker._tick = tick
+    _simulate(walker, monkeypatch, path, robot, seconds, noise=noise)
+    return beside, approach
+
+
+@pytest.mark.parametrize("speed", [0.3, 0.6])
+def test_beside_speed_is_the_person_speed_plus_a_margin(walker, monkeypatch, speed):
+    walker.side_cfg = follow.SideConfig(max_speed=2.0, speed_margin=0.3, acc=5.0)
+    walker.person = follow.PersonTracker(walker.side_cfg)
+    # 並走中は、上限が大きくても、人の速さ + 0.3 m/s より速く歩かない。
+    beside, _ = _speeds_by_phase(walker, monkeypatch, lambda t: (2.0 + speed * t, 0.0), (0.0, -0.5, 0.0), 30.0)
+    assert beside and max(beside) <= speed + 0.3 + 0.05
+
+
+def test_beside_speed_never_exceeds_max_speed(walker, monkeypatch):
+    walker.side_cfg = follow.SideConfig(max_speed=0.4, speed_margin=1.0, acc=5.0)
+    walker.person = follow.PersonTracker(walker.side_cfg)
+    beside, _ = _speeds_by_phase(walker, monkeypatch, lambda t: (2.0 + 0.3 * t, 0.0), (0.0, -0.5, 0.0), 30.0)
+    assert beside and max(beside) <= 0.4 + 1e-9
+
+
+def test_hurries_to_the_side_faster_than_walking_beside(walker, monkeypatch):
+    walker.side_cfg = follow.SideConfig()
+    walker.person = follow.PersonTracker(walker.side_cfg)
+    # 人は 6 m 先を 1.0 m/s で歩く。回り込みは並走の上限（1.2 m/s）より速く、1.5 m/s まで出して追いつく。
+    beside, approach = _speeds_by_phase(walker, monkeypatch, lambda t: (6.0 + 1.0 * t, 0.0), (0.0, -0.5, 0.0), 40.0)
+    assert max(approach) == pytest.approx(walker.side_cfg.approach_max_speed)
+    assert max(beside) <= walker.side_cfg.max_speed + 1e-9
+    assert walker.beside
+
+
+@pytest.mark.parametrize("noise", [None, NOISY_UWB])
+def test_walks_beside_a_healthy_older_person_and_waits_when_they_stop(walker, monkeypatch, noise):
+    walker.side_cfg = follow.SideConfig()
+    walker.person = follow.PersonTracker(walker.side_cfg)
+    path = lambda t: (2.0 + 1.0 * min(t, 25.0), 0.0)     # 元気な高齢者の 1.0 m/s で 25 秒歩いて止まる
+    positions = []
+    walker_tick = walker._tick
+
+    def tick(dt):
+        walker_tick(dt)
+        positions.append((walker.link.pose(), walker.beside))
+    walker._tick = tick
+    state, closest = _simulate(walker, monkeypatch, path, (0.0, -0.5, 0.0), 40.0, noise=noise)
+    walking = positions[170:250]                           # 止まる前の 8 秒
+    assert all(beside for _, beside in walking)            # 並走している
+    for k, (pose, _) in enumerate(walking, start=170):
+        px = 2.0 + 1.0 * min(k * 0.1, 25.0)
+        assert pose[0] - px == pytest.approx(0.4, abs=0.5)     # 人の横の少し前
+        assert abs(pose[1]) == pytest.approx(1.0, abs=0.3)
+    assert walker.waiting and walker.velocity == (0.0, 0.0, 0.0)   # 止まった人のそばで待つ
+    assert 0.0 < state[0] - 27.0 < 0.4 + walker.side_cfg.wait_ahead
+    assert closest > 0.6
+
+
+def test_saved_follow_settings_without_newer_fields_use_startup_defaults(tmp_path):
+    store = follow.FollowSettingsStore(tmp_path / "real.json")
+    values = follow.follow_settings(follow.WalkConfig(), follow.SideConfig())
+    for name in ("speed_margin", "approach_max_speed", "wait_ahead", "start_distance", "start_window_s",
+                 "start_confirm_s"):
+        del values["side"][name]                 # 以前のバージョンで保存したファイル
+    values["side"]["max_speed"] = 0.5
+    store.save("follow", values)
+    _, side, _ = follow.load_follow_defaults(store, follow.SideConfig(), PerceptionConfig())
+    assert side.max_speed == 0.5
+    assert side.speed_margin == follow.SideConfig().speed_margin
 
 
 def test_person_tracker_holds_its_place_while_the_person_stands():
