@@ -334,6 +334,39 @@ test("a come recorded before the stop button does not start following, and the P
   assert.equal(sockets.length, 1);
 });
 
+test("a come said before the sit or lie-down button does not stand the Go2 up again", async () => {
+  for (const button of ["follow-sit", "follow-lie-down"]) {
+    let answer;
+    const page = loadPage({
+      answers: {
+        ...READY,
+        "/api/voice": () => new Promise((resolve) => { answer = resolve; }),
+        "/api/sit": () => reply({ message: "Go2 が座りました" }),
+        "/api/lie-down": () => reply({ message: "Go2 が伏せました" }),
+      },
+    });
+    const { element, requests, sockets } = page;
+    await settle();
+
+    hear(page, voiceSound(0.6));               // 「来て」と言っている間に、座る（伏せる）を押す
+    element(button).click();
+    await settle();
+    hear(page, silence(1));
+    await settle();
+    assert.equal(voicePosts(requests)[0].url, "/api/voice?after_stop=1", button);   // PC も立たせない
+    answer(reply({ ...COME, message: "この画面からの追尾は停止しています" }, 409));
+    await settle();
+    assert.equal(sockets.length, 0, button);
+
+    speak(page);                               // 座った（伏せた）あとに言った「来て」は始める
+    await settle();
+    assert.equal(voicePosts(requests)[1].url, "/api/voice", button);
+    answer(reply(COME));
+    await settle();
+    assert.equal(sockets.length, 1, button);
+  }
+});
+
 test("a come refused by the PC does not start following", async () => {
   const page = loadPage({
     answers: { ...READY, "/api/voice": () => reply({ ...COME, message: "追尾や立ち上がりが終わってから操作してください" }, 409) },

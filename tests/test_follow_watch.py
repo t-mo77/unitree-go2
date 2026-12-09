@@ -13,7 +13,7 @@ from unittest.mock import Mock
 import pytest
 from fastapi.testclient import TestClient
 
-from go2_nl_control.actions import BALANCE_STAND, LYING, MOVE, STAND_UP, STANDING, STOP_MOVE
+from go2_nl_control.actions import BALANCE_STAND, CLASSIC_WALK, LYING, MOVE, STAND_UP, STANDING, STOP_MOVE
 from go2_nl_control.supervisor import CLEAR, SENSOR_LOST
 from voice_ltl import follow
 from voice_ltl.notify import MockNotifier
@@ -151,6 +151,7 @@ class TurnLink:
         self.t = time.monotonic()
         self.sent = []
         self.fresh = True   # /sportmodestate が届いている
+        self.classic = True  # 立っているとき ClassicWalk か
 
     def _advance(self):
         now = time.monotonic()
@@ -167,7 +168,9 @@ class TurnLink:
         return self._posture
 
     def error_code(self):
-        return follow.CLASSIC if self._posture == STANDING else 0
+        if self._posture != STANDING:
+            return 0
+        return follow.CLASSIC if self.classic else 1013   # 1013：バランス立ち
 
     def pose(self):
         with self.lock:
@@ -189,6 +192,8 @@ class TurnLink:
                 self.z = 0.0
             elif command.api_id == BALANCE_STAND:
                 self._posture = STANDING
+            elif command.api_id == CLASSIC_WALK:
+                self.classic = command.parameter["data"]
 
 
 def turner(posture=STANDING):
@@ -242,6 +247,32 @@ def test_turn_left_stands_up_first_from_lying(monkeypatch):
     wait_turn(track)
     assert track.turn_result == "done"
     assert track.link.sent[:2] == [STAND_UP, BALANCE_STAND]
+
+
+def test_turn_from_lying_keeps_classic_walk_off_when_it_is_off(monkeypatch):
+    # 歩行モードで ClassicWalk を外していれば、見回しで立つときも ClassicWalk に入れない（「立つ」と同じ）
+    monkeypatch.setitem(follow.ACTIONS, "stand",
+                        SimpleNamespace(sequence=((STAND_UP, 0), (BALANCE_STAND, 0)) + follow.TO_CLASSIC))
+    track = turner(LYING)
+    track.classic_walk = False
+    assert track.turn_left(90.0) is True
+    wait_turn(track)
+    assert track.turn_result == "done"
+    assert track.link.sent[:2] == [STAND_UP, BALANCE_STAND] and CLASSIC_WALK not in track.link.sent
+
+
+def test_changing_the_walk_mode_takes_over_from_a_turn(monkeypatch):
+    monkeypatch.setattr(follow, "CLASSIC_WAIT_S", 0.01)
+    track = turner()
+    track.link.rate = 0.01
+    motion = follow.WatchMotion(track)
+    assert motion.turn_left(90.0, 0) == 1
+    time.sleep(0.2)
+    # 歩行モードの切り替えも人の操作：旋回を止めてから切り替え、見守りはすぐには回り直さない
+    assert track.set_walk_mode("normal") == "ClassicWalk を解除しました"
+    assert not track.turning and track.turn_result == "stopped"
+    assert motion.generation() == 2 and track.link.classic is False
+    assert motion.stop_count() == 0
 
 
 def test_turn_is_refused_while_following_or_after_another_move():

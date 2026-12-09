@@ -58,8 +58,10 @@ async function loadConfig() {
   }
 }
 
-async function changePosture(path, pending, failure, followAfter = false) {
+async function changePosture(path, pending, failure, { followAfter = false, settles = false } = {}) {
   if (postureOperation || stopping || currentSocket !== null) return;
+  // 座る・伏せる（settles）は止める操作と同じに数える：その前に言い始めた「来て」では立たせない
+  if (settles) startGate.stopped();
   const operation = { interrupted: false };
   postureOperation = operation;
   updateButtons();
@@ -79,10 +81,13 @@ async function changePosture(path, pending, failure, followAfter = false) {
 }
 
 // 追尾開始：伏せ・おすわりなら立たせてから、追尾を始める
-startButton.addEventListener("click", () => changePosture("/api/stand", "立ち上がっています…", "立ち上がりを確認できませんでした", true));
+startButton.addEventListener("click", () => changePosture("/api/stand", "立ち上がっています…", "立ち上がりを確認できませんでした",
+  { followAfter: true }));
 standButton.addEventListener("click", () => changePosture("/api/stand", "立ち上がっています…", "立ち上がりを確認できませんでした"));
-lieDownButton.addEventListener("click", () => changePosture("/api/lie-down", "伏せています…", "伏せたことを確認できませんでした"));
-sitButton.addEventListener("click", () => changePosture("/api/sit", "座っています…", "座ったことを確認できませんでした"));
+lieDownButton.addEventListener("click", () => changePosture("/api/lie-down", "伏せています…", "伏せたことを確認できませんでした",
+  { settles: true }));
+sitButton.addEventListener("click", () => changePosture("/api/sit", "座っています…", "座ったことを確認できませんでした",
+  { settles: true }));
 walkModeSelect.addEventListener("change", () => {
   const mode = walkModeSelect.value;
   walkModeSelect.value = "";

@@ -840,6 +840,9 @@ class WalkToUwb:
         with self.lock:
             if self.owner is not None or self.standing_up or self.stop_unconfirmed:
                 raise RuntimeError("追尾や姿勢変更が終わってから歩行モードを切り替えてください")
+            # 人の操作が先：見守りの旋回を止め、止まったかを見る前に数える（見守りがすぐ回り直さないように）
+            self._end_turn()
+            self.moves += 1
             check_robot(self.link)
             if not self.positions.stationary_after():
                 raise RuntimeError("Go2 が立って止まってから歩行モードを切り替えてください")
@@ -961,7 +964,7 @@ class WalkToUwb:
                 raise RuntimeError(STOP_UNCONFIRMED)
             check_robot_state(self.link)
             posture = self.link.posture()
-            stand = () if posture == STANDING else stand_steps(posture, self.link.error_code())
+            stand = () if posture == STANDING else stand_steps(posture, self.link.error_code(), self.classic_walk)
             self.halt.clear()
             self.moves += 1
             self.turning = True
