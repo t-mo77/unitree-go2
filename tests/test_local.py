@@ -48,3 +48,21 @@ def test_watch_photo_reads_openrouter_settings_from_dotenv(monkeypatch, tmp_path
     assert env["VISION_MODEL"] == "configured-model"
     assert env["SIM"] == "0"
     assert env["ROS_DOMAIN_ID"] == "0"
+
+
+def test_say_check_runs_the_speaker_tool_on_the_robot(monkeypatch):
+    started = []
+
+    class FakeProcess:
+        def __init__(self, command, **kw):
+            started.append(command)
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(local.sys, "argv", ["local", "say-check"])
+    monkeypatch.setattr(local, "environment", lambda mode: {"mode": mode})
+    monkeypatch.setattr(local.subprocess, "Popen", FakeProcess)
+    monkeypatch.setattr(local, "stop", lambda process: None)
+    assert local.main() == 0
+    assert started == [[local.sys.executable, "-m", "voice_ltl.say_check"]]

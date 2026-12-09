@@ -91,7 +91,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", nargs="?", default="fake",
                         choices=("fake", "robot", "follow", "follow-fake", "check", "sensors",
-                                 "watch-photo", "test"))
+                                 "watch-photo", "say-check", "test"))
     parser.add_argument("--ignore-left-front-reflection", action="store_true",
                         help="左前の反射を除いて表示する（sensors のみ）")
     args = parser.parse_args()
@@ -116,6 +116,8 @@ def main():
                 command.append("--ignore-left-front-reflection")
         elif args.mode == "watch-photo":
             command = [sys.executable, "-m", "voice_ltl.watch_check", "--camera"]
+        elif args.mode == "say-check":   # Go2 のスピーカーから「大丈夫ですか？」が鳴るか
+            command = [sys.executable, "-m", "voice_ltl.say_check"]
         else:
             if args.mode == "fake":
                 processes.append(subprocess.Popen(
