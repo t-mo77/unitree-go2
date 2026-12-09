@@ -1,6 +1,8 @@
 // 追尾のページ（voice_ltl/static/follow.js）を、にせの DOM の上で node の vm で動かすテスト。
 // ホストの node で回す：node --test tests/js/
 // 声は足すもの：follow_voice.js（window.FollowVoice）が読めなくても、追尾のボタンが動くことを確かめる。
+// 声の答えとボタンのつなぎ（「来て」で追尾を始める・止めたあとの「来て」では始めない）と、
+// 音声認識のモデルの様子をマイクの欄に出し続けることも確かめる。
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -35,10 +37,10 @@ class FakeElement extends Listeners {
     super();
     this.id = id;
     this.textContent = "";
-    this.hidden = false;
+    this.hidden = id === "talk";   // follow.html で隠してあるもの
     this.disabled = false;
     this.dataset = {};
-    this.style = {};
+    this.attributes = {};
     this.classList = { toggle() {}, add() {}, remove() {} };
     this.clientWidth = 0;   // 地図は描かない
     this.clientHeight = 0;
@@ -48,6 +50,8 @@ class FakeElement extends Listeners {
     this.dispatch("click");
   }
 
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  getAttribute(name) { return this.attributes[name] ?? null; }
   setPointerCapture() {}
   getBoundingClientRect() { return { left: 0, top: 0 }; }
   getContext() { return null; }
@@ -78,30 +82,30 @@ class FakeSocket extends Listeners {
 class FakeAudioContext extends Listeners {
   constructor() {
     super();
-    this.state = "running";
+    this.state = "suspended";
     this.sampleRate = RATE;
     this.audioWorklet = { addModule: async () => {} };
   }
 
   createMediaStreamSource() { return { connect() {} }; }
-  resume() { return Promise.resolve(); }
-  close() { return Promise.resolve(); }
+  resume() { this.state = "running"; return Promise.resolve(); }
+  suspend() { this.state = "suspended"; return Promise.resolve(); }
 }
 
 function reply(data, status = 200) {
   return { ok: status >= 200 && status < 300, status, json: async () => data, blob: async () => null };
 }
 
-const settle = async (times = 5) => {
+const settle = async (times = 8) => {
   for (let i = 0; i < times; i++) await new Promise((resolve) => setImmediate(resolve));
 };
 
 /** follow.js を読み込んだページ。voiceParts が true なら、先に follow_voice.js を同じページで読む
     （ブラウザと同じく window.FollowVoice になる）。false なら読めなかったとき。関数なら、読んだ
-    FollowVoice をその関数で変えたもの（古い follow_voice.js をキャッシュから読んだときなど）。microphone が "allow"
-    なら、マイクを許可して聞き始める（"wait" なら許可を待ったまま）。answers は URL ごとの答え（関数
-    なら呼んだ値、Error なら投げる）。タイマーは覚えるだけで、fire(ms) でその長さのものを動かす。 */
-function loadPage({ voice = true, voiceParts = false, microphone = "wait", answers = {} } = {}) {
+    FollowVoice をその関数で変えたもの（古い follow_voice.js をキャッシュから読んだときなど）。
+    answers は URL ごとの答え（関数なら呼んだ値、Error なら投げる）。タイマーは覚えるだけで、
+    fire(ms) でその長さのものを動かす。 */
+function loadPage({ voice = true, voiceParts = true, answers = {} } = {}) {
   const elements = new Map();
   const element = (id) => {
     if (!elements.has(id)) elements.set(id, new FakeElement(id));
@@ -111,10 +115,9 @@ function loadPage({ voice = true, voiceParts = false, microphone = "wait", answe
   const timers = [];
   const asked = [];
   const worklets = [];
-  const clock = { now: 0 };
   FakeSocket.made = [];
-  const track = Object.assign(new Listeners(), { stop() {} });
-  const stream = { getAudioTracks: () => [track], getTracks: () => [track] };
+  const stream = { getAudioTracks: () => [], getTracks: () => [] };
+  const stored = new Map();
   const page = new Listeners();
   Object.assign(page, {
     document: { getElementById: element, hidden: false },
@@ -123,10 +126,11 @@ function loadPage({ voice = true, voiceParts = false, microphone = "wait", answe
       mediaDevices: {
         getUserMedia: (constraints) => {
           asked.push(constraints);
-          return microphone === "allow" ? Promise.resolve(stream) : new Promise(() => {});
+          return Promise.resolve(stream);
         },
       },
     },
+    localStorage: { getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, v) },
     AudioContext: FakeAudioContext,
     AudioWorkletNode: class {
       constructor() {
@@ -136,8 +140,9 @@ function loadPage({ voice = true, voiceParts = false, microphone = "wait", answe
     },
     WebSocket: FakeSocket,
     AbortSignal: { timeout: () => undefined },
-    performance: { now: () => clock.now },
+    performance: { now: () => 0 },
     getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    Blob,
     URL,
     console,
     setTimeout: (fn, ms) => timers.push({ fn, ms, cleared: false }),
@@ -145,9 +150,9 @@ function loadPage({ voice = true, voiceParts = false, microphone = "wait", answe
     fetch: async (url, options = {}) => {
       requests.push({ url, method: options.method ?? "GET", body: options.body });
       if (url === "/api/config") return reply({ control: "own", sim: false, camera: false, voice });
-      const answer = answers[url];
+      const answer = answers[url.split("?")[0]];
       if (answer instanceof Error) throw answer;
-      return typeof answer === "function" ? answer(options) : answer ?? reply({});
+      return typeof answer === "function" ? answer(options, url) : answer ?? reply({});
     },
   });
   page.window = page;
@@ -164,20 +169,25 @@ function loadPage({ voice = true, voiceParts = false, microphone = "wait", answe
       }
     }
   };
-  return { page, element, requests, timers, fire, clock, microphone: asked, worklets, sockets: FakeSocket.made };
+  return { page, element, requests, timers, fire, microphone: asked, worklets, sockets: FakeSocket.made };
 }
 
-/** マイクに言葉を言う：0.6 s の声（220 Hz）と 0.8 s の静かさを、20 ms ずつ worklet から送る。
-    言い終わりの 0.5 s あとに、ページが区切りを PC に送る。clock は音の分だけ進める。 */
-function speak({ worklets, clock }) {
-  const samples = Float32Array.from({ length: Math.round(1.4 * RATE) },
-    (_, i) => (i < 0.6 * RATE ? 0.2 * Math.sin(2 * Math.PI * 220 * i / RATE) : 0));
-  const frame = RATE * 0.02;
-  for (let i = 0; i < samples.length; i += frame) {
-    clock.now += 20;
-    worklets.at(-1).port.onmessage({ data: samples.subarray(i, i + frame) });
-  }
+/** マイクに音を流す（ページの worklet と同じく 1024 サンプルずつ）。 */
+function hear({ worklets }, samples) {
+  for (let i = 0; i < samples.length; i += 1024) worklets.at(-1).port.onmessage({ data: samples.subarray(i, i + 1024) });
 }
+
+const voiceSound = (seconds) => Float32Array.from({ length: Math.round(seconds * RATE) },
+  (_, i) => 0.2 * Math.sin(2 * Math.PI * 220 * i / RATE));
+const silence = (seconds) => new Float32Array(Math.round(seconds * RATE));
+
+/** 言葉を言う：0.6 s の声と 1 s の静かさ。言い終わりの 0.8 s あとに、ページが区間を送る。 */
+function speak(page) {
+  hear(page, voiceSound(0.6));
+  hear(page, silence(1));
+}
+
+const voicePosts = (requests) => requests.filter((r) => r.url.startsWith("/api/voice") && r.method === "POST");
 
 test("the follow buttons work without follow_voice.js", async () => {
   const { element, requests, sockets, microphone } = loadPage({ voiceParts: false });
@@ -185,41 +195,31 @@ test("the follow buttons work without follow_voice.js", async () => {
   const start = element("follow-start");
   assert.equal(start.disabled, false);
 
-  start.click();                               // 開始ボタン
+  start.click();                               // 追尾開始：立ってから始める
+  await settle();
+  assert.ok(requests.some((r) => r.url === "/api/stand" && r.method === "POST"));
   assert.equal(sockets.length, 1);
   assert.equal(sockets[0].url, "ws://localhost:8810/ws/follow");
   assert.equal(start.disabled, true);
-  assert.equal(element("follow-status").textContent, "Go2 の姿勢とセンサーを確認しています…");
 
-  element("follow-stop").click();              // 停止ボタン
+  element("follow-stop").click();              // 止まる
   await settle();
   assert.equal(sockets[0].closed, true);
-  assert.ok(requests.some((r) => r.url === "/api/stop" && r.method === "POST"));
+  assert.ok(requests.some((r) => r.url === "/api/rest" && r.method === "POST"));
   assert.equal(start.disabled, false);
 
-  element("follow-stand").click();             // 立たせるボタン
+  // マイクの欄は出すが、声の操作は使えないと出し、マイクは使わない
+  assert.equal(element("talk").hidden, false);
+  assert.equal(element("talk-title").textContent, "声の操作を使えません");
+  assert.equal(element("talk-button").disabled, true);
+  element("talk-button").click();
   await settle();
-  assert.ok(requests.some((r) => r.url === "/api/stand" && r.method === "POST"));
-
-  // 声の操作は使えないと出し、マイクは使わない
-  const status = element("voice-status");
-  assert.equal(status.dataset.state, "error");
-  assert.match(status.textContent, /^声の操作を使えません/);
-  assert.equal(element("voice-area").hidden, false);
   assert.deepEqual(microphone, []);
   assert.ok(!requests.some((r) => r.url.startsWith("/api/voice")));
 });
 
-test("the page hides the voice area when voice is off, even without follow_voice.js", async () => {
-  const { element, microphone } = loadPage({ voice: false, voiceParts: false });
-  await settle();
-  assert.equal(element("voice-area").hidden, true);
-  assert.deepEqual(microphone, []);
-});
-
 test("a follow_voice.js without some parts (an old cached one) leaves voice off and the buttons work", async () => {
-  // follow.js が使う部品のどれかが関数でなければ、follow_voice.js が無いときと同じにする
-  const used = ["StartGate", "VoiceStatus", "VoiceSegmenter", "VoiceQueue", "sendVoice"];
+  const used = ["VoiceSegmenter", "VoiceQueue", "StartGate", "wavBlob", "micTitle"];
   const partials = [
     ...used.map((name) => [`without ${name}`, (api) => ({ ...api, [name]: undefined })]),
     ["StartGate is not a function", (api) => ({ ...api, StartGate: {} })],
@@ -229,254 +229,218 @@ test("a follow_voice.js without some parts (an old cached one) leaves voice off 
   for (const [label, voiceParts] of partials) {
     const { element, requests, sockets, microphone } = loadPage({ voiceParts });
     await settle();
-    assert.equal(element("follow-mode").textContent, "UWB 追尾・障害物判定は Go2 本体", label);   // 設定を読んだ
-    assert.ok(requests.some((r) => r.url === "/api/position"), label);                       // 位置を見始めた
-    const status = element("voice-status");
-    assert.equal(status.dataset.state, "error", label);
-    assert.match(status.textContent, /^声の操作を使えません/, label);
-    assert.deepEqual(microphone, [], label);                                                 // マイクは使わない
+    assert.equal(element("follow-mode").textContent, "実機", label);                 // 設定を読んだ
+    assert.ok(requests.some((r) => r.url === "/api/position"), label);              // 位置を見始めた
+    assert.equal(element("talk-title").textContent, "声の操作を使えません", label);
+    assert.deepEqual(microphone, [], label);                                        // マイクは使わない
     assert.ok(!requests.some((r) => r.url.startsWith("/api/voice")), label);
 
-    const start = element("follow-start");
-    start.click();                             // 開始ボタン
+    element("follow-start").click();
+    await settle();
     assert.equal(sockets.length, 1, label);
-    element("follow-stop").click();            // 停止ボタン
+    element("follow-stop").click();
     await settle();
     assert.equal(sockets[0].closed, true, label);
-    assert.ok(requests.some((r) => r.url === "/api/stop" && r.method === "POST"), label);
-    assert.equal(start.disabled, false, label);
+    assert.equal(element("follow-start").disabled, false, label);
   }
 });
 
-test("with follow_voice.js the page asks for the microphone and the buttons work", async () => {
-  const { element, microphone, sockets } = loadPage({ voiceParts: true });
-  await settle();
-  assert.equal(microphone.length, 1);
-  assert.equal(element("voice-status").textContent, "マイクの許可を待っています…");
-  element("follow-start").click();
-  assert.equal(sockets.length, 1);
+test("the page hides the microphone when voice is off and does not look at the model", async () => {
+  for (const voiceParts of [true, false]) {
+    const { element, microphone, requests } = loadPage({ voice: false, voiceParts });
+    await settle();
+    assert.equal(element("talk").hidden, true);
+    assert.deepEqual(microphone, []);
+    assert.ok(!requests.some((r) => r.url.startsWith("/api/voice")));
+  }
 });
 
 // ---------------- 声の答えから、ページのボタンと同じことをする（follow.js のつなぎ） ----------------
-const COME = { text: "来て", command: "come", message: "「来て」を聞き取りました" };
-const STOP = { text: "止まって", command: "stop", message: "「止まって」で止めました" };
-
+const COME = { text: "来て", intent: "come", message: "Go2 が立ちました" };
+const STOP = { text: "止まって", intent: "stop", message: "Go2 が座りました" };
 const READY = { "/api/voice/state": () => reply({ state: "ready" }) };
 
-function listeningPage(voiceAnswers) {
-  const page = loadPage({
-    voiceParts: true,
-    microphone: "allow",
-    answers: { ...READY, "/api/voice": () => reply(voiceAnswers.shift()) },
-  });
-  return page;
-}
-
-test("a heard come starts following like the start button, and a heard stop stops like the stop button", async () => {
+test("a heard come starts following, and a heard stop only shows what the PC did", async () => {
   const answers = [COME, STOP];
-  const page = listeningPage(answers);
-  const { element, requests, sockets } = page;
+  const page = loadPage({ answers: { ...READY, "/api/voice": () => reply(answers.shift()) } });
+  const { element, requests, sockets, microphone } = page;
   await settle();
-  assert.equal(element("voice-status").textContent, "聞いています");
-  assert.equal(element("voice-status").dataset.state, "listening");
+  assert.equal(microphone.length, 1);
+  assert.equal(element("talk-button").getAttribute("aria-pressed"), "true");
+  assert.equal(element("talk-title").textContent, "聞き取り中");
+  assert.equal(element("talk").dataset.model, "ready");
 
-  speak(page);                                 // 「来て」
+  speak(page);                                 // 「来て」：PC が立たせ、ページが追尾を始める
   await settle();
-  const sent = requests.filter((r) => r.url === "/api/voice");
+  const sent = voicePosts(requests);
   assert.equal(sent.length, 1);
-  assert.equal(sent[0].method, "POST");
-  assert.equal(new DataView(sent[0].body).getUint32(24, true), 16000);   // 16 kHz の WAV
-  assert.equal(sockets.length, 1);             // 開始ボタンと同じ
-  assert.equal(sockets[0].url, "ws://localhost:8810/ws/follow");
-  assert.equal(element("follow-start").disabled, true);
-  assert.equal(element("voice-heard").textContent, "聞き取った言葉：「来て」 → 追尾の開始を指示しました");
+  assert.equal(sent[0].url, "/api/voice");
+  assert.equal(sent[0].body.type, "audio/wav");
+  assert.equal(new DataView(await sent[0].body.arrayBuffer()).getUint32(24, true), 16000);   // 16 kHz の WAV
+  assert.equal(sockets.length, 1);
+  assert.equal(element("talk-sub").textContent, "「来て」");
+  assert.equal(element("follow-status").textContent, "確認中…");   // 追尾開始のボタンと同じ
 
-  speak(page);                                 // 「止まって」
+  speak(page);                                 // 「止まって」：PC が止めて座らせる（追尾の接続は PC が閉じる）
   await settle();
-  assert.equal(sockets[0].closed, true);       // 停止ボタンと同じ
-  assert.ok(requests.some((r) => r.url === "/api/stop" && r.method === "POST"));
-  assert.equal(element("voice-heard").textContent, "聞き取った言葉：「止まって」 → 「止まって」で止めました");
+  assert.equal(voicePosts(requests).length, 2);
+  assert.equal(element("follow-status").textContent, "Go2 が座りました");
+  assert.equal(element("talk-title").textContent, "聞き取り中");
 });
 
-test("a heard come while following does not start, shows busy for 5 s and then listening again", async () => {
-  const answers = [COME];
-  const page = listeningPage(answers);
-  const { element, sockets, fire } = page;
+test("a come recorded before the stop button does not start following, and the PC is told", async () => {
+  let answer;
+  const page = loadPage({
+    answers: { ...READY, "/api/voice": () => new Promise((resolve) => { answer = resolve; }) },
+  });
+  const { element, requests, sockets } = page;
   await settle();
-  element("follow-start").click();             // 開始ボタンで追尾中
-  assert.equal(sockets.length, 1);
 
-  speak(page);                                 // 追尾中に「来て」
+  speak(page);                                 // 「来て」を送り、答えを待つ間に「止まる」を押す
   await settle();
-  assert.equal(sockets.length, 1);             // 2 つ目は始めない
-  assert.equal(element("voice-heard").textContent, "聞き取った言葉：「来て」 → 追尾は始めませんでした");
-  assert.equal(element("voice-status").dataset.state, "busy");
-  assert.match(element("voice-status").textContent, /^いまは始められません/);
-  fire(5000);
-  assert.equal(element("voice-status").textContent, "聞いています");
-  assert.equal(element("voice-status").dataset.state, "listening");
+  element("follow-stop").click();
+  await settle();
+  answer(reply(COME));
+  await settle();
+  assert.equal(sockets.length, 0);             // 追尾は始めない
+  assert.equal(voicePosts(requests)[0].url, "/api/voice");
+
+  hear(page, voiceSound(0.6));                 // 言っている間に「止まる」を押した「来て」
+  element("follow-stop").click();
+  await settle();
+  hear(page, silence(1));
+  await settle();
+  assert.equal(voicePosts(requests)[1].url, "/api/voice?after_stop=1");   // PC にも、立たせないよう伝える
+  answer(reply({ ...COME, message: "この画面からの追尾は停止しています" }, 409));
+  await settle();
+  assert.equal(sockets.length, 0);
+
+  speak(page);                                 // 止めたあとに言った「来て」は始める
+  await settle();
+  assert.equal(voicePosts(requests)[2].url, "/api/voice");
+  answer(reply(COME));
+  await settle();
+  assert.equal(sockets.length, 1);
+});
+
+test("a come refused by the PC does not start following", async () => {
+  const page = loadPage({
+    answers: { ...READY, "/api/voice": () => reply({ ...COME, message: "追尾や立ち上がりが終わってから操作してください" }, 409) },
+  });
+  await settle();
+  speak(page);
+  await settle();
+  assert.equal(page.sockets.length, 0);
+  assert.equal(page.element("follow-status").textContent, "追尾や立ち上がりが終わってから操作してください");
 });
 
 test("an error answer only shows text and leaves the buttons alone", async () => {
   const page = loadPage({
-    voiceParts: true,
-    microphone: "allow",
-    answers: { ...READY, "/api/voice": () => reply({ message: "音声が長すぎます" }, 413) },
+    answers: { ...READY, "/api/voice": () => reply({ message: "音声が長すぎます（256 KiB まで）" }, 413) },
   });
   const { element, requests, sockets } = page;
   await settle();
   speak(page);
   await settle();
-  assert.equal(element("voice-heard").textContent, "声を確かめられませんでした（音声が長すぎます）");
+  assert.equal(element("talk-sub").textContent, "音声が長すぎます（256 KiB まで）");
   assert.equal(sockets.length, 0);
-  assert.ok(!requests.some((r) => r.url === "/api/stop"));
+  assert.ok(!requests.some((r) => r.url === "/api/rest" || r.url === "/api/stand"));
   assert.equal(element("follow-start").disabled, false);
 });
 
-// ---------------- PC の音声認識のモデルが使えるか（GET /api/voice/state） ----------------
-test("the voice status waits for the model, polling every 2 s until it is ready and every 10 s after", async () => {
-  const states = ["loading", "loading", "ready"];
-  const page = loadPage({
-    voiceParts: true,
-    microphone: "allow",
-    answers: { "/api/voice/state": () => reply({ state: states.shift() }) },
-  });
+// ---------------- 音声認識のモデルが使えるか（GET /api/voice/state） ----------------
+test("the microphone is not shown as listening until the model is ready, and is watched after", async () => {
+  const states = ["loading", "loading", "ready", "loading"];
+  const page = loadPage({ answers: { "/api/voice/state": () => reply({ state: states.shift() }) } });
   const { element, requests, timers, fire } = page;
   const polls = () => requests.filter((r) => r.url === "/api/voice/state").length;
-  const waiting = () => timers.filter((t) => t.ms === 2000 && !t.cleared).length;
+  const next = () => timers.filter((t) => !t.cleared && (t.ms === 2000 || t.ms === 10000)).map((t) => t.ms);
   await settle();
-  const status = element("voice-status");
-  assert.match(status.textContent, /モデルを読み込んでいます…/);   // マイクは聞いているが、まだ緑にしない
-  assert.equal(status.dataset.state, "waiting");
+  const title = element("talk-title");
+  assert.equal(element("talk-button").getAttribute("aria-pressed"), "true");   // マイクは聞いている
+  assert.equal(title.textContent, "音声認識を準備中…");                         // が、聞き取り中にしない
+  assert.equal(element("talk").dataset.model, "loading");
   assert.equal(polls(), 1);
-  assert.equal(waiting(), 1);
-  fire(2000);
-  await settle();
-  assert.equal(polls(), 2);
-  assert.match(status.textContent, /モデルを読み込んでいます…/);
-  fire(2000);
-  await settle();
-  assert.equal(polls(), 3);
-  assert.equal(status.textContent, "聞いています");
-  assert.equal(status.dataset.state, "listening");
-  assert.equal(waiting(), 0);                  // 使えるようになったら、2 秒ごとには見ない
-  assert.equal(timers.filter((t) => t.ms === 10000 && !t.cleared).length, 1);   // 10 秒ごとに見る
-});
-
-test("after ready the page keeps looking, and goes back to loading when the PC loads the model again", async () => {
-  // 追尾のページ（PC）を起動し直すと、新しい PC はモデルを読み直す。ページは開いたままなので、
-  // 緑の「聞いています」のままにしない
-  const states = ["ready", "loading", "failed", "ready"];
-  const page = loadPage({
-    voiceParts: true,
-    microphone: "allow",
-    answers: { "/api/voice/state": () => reply({ state: states.shift() }) },
-  });
-  const { element, timers, fire } = page;
-  const next = () => timers.filter((t) => !t.cleared && (t.ms === 2000 || t.ms === 10000)).map((t) => t.ms);
-  await settle();
-  const status = element("voice-status");
-  assert.equal(status.textContent, "聞いています");
-  assert.deepEqual(next(), [10000]);
-  fire(10000);
-  await settle();
-  assert.match(status.textContent, /モデルを読み込んでいます…/);
-  assert.equal(status.dataset.state, "waiting");
-  assert.deepEqual(next(), [2000]);            // 使えるまでは 2 秒ごと
-  fire(2000);
-  await settle();
-  assert.match(status.textContent, /^音声認識のモデルを読み込めません/);
-  assert.equal(status.dataset.state, "error");
-  fire(2000);
-  await settle();
-  assert.equal(status.textContent, "聞いています");
-  assert.deepEqual(next(), [10000]);
-});
-
-// PC の /api/voice の答えの error（voice_ltl/voice_command.py の MODEL_LOADING・HEAR_FAILED）
-const MODEL_LOADING = "音声認識のモデルを読み込んでいます（読み終わるまで、声では操作できません）";
-const HEAR_FAILED = "聞き取れませんでした（音声認識を準備できません）";
-
-test("a voice answer that says the model is loading or failed turns the status back at once", async () => {
-  const answers = [
-    { text: "", command: null, error: MODEL_LOADING, message: MODEL_LOADING },
-    { text: "", command: null, error: HEAR_FAILED, message: HEAR_FAILED },
-  ];
-  const page = loadPage({
-    voiceParts: true,
-    microphone: "allow",
-    answers: { ...READY, "/api/voice": () => reply(answers.shift()) },
-  });
-  const { element, timers, fire, sockets, requests } = page;
-  const next = () => timers.filter((t) => !t.cleared && (t.ms === 2000 || t.ms === 10000)).map((t) => t.ms);
-  await settle();
-  const status = element("voice-status");
-  assert.equal(status.textContent, "聞いています");
-  assert.deepEqual(next(), [10000]);
-
-  speak(page);                                 // PC はモデルを読み込み中（起動し直した）
-  await settle();
-  assert.match(status.textContent, /モデルを読み込んでいます…/);
-  assert.equal(status.dataset.state, "waiting");
-  assert.deepEqual(next(), [2000]);            // 10 秒を待たずに、2 秒後に見る
-  fire(2000);
-  await settle();
-  assert.equal(status.textContent, "聞いています");
-
-  speak(page);                                 // PC はモデルを読めなかった
-  await settle();
-  assert.match(status.textContent, /^音声認識のモデルを読み込めません/);
-  assert.equal(status.dataset.state, "error");
   assert.deepEqual(next(), [2000]);
   fire(2000);
   await settle();
-  assert.equal(status.textContent, "聞いています");
-
-  assert.equal(sockets.length, 0);             // 始めも止めもしない
-  assert.ok(!requests.some((r) => r.url === "/api/stop"));
+  assert.equal(title.textContent, "音声認識を準備中…");
+  fire(2000);
+  await settle();
+  assert.equal(title.textContent, "聞き取り中");
+  assert.equal(element("talk").dataset.model, "ready");
+  assert.deepEqual(next(), [10000]);           // 使えるようになっても 10 秒ごとに見る
+  fire(10000);                                 // PC を起動し直して、モデルを読み直している
+  await settle();
+  assert.equal(title.textContent, "音声認識を準備中…");
+  assert.deepEqual(next(), [2000]);
+  assert.equal(polls(), 4);
 });
 
-test("the voice status says when the model cannot be used, and keeps looking", async () => {
+test("the microphone says when the model cannot be used, and keeps looking", async () => {
   const states = ["failed", "loading", "ready"];
-  const page = loadPage({
-    voiceParts: true,
-    microphone: "allow",
-    answers: { "/api/voice/state": () => reply({ state: states.shift() }) },
-  });
+  const page = loadPage({ answers: { "/api/voice/state": () => reply({ state: states.shift() }) } });
   const { element, fire } = page;
   await settle();
-  const status = element("voice-status");
-  assert.match(status.textContent, /^音声認識のモデルを読み込めません/);
-  assert.equal(status.dataset.state, "error");
+  assert.equal(element("talk-title").textContent, "音声認識を使えません");
+  assert.equal(element("talk").dataset.model, "failed");
   fire(2000);
   await settle();
-  assert.match(status.textContent, /モデルを読み込んでいます…/);
+  assert.equal(element("talk-title").textContent, "音声認識を準備中…");
   fire(2000);
   await settle();
-  assert.equal(status.textContent, "聞いています");
+  assert.equal(element("talk-title").textContent, "聞き取り中");
+});
+
+test("a voice answer that says the model is loading turns the microphone back at once", async () => {
+  const MODEL_LOADING = "音声認識のモデルを読み込んでいます（読み終わるまで、声では操作できません）";
+  const page = loadPage({
+    answers: { ...READY, "/api/voice": () => reply({ text: "", intent: null, message: MODEL_LOADING, model: "loading" }) },
+  });
+  const { element, timers, sockets } = page;
+  const next = () => timers.filter((t) => !t.cleared && (t.ms === 2000 || t.ms === 10000)).map((t) => t.ms);
+  await settle();
+  assert.equal(element("talk-title").textContent, "聞き取り中");
+  assert.deepEqual(next(), [10000]);
+  speak(page);
+  await settle();
+  assert.equal(element("talk-title").textContent, "音声認識を準備中…");
+  assert.equal(element("talk-sub").textContent, MODEL_LOADING);
+  assert.deepEqual(next(), [2000]);            // 10 秒を待たずに、2 秒後に見る
+  assert.equal(sockets.length, 0);
 });
 
 test("a failed look at the model does not stop the page, and it looks again", async () => {
   let calls = 0;
   const page = loadPage({
-    voiceParts: true,
-    microphone: "allow",
     answers: { "/api/voice/state": () => (++calls === 1 ? Promise.reject(new TypeError("offline")) : reply({ state: "ready" })) },
   });
   const { element, fire, sockets } = page;
   await settle();
-  assert.match(element("voice-status").textContent, /モデルを読み込んでいます…/);
+  assert.equal(element("talk-title").textContent, "音声認識を準備中…");
   element("follow-start").click();             // ボタンはそのまま使える
+  await settle();
   assert.equal(sockets.length, 1);
   fire(2000);
   await settle();
-  assert.equal(element("voice-status").textContent, "聞いています");
+  assert.equal(element("talk-title").textContent, "聞き取り中");
 });
 
-test("the model is not polled when voice is off or its parts are missing", async () => {
-  for (const options of [{ voice: false, voiceParts: true }, { voice: true, voiceParts: false }]) {
-    const { requests } = loadPage(options);
-    await settle();
-    assert.ok(!requests.some((r) => r.url === "/api/voice/state"), JSON.stringify(options));
-  }
+test("turning the microphone off and on keeps the model status", async () => {
+  const page = loadPage({ answers: READY });
+  const { element } = page;
+  await settle();
+  const button = element("talk-button");
+  button.click();                              // オフ
+  await settle();
+  assert.equal(button.getAttribute("aria-pressed"), "false");
+  assert.equal(element("talk-title").textContent, "マイク オフ");
+  hear(page, voiceSound(0.6));                 // オフの間は聞かない
+  hear(page, silence(1));
+  await settle();
+  assert.equal(voicePosts(page.requests).length, 0);
+  button.click();                              // オン
+  await settle();
+  assert.equal(button.getAttribute("aria-pressed"), "true");
+  assert.equal(element("talk-title").textContent, "聞き取り中");
 });

@@ -5,6 +5,15 @@ let currentSocket = null;
 let simulating = false;
 let standing = false;
 let stopping = false;
+// 声の操作の部品（follow_voice.js の FollowVoice）。声は足すもの：読めなかったときや、使う部品の
+// どれかが無いとき（古い follow_voice.js をキャッシュから読んだなど）は声の操作だけを使わず、
+// 追尾のボタンはそのまま動かす（ここで例外を出すと、ボタンが 1 つも動かず、設定も位置も読まない）。
+const VOICE_PARTS_USED = ["VoiceSegmenter", "VoiceQueue", "StartGate", "wavBlob", "micTitle"];
+const voiceParts = VOICE_PARTS_USED.every((name) => typeof window.FollowVoice?.[name] === "function")
+  ? window.FollowVoice : null;
+// 止める操作を数える（follow_voice.js の StartGate）。区間を録り始めてから止めたら、その「来て」では始めない。
+// 部品が無いときは、何も数えない門（声の操作は動かさない）。
+const startGate = voiceParts ? new voiceParts.StartGate() : { ticket: () => 0, stopped() {}, allows: () => false };
 
 function updateButtons() {
   startButton.disabled = standing || stopping || currentSocket !== null;
@@ -22,7 +31,14 @@ async function loadConfig() {
     if (config.watch) document.getElementById("watch-link").hidden = false;
     if (config.voice) {
       document.getElementById("talk").hidden = false;
-      resumeListening();
+      if (voiceParts) {
+        resumeListening();
+        watchModel();
+      } else {
+        talkButton.disabled = true;   // マイクは使わない
+        setTalk("idle", "声の操作を使えません");
+        talkSub.textContent = "ページを読み込み直してください";
+      }
     }
   } catch {
     document.getElementById("follow-mode").textContent = "接続なし";
@@ -85,6 +101,7 @@ function startFollow() {
 }
 
 stopButton.addEventListener("click", async () => {
+  startGate.stopped();
   const socket = currentSocket;
   currentSocket = null;
   stopping = true;
@@ -103,39 +120,41 @@ stopButton.addEventListener("click", async () => {
   }
 });
 
-window.addEventListener("pagehide", () => currentSocket?.close());
+window.addEventListener("pagehide", () => {
+  startGate.stopped();
+  currentSocket?.close();
+});
 
 // ---------------- 声で操作する（話すだけで聞き取る） ----------------
-// マイクの音の大きさで話し始めと終わりを見つけ、その区間を WAV にして /api/voice へ送る。
-// サーバーが書き起こし、止める言葉なら追尾を止めて座らせ、始める言葉なら立たせる。追尾はこのページが始める。
-// 話し始めの音が欠けないよう、見つける前の PRE_ROLL_S 秒も含める。送るのは 1 つずつ、話した順。
-const VAD = {
-  rate: 16000,          // 送る音のサンプリング周波数 [Hz]
-  preRollS: 0.35,       // 話し始めより前に含める長さ [s]
-  startMs: 80,          // 大きな音がこれだけ続いたら話し始め
-  endMs: 800,           // 小さな音がこれだけ続いたら話し終わり（ゆっくり・間をあけて話す人に合わせる）
-  minS: 0.3,            // これより短い区間は送らない
-  maxS: 5.0,            // 区間の長さの上限（指示は短いので、長い会話は切る）
-  ratio: 3.0,           // まわりの音（noise）の何倍で声とみなすか
-  floor: 0.01,          // 声とみなす大きさの下限（RMS）
-};
+// マイクの音の大きさで話し始めと終わりを見つけ（follow_voice.js の VoiceSegmenter）、その区間を WAV にして
+// /api/voice へ送る。サーバーが書き起こし、止める言葉なら追尾を止めて座らせ、始める言葉なら立たせる。
+// 追尾はこのページが始める（区間を録り始めてから止めていなければ）。送るのは 1 つずつ、話した順
+// （待たせるのは新しい 3 つまで）。音声認識のモデルが使えるかは GET /api/voice/state で見続け、
+// 使えるまではマイクの欄を「聞き取り中」にしない。
 const talk = document.getElementById("talk");
 const talkButton = document.getElementById("talk-button");
 const talkTitle = document.getElementById("talk-title");
+const talkSub = document.getElementById("talk-sub");
 const voice = {
   context: null, stream: null, node: null, on: false,
-  noise: 0.005, loud: 0, quiet: 0, speaking: false,
-  pre: [], preLength: 0, segment: [], segmentLength: 0,
-  queue: [], busy: false,
+  segmenter: null, queue: null, ticket: 0, speaking: false, busy: false,
+  model: null,   // 音声認識のモデル："loading"・"ready"・"failed"（まだ分からなければ null）
 };
+const MODEL_EVERY_MS = 2000;          // モデルが使えるまで、これごとに見る
+const MODEL_READY_EVERY_MS = 10000;   // 使えるようになってからも、これごとに見る（PC を起動し直すと読み直す）
+let modelTimer = null;                // 次に見るタイマー（見ている間は null）
 
 function setTalk(state, title) {
   talk.dataset.state = state;
   talkTitle.textContent = title;
 }
 
-function idleTitle() {
-  return voice.on ? "聞き取り中" : "マイク オフ";
+// マイクの欄：認識中・話している・聞き取りの様子（モデルが使えるまでは、その様子）
+function showTalk() {
+  talk.dataset.model = voice.model ?? "loading";
+  if (voice.busy) setTalk("thinking", "認識中");
+  else if (voice.speaking) setTalk("recording", "聞いています");
+  else setTalk("idle", voiceParts.micTitle(voice.on, voice.model));
 }
 
 async function startListening() {
@@ -153,6 +172,18 @@ async function startListening() {
       voice.node = new AudioWorkletNode(voice.context, "capture");
       voice.node.port.onmessage = (e) => onAudio(e.data);
       voice.context.createMediaStreamSource(voice.stream).connect(voice.node);
+      const rate = voice.context.sampleRate;
+      voice.segmenter = new voiceParts.VoiceSegmenter({
+        sampleRate: rate,
+        onStart: () => { voice.ticket = startGate.ticket(); },
+        onSegment: (chunks) => voice.queue.push({ blob: voiceParts.wavBlob(chunks, rate), ticket: voice.ticket }),
+      });
+      voice.queue = new voiceParts.VoiceQueue(sendSegment, {
+        onIdle: () => {
+          voice.busy = false;
+          showTalk();
+        },
+      });
     }
     await voice.context.resume();
     if (voice.context.state !== "running") {
@@ -162,7 +193,7 @@ async function startListening() {
     voice.on = true;
     try { localStorage.setItem("follow-listen", "on"); } catch {}
     talkButton.setAttribute("aria-pressed", "true");
-    setTalk("idle", idleTitle());
+    showTalk();
   } catch {
     setTalk("idle", "マイク未許可");
   }
@@ -171,117 +202,80 @@ async function startListening() {
 function stopListening() {
   voice.on = false;
   voice.speaking = false;
-  voice.segment = [];
-  voice.segmentLength = 0;
+  voice.segmenter?.reset();
   voice.context?.suspend();
   try { localStorage.setItem("follow-listen", "off"); } catch {}
   talkButton.setAttribute("aria-pressed", "false");
-  if (!voice.busy) setTalk("idle", idleTitle());
+  showTalk();
 }
 
 function onAudio(samples) {
   if (!voice.on) return;
-  const rate = voice.context.sampleRate;
-  const ms = samples.length / rate * 1000;
-  let sum = 0;
-  for (const v of samples) sum += v * v;
-  const rms = Math.sqrt(sum / samples.length);
-  const threshold = Math.max(VAD.floor, voice.noise * VAD.ratio);
-  if (rms > threshold) {
-    voice.loud += ms;
-    voice.quiet = 0;
-  } else {
-    voice.quiet += ms;
-    voice.loud = 0;
-    if (!voice.speaking) voice.noise += 0.05 * (rms - voice.noise);   // まわりの音の大きさに慣れる
-  }
-
-  if (voice.speaking) {
-    voice.segment.push(samples);
-    voice.segmentLength += samples.length;
-    if (voice.quiet >= VAD.endMs || voice.segmentLength >= VAD.maxS * rate) {
-      voice.speaking = false;
-      const seconds = voice.segmentLength / rate;
-      if (seconds >= VAD.minS + VAD.preRollS) enqueue(wavBlob(voice.segment, rate));
-      voice.segment = [];
-      voice.segmentLength = 0;
-      if (!voice.busy) setTalk("idle", idleTitle());
-    }
-    return;
-  }
-  voice.pre.push(samples);
-  voice.preLength += samples.length;
-  while (voice.preLength - voice.pre[0].length >= VAD.preRollS * rate) {
-    voice.preLength -= voice.pre.shift().length;
-  }
-  if (voice.loud >= VAD.startMs) {
-    voice.speaking = true;
-    voice.segment = voice.pre;
-    voice.segmentLength = voice.preLength;
-    voice.pre = [];
-    voice.preLength = 0;
-    if (!voice.busy) setTalk("recording", "聞いています");
+  voice.segmenter.push(samples);
+  if (voice.segmenter.speaking !== voice.speaking) {
+    voice.speaking = voice.segmenter.speaking;
+    showTalk();
   }
 }
 
-// 区間の音を 16 kHz・16 bit・モノラルの WAV にする（区間ごとの平均で間引く）
-function wavBlob(chunks, rate) {
-  const length = chunks.reduce((n, c) => n + c.length, 0);
-  const all = new Float32Array(length);
-  let offset = 0;
-  for (const c of chunks) { all.set(c, offset); offset += c.length; }
-  const step = rate / VAD.rate;
-  const count = Math.floor(length / step);
-  const view = new DataView(new ArrayBuffer(44 + count * 2));
-  const text = (at, s) => { for (let i = 0; i < s.length; i++) view.setUint8(at + i, s.charCodeAt(i)); };
-  text(0, "RIFF"); view.setUint32(4, 36 + count * 2, true); text(8, "WAVE");
-  text(12, "fmt "); view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
-  view.setUint32(24, VAD.rate, true); view.setUint32(28, VAD.rate * 2, true);
-  view.setUint16(32, 2, true); view.setUint16(34, 16, true);
-  text(36, "data"); view.setUint32(40, count * 2, true);
-  for (let i = 0; i < count; i++) {
-    const from = Math.floor(i * step), to = Math.max(from + 1, Math.floor((i + 1) * step));
-    let v = 0;
-    for (let k = from; k < to; k++) v += all[k];
-    v = Math.max(-1, Math.min(1, v / (to - from)));
-    view.setInt16(44 + i * 2, v < 0 ? v * 0x8000 : v * 0x7fff, true);
-  }
-  return new Blob([view], { type: "audio/wav" });
-}
-
-function enqueue(blob) {
-  voice.queue.push(blob);
-  if (!voice.busy) sendNext();
-}
-
-async function sendNext() {
-  const blob = voice.queue.shift();
-  if (!blob) {
-    voice.busy = false;
-    setTalk(voice.speaking ? "recording" : "idle", voice.speaking ? "聞いています" : idleTitle());
-    return;
-  }
+// 区間 1 つを送り、答えからすることをする（VoiceQueue が 1 つずつ呼ぶ）。区間を録り始めてから止めていたら、
+// サーバーにもそう伝え（after_stop）、「来て」でも立たせない・追尾を始めない。
+async function sendSegment({ blob, ticket }) {
   voice.busy = true;
-  setTalk("thinking", "認識中");
+  showTalk();
   try {
-    const response = await fetch("/api/voice", { method: "POST", body: blob });
+    const url = startGate.allows(ticket) ? "/api/voice" : "/api/voice?after_stop=1";
+    const response = await fetch(url, { method: "POST", body: blob });
     const result = await response.json();
+    if (result.model) answeredModel(result.model);
+    if (result.intent === "stop") startGate.stopped();
     if (result.intent) {
-      talk.querySelector("#talk-sub").textContent = `「${result.text}」`;
+      talkSub.textContent = `「${result.text}」`;
       statusText.textContent = result.message;
-      if (response.ok && result.intent === "come" && currentSocket === null && !stopping) startFollow();
+      if (response.ok && result.intent === "come" && startGate.allows(ticket) && currentSocket === null && !stopping) {
+        startFollow();
+      }
     } else if (result.text) {
-      talk.querySelector("#talk-sub").textContent = `「${result.text}」（指示なし）`;
+      talkSub.textContent = `「${result.text}」（指示なし）`;
+    } else if (result.model || !response.ok) {
+      // 文字にできなかった（モデルの読み込み中など）・音声が長すぎる
+      talkSub.textContent = result.message ?? `送れませんでした（${response.status}）`;
     }
   } catch {
-    talk.querySelector("#talk-sub").textContent = "送信できません";
+    talkSub.textContent = "送信できません";
   } finally {
     updateButtons();
-    sendNext();
   }
 }
 
-talkButton.addEventListener("click", () => (voice.on ? stopListening() : startListening()));
+// 音声認識のモデルが使えるか（GET /api/voice/state）を見て、マイクの欄に出す。使えるまでは 2 秒ごと、
+// 使えるようになってからも 10 秒ごとに見る（追尾のページを起動し直すと、PC はモデルを読み直す。
+// 開いたままのページを「聞き取り中」のままにしない）。届かなければ、そのままで次にもう一度見る。
+async function watchModel() {
+  modelTimer = null;
+  try {
+    const response = await fetch("/api/voice/state", { signal: AbortSignal.timeout(1500) });
+    if (response.ok) {
+      voice.model = (await response.json()).state;
+      showTalk();
+    }
+  } catch {}
+  modelTimer = setTimeout(watchModel, voice.model === "ready" ? MODEL_READY_EVERY_MS : MODEL_EVERY_MS);
+}
+
+// 声の答えから、モデルの様子が分かった（まだ・もう使えないなど）。すぐ欄を変え、使えないなら
+// 10 秒を待たずに 2 秒後に見る（見ている最中なら、見終わったときに決める）
+function answeredModel(state) {
+  voice.model = state;
+  showTalk();
+  if (state === "ready" || modelTimer === null) return;
+  clearTimeout(modelTimer);
+  modelTimer = setTimeout(watchModel, MODEL_EVERY_MS);
+}
+
+talkButton.addEventListener("click", () => {
+  if (voiceParts) voice.on ? stopListening() : startListening();
+});
 
 // 前回聞き取っていたなら、また始める。ブラウザが音を止めていれば、最初のクリックで始める。
 function resumeListening() {

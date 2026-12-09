@@ -8,6 +8,7 @@
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/static/style.css">
   <link rel="stylesheet" href="/static/follow.css">
+  <script src="/static/follow_voice.js" defer></script>
   <script src="/static/follow.js" defer></script>
   <script src="/static/follow_fall.js" defer></script>
 </head>
@@ -20,7 +21,7 @@
     </div>
     <p id="follow-status" class="fstatus" role="status">待機中</p>
     <div class="fbar-controls">
-      <div id="talk" class="fmic" data-state="idle" hidden>
+      <div id="talk" class="fmic" data-state="idle" data-model="loading" hidden>
         <button id="talk-button" type="button" class="fmic-button" aria-pressed="false" aria-label="聞き取りのオン・オフ">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/></svg>
         </button>

@@ -299,6 +299,12 @@ def test_the_page_files_are_checked_with_the_pc_each_time(name):
     assert response.headers["cache-control"] == "no-cache"
 
 
+def test_the_page_reads_follow_voice_js_before_follow_js():
+    page = _client(_track(), None).get("/").text
+    assert page.index("/static/follow_voice.js") < page.index("/static/follow.js")
+    assert not (follow.STATIC / "follow_voice_worklet.js").exists()   # 聞き取りは voice-worklet.js
+
+
 def test_transcriber_load_passes_the_threads_and_is_idempotent(monkeypatch):
     faster_whisper = pytest.importorskip("faster_whisper")
     made = []

@@ -7,16 +7,22 @@
   --surface-2: #F5F5F7;      /* a button under the pointer */
   --surface-3: #FAFAFB;      /* map and camera boxes */
   --text: #1D1D1F;
+  --text-2: #515154;
   --muted: #6E6E73;
   --line: rgba(0, 0, 0, 0.08);
   --line-strong: rgba(0, 0, 0, 0.12);
   --edge: #86868B;           /* map: far obstacle points (near: --stop, middle: --warn) */
+  --accent: #0A66D6;         /* fills under white text: 追尾開始, the microphone while listening */
   --accent-text: #0A57B8;    /* accent as text on a surface; map: the remote and the line to it */
   --stop: #C4291C;           /* fills under white text */
   --stop-text: #C4291C;
+  --stop-soft: rgba(196, 41, 28, 0.10);
+  --stop-ring: rgba(196, 41, 28, 0.18);
   --ok: #1E7A36;             /* map: the heading the Go2 is taking */
   --warn: #9A4400;
+  --neutral-soft: #F0F0F2;   /* the microphone while it is off */
   --on-fill: #FFFFFF;
+  --thinking: #E8E8ED;       /* the microphone while the PC transcribes or loads the model */
   --topbar: rgba(245, 245, 247, 0.82);
   --robot: #1D1D1F;          /* map: the Go2 */
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 8px 24px rgba(0, 0, 0, 0.04);
@@ -37,15 +43,21 @@
     --surface-2: #2C2C2E;
     --surface-3: #232325;
     --text: #F5F5F7;
+    --text-2: #D1D1D6;
     --muted: #A1A1A6;
     --line: rgba(255, 255, 255, 0.10);
     --line-strong: rgba(255, 255, 255, 0.16);
     --edge: #A1A1A6;
+    --accent: #0A66D6;
     --accent-text: #5AA2F7;
     --stop: #C4291C;
     --stop-text: #FF7A6E;
+    --stop-soft: rgba(255, 90, 75, 0.16);
+    --stop-ring: rgba(255, 90, 75, 0.22);
     --ok: #5BD27A;
     --warn: #F2A33A;
+    --neutral-soft: #2C2C2E;
+    --thinking: #2C2C2E;
     --topbar: rgba(11, 11, 12, 0.78);
     --robot: #F5F5F7;
     --shadow: 0 1px 2px rgba(0, 0, 0, 0.30), 0 8px 24px rgba(0, 0, 0, 0.25);
@@ -150,18 +162,6 @@ button { font: inherit; color: inherit; }
 }
 .button:hover { background: var(--surface-2); }
 .follow-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
-
-/* ---------------- voice commands (「来て」「止まって」, in the controls card) ---------------- */
-.voice-area { display: flex; flex-direction: column; gap: 6px; padding-top: 14px; border-top: 1px solid var(--line); }
-.voice-status { margin: 0; display: flex; align-items: flex-start; gap: 8px; font-size: 15px; color: var(--text); }
-/* the dot: grey while waiting, green while listening, orange when it cannot start or cannot listen */
-.voice-status::before { content: ""; flex: 0 0 auto; width: 8px; height: 8px; margin-top: 7px; border-radius: 50%; background: var(--edge); }
-.voice-status[data-state="listening"]::before { background: var(--ok); }
-.voice-status[data-state="busy"]::before,
-.voice-status[data-state="error"]::before { background: var(--warn); }
-.voice-status[data-state="error"] { color: var(--warn); }
-.voice-heard { margin: 0; font-size: 13px; color: var(--text); overflow-wrap: anywhere; }
-.voice-hint { margin: 0; font-size: 12px; color: var(--muted); }
 
 /* ---------------- map, facts and camera ---------------- */
 .facts { margin: -6px 0 0; display: flex; flex-wrap: wrap; gap: 6px 20px; font-size: 13px; }
