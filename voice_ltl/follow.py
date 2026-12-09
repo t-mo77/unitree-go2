@@ -20,7 +20,7 @@ from pathlib import Path
 import numpy as np
 import rclpy
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response as HttpResponse
 from fastapi.staticfiles import StaticFiles
 from rclpy.executors import SingleThreadedExecutor
@@ -41,6 +41,7 @@ from voice_ltl.follow_fall import (add_fall_routes, check_fall_settings, fall_en
 from voice_ltl.still_images import StillCamera, load_still_images, placeholder_images
 from voice_ltl.perception_config import perception_config
 from voice_ltl.ros_link import LIDAR_TOPIC, STATE_TIMEOUT, STATE_TOPIC, RosLink
+from voice_ltl.voice_command import MAX_VOICE_BYTES, VoiceListener
 from voice_ltl.watch import add_watch_routes, make_watch, watch_config, watch_loop
 from voice_ltl.web import STATIC, LocalOnly, listen_address, sim_mode, ui_port, wait_ready_seconds
 
@@ -64,7 +65,6 @@ CLASSIC_NOT_ENTERED = "ClassicWalk に入りませんでした（Go2 のソフ�
 # Standing Lock の error_code：StandUp は終わり、BalanceStand はまだ（姿勢は UNKNOWN）。
 # api_id の BALANCE_STAND（これも 1002）とは別のもの
 STAND_LOCK = 1002
-MAX_AUDIO_BYTES = 10 * 1024 * 1024  # /api/voice が受ける録音の上限 [byte]。超えたら 413
 BUSY_WITH_OTHER = "追尾や立ち上がりが終わってから操作してください"
 log = logging.getLogger(__name__)
 
@@ -74,6 +74,12 @@ log = logging.getLogger(__name__)
 VOICE_STOP = "stop"    # 追尾を止めて座る
 VOICE_COME = "come"    # 立って追尾を始める
 VOICE_MAX_CHARS = 20   # これより長い文は指示とみなさない（会話を拾って動かないように。「ちょっと休憩しようか」程度は通す）
+VOICE_OFF = "音声認識が使えません"
+VOICE_TOO_LONG = f"音声が長すぎます（{MAX_VOICE_BYTES // 1024} KiB まで）"
+VOICE_OFF_VALUES = ("0", "false", "off", "no")   # FOLLOW_VOICE がこのどれかなら声の操作を切る
+VOICE_ON_VALUES = ("", "1", "true", "on", "yes")
+WHISPER_MODEL = "small"   # WHISPER_MODEL の既定
+WHISPER_THREADS = 2       # WHISPER_THREADS の既定（追尾の制御と同じ PC で動かすので控えめ）
 STOP_PHRASES = ("止まって", "止まれ", "とまって", "とまれ", "止まろう", "とまろう", "停止", "ストップ", "stop",
                 "待て", "待って", "まて", "まって", "やめて", "おすわり", "お座り", "座って", "すわって",
                 "休憩", "きゅうけい", "休もう", "やすもう", "一休み", "ひとやすみ", "おしまい", "終わり", "おわり")
@@ -81,6 +87,9 @@ COME_PHRASES = ("動いて", "うごいて", "こっち来て", "こっちきて
                 "来て", "おいで", "ついてきて", "ついて来て", "付いてきて", "付いて来て",
                 "追いかけて", "追尾開始", "スタート", "行こう", "いこう", "行くよ", "いくよ",
                 "歩こう", "あるこう", "歩くよ", "あるくよ", "出発", "しゅっぱつ")
+# 止める言葉を含むが、止める言葉ではないふだんの言葉（「まとまって」は「とまって」「まって」を含む）。
+# 外してから STOP_PHRASES を見る（「まとめて止まって」は止める）
+NOT_STOP = ("まとめて", "まとまって")
 
 
 def voice_intent(text):
@@ -89,7 +98,10 @@ def voice_intent(text):
                 if not (ch.isspace() or unicodedata.category(ch)[0] in "PSZ"))
     if not t or len(t) > VOICE_MAX_CHARS:
         return None
-    if any(word in t for word in STOP_PHRASES):
+    rest = t
+    for word in NOT_STOP:
+        rest = rest.replace(word, "")
+    if any(word in rest for word in STOP_PHRASES):
         return VOICE_STOP
     if any(word in t for word in COME_PHRASES):
         return VOICE_COME
@@ -484,8 +496,11 @@ class WalkToUwb:
             self.thread = threading.Thread(target=self._run, name="go2-walk-to-uwb", daemon=True)
             self.thread.start()
 
-    def stand(self):
+    def stand(self, stop_epoch=None):
+        """stop_epoch：それから止める操作があったら立たない（声の「来て」のあとに「止まる」を押したとき）。"""
         with self.lock:
+            if stop_epoch is not None and self.stop_epoch != stop_epoch:
+                raise RuntimeError(STOPPED)
             if self.stop_unconfirmed:
                 raise RuntimeError(STOP_UNCONFIRMED)
             if self.owner is not None or self.standing_up:
@@ -1005,8 +1020,10 @@ class SimTools:
 
 def create_follow_app(track, page_port, positions, sim=None, camera=None, transcribe=None, fall=None,
                       watch=None):
-    """fall：倒れの確かめ（follow_fall.FallCheck）。あれば、その API と、返事を待つ間の声の扱いを足す。
+    """transcribe：声を文字にする VoiceListener（ただの関数なら VoiceListener に包む）。None なら声の操作なし。
+    fall：倒れの確かめ（follow_fall.FallCheck）。あれば、その API と、返事を待つ間の声の扱いを足す。
     watch：家の中の見守り（watch.Watch）。あれば /watch の画面と API を足す。"""
+    voice = transcribe if transcribe is None or isinstance(transcribe, VoiceListener) else VoiceListener(transcribe)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(LocalOnly, page_port=page_port)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -1026,7 +1043,7 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, transc
     @app.get("/api/config")
     def config():
         return {"control": "own", "sim": sim is not None, "camera": camera is not None,
-                "voice": transcribe is not None, "fall": fall is not None, "watch": watch is not None}
+                "voice": voice is not None, "fall": fall is not None, "watch": watch is not None}
 
     @app.get("/api/camera")
     def camera_image():
@@ -1036,23 +1053,48 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, transc
         _, kind, data = frame
         return HttpResponse(content=data, media_type=kind, headers={"Cache-Control": "no-store"})
 
+    if voice is not None:
+        @app.get("/api/voice/state")
+        def voice_state():
+            """音声認識のモデルが使えるか（"loading"・"ready"・"failed"）。ページがマイクの欄に出す。"""
+            return JSONResponse({"state": voice.state}, headers={"Cache-Control": "no-store"})
+
+    def stop_by_voice():
+        """声の「止まって」で止める。思わぬ例外も、停止を確かめられないこと（RuntimeError）にする。"""
+        try:
+            track.stop(confirm=True)
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            # 意図: /api/voice を 500 にしない。止まったかは分からないので、純正リモコンで止めてもらう
+            log.exception("「止まって」で止めるときに思わぬ異常が起きました")
+            raise RuntimeError(STOP_UNCONFIRMED) from exc
+
     @app.post("/api/voice")
-    async def voice(request: Request):
-        """押して話した音声を書き起こし、止める（座る）か、立って追尾を始めるかを決める。
+    async def hear_voice(request: Request, after_stop: bool = False):
+        """話した区間の音声を書き起こし、止める（座る）か、立って追尾を始めるかを決める。
 
         止める指示は、ここで追尾を止めて座らせる。始める指示は、ここで立たせるだけで、
         追尾はページが /ws/follow で始める（ブラウザが見ている間だけ動くように）。
+        区間を録り始めてから止める操作があったら（after_stop：ページが知らせる、またはここで受けてから）、
+        始める指示では立たせない。
+        音声認識のモデルがまだ・もう使えない、文字にできないときは、何もせずに文を返す（200。model に
+        モデルの様子を付ける）。
         """
-        if transcribe is None:
-            return JSONResponse({"message": "音声認識が使えません"}, status_code=503)
+        if voice is None:
+            return JSONResponse({"message": VOICE_OFF}, status_code=503)
+        stop_epoch = track.stop_epoch
         # 「大丈夫ですか？」の返事を受ける間に届いた声は、書き起こしの間に時間切れになっても返事として扱う
         reply = fall is not None and await run_in_threadpool(fall.listening)
         body = bytearray()
         async for chunk in request.stream():
             body += chunk
-            if len(body) > MAX_AUDIO_BYTES:
-                raise HTTPException(413, f"音声が大きすぎます（{MAX_AUDIO_BYTES // 2**20} MB まで）")
-        text = await run_in_threadpool(transcribe, bytes(body))
+            if len(body) > MAX_VOICE_BYTES:
+                return JSONResponse({"message": VOICE_TOO_LONG}, status_code=413)
+        heard = await run_in_threadpool(voice.hear, bytes(body))
+        if "error" in heard:
+            return {"text": "", "intent": None, "message": heard["error"], "model": voice.state}
+        text = heard["text"]
         if reply or (fall is not None and await run_in_threadpool(fall.listening)):
             # 返事を受ける間は、聞こえた言葉をすべて返事として扱う。
             # 倒れた人の「待って、助けて」で追尾が止まり、見守りが消えないように（止めるのは画面のボタン）。
@@ -1062,12 +1104,14 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, transc
         result = {"text": text, "intent": intent}
         try:
             if intent == VOICE_STOP:
-                await run_in_threadpool(track.stop, confirm=True)
+                await run_in_threadpool(stop_by_voice)
                 result["message"] = await run_in_threadpool(track.sit)
             elif intent == VOICE_COME and track.owner is not None:
                 result["message"] = "もう追尾しています"
             elif intent == VOICE_COME:
-                result["message"] = await run_in_threadpool(track.stand)
+                if after_stop:
+                    raise RuntimeError(STOPPED)
+                result["message"] = await run_in_threadpool(track.stand, stop_epoch)
             else:
                 result["message"] = (f"「{text}」は追尾の指示ではありません" if text
                                      else "声が聞き取れませんでした")
@@ -1179,11 +1223,41 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, transc
     return app
 
 
-def _preload(transcriber):
+def voice_listener(env):
+    """声の操作の VoiceListener を作る。FOLLOW_VOICE が 0・false・off・no（大文字小文字は問わない）なら
+    None（声の操作を切る。Whisper は読まない）。モデルは WHISPER_MODEL（既定 small）、書き起こしの
+    スレッドの数は WHISPER_THREADS（1 以上の整数、既定 2）。声は足すものなので、値の誤りで追尾の
+    ページは止めない：ログに出して、FOLLOW_VOICE は入れたまま、WHISPER_THREADS は既定で動かす。
+    av・faster-whisper・ctranslate2（voice_ltl.stt が使う）を読めない・Transcriber を作れないときも、
+    ログに出して None（声なしで追尾のページを動かす。/api/config の voice は false）。"""
+    switch = (env.get("FOLLOW_VOICE") or "").strip().lower()
+    if switch in VOICE_OFF_VALUES:
+        log.info("FOLLOW_VOICE=%s なので、声の操作を使いません", env.get("FOLLOW_VOICE"))
+        return None
+    if switch not in VOICE_ON_VALUES:
+        log.warning("FOLLOW_VOICE は 1 か 0 にしてください（今: %r）。声の操作を使います", env.get("FOLLOW_VOICE"))
+    raw = (env.get("WHISPER_THREADS") or "").strip()
+    threads = int(raw) if raw.isdecimal() else 0
+    if raw and threads < 1:
+        log.warning("WHISPER_THREADS は 1 以上の整数にしてください（今: %r）。%d で動かします", raw, WHISPER_THREADS)
+    if threads < 1:
+        threads = WHISPER_THREADS
     try:
-        log.info("音声認識のモデルを読み込みました（%.1f 秒）", transcriber.load())
+        # stt は faster-whisper（と、その中の ctranslate2）をモデルを読むとき（load）にだけ読むので、
+        # ここで読めるかを確かめる。読めなければ、起動のあとでモデルの読み込みが失敗するのではなく、
+        # 声なしで動かす。av は stt を読むときに読む
+        import ctranslate2  # noqa: F401
+        import faster_whisper  # noqa: F401
+
+        from voice_ltl.stt import Transcriber  # 声を切ったときは読まない
+
+        return VoiceListener(Transcriber((env.get("WHISPER_MODEL") or "").strip() or WHISPER_MODEL,
+                                         cpu_threads=threads))
     except Exception:
-        log.exception("音声認識のモデルを読み込めません")
+        # 意図: 声は足すもの。av・faster-whisper・ctranslate2 が無い・壊れている、Transcriber を作れないなど、
+        # どんな失敗でも追尾のページは止めない。ログに出して、声なし（None）で動かす。
+        log.exception("声の操作を準備できません。声の操作を使わずに追尾のページを動かします")
+        return None
 
 
 WATCH_SAMPLES = Path(__file__).resolve().parents[1] / "watch_samples"   # 利用者の写真（git に入らない）
@@ -1249,10 +1323,10 @@ def main():
         watch_settings = watch_config(os.environ)
         perception = perception_config()
         side = side_config(os.environ)
-        from voice_ltl.stt import Transcriber
-        transcriber = Transcriber((os.environ.get("WHISPER_MODEL") or "").strip() or "small")
-        # 最初の「止まって」が遅れないよう、裏でモデルを読み込んでおく。
-        threading.Thread(target=_preload, args=(transcriber,), name="go2-follow-stt", daemon=True).start()
+        voice = voice_listener(os.environ)
+        if voice is not None:
+            # 最初の「止まって」が遅れないよう、裏でモデルを読み込んでおく（追尾は待たない）。
+            threading.Thread(target=voice.warm_up, name="go2-follow-stt", daemon=True).start()
         link = RosLink(perception, obstacle_authority="pc" if simulating else "go2",
                        subscribe_lidar=False)
     except (ValueError, RuntimeError) as exc:
@@ -1275,7 +1349,7 @@ def main():
                     log.info("UWB 追尾のページ: http://localhost:%d", page_port)
                     if watch is not None:
                         log.info("見守り: http://localhost:%d/watch（AI: %s）", page_port, watch.vision_label)
-                    uvicorn.run(create_follow_app(track, page_port, positions, sim, camera, transcriber, fall,
+                    uvicorn.run(create_follow_app(track, page_port, positions, sim, camera, voice, fall,
                                                   watch),
                                 host=host, port=port, timeout_graceful_shutdown=2)
                 finally:
