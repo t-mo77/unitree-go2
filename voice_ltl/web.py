@@ -1,7 +1,8 @@
 """The tracking page's web helpers (voice_ltl.follow). The code came unchanged from the voice page's
-server (voice_ltl/server.py; the voice page is kept on the branch backup/main-with-voice-page).
+server (voice_ltl/server.py). The voice page was last on main at d84df3d (PR #13), and an older
+copy is on the branch backup/main-with-voice-page.
 
-- STATIC: the page's files (follow.html, follow.js, follow_voice.js, follow_voice_worklet.js, style.css).
+- STATIC: the pages' files (follow.*, follow_fall.js, watch.*, style.css, the voice worklet).
 - LocalOnly (SEC-1): only the page itself may use it. Every request needs the Host the browser uses
   for the page, localhost:<GO2_UI_PORT> or 127.0.0.1:<GO2_UI_PORT> (DNS rebinding cannot pass), and a
   POST and the WebSocket also need that page as their Origin (another site cannot send). Anything
