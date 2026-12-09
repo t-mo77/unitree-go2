@@ -26,7 +26,7 @@ class Command:
     parameter: Optional[dict] = None
 
     def __post_init__(self):
-        if self.api_id == CLASSIC_WALK and self.parameter is None:   # 入る向き（このアプリはこれだけを送る）
+        if self.api_id == CLASSIC_WALK and self.parameter is None:   # 省略時は ClassicWalk を有効にする
             self.parameter = {"data": True}
 
     def __str__(self):

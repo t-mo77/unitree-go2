@@ -3,17 +3,21 @@ const stopButton = document.getElementById("follow-stop");
 const standButton = document.getElementById("follow-stand");
 const lieDownButton = document.getElementById("follow-lie-down");
 const sitButton = document.getElementById("follow-sit");
+const walkModeSelect = document.getElementById("walk-mode-select");
+const walkStateLabel = document.getElementById("go2-walk-state");
 const statusText = document.getElementById("follow-status");
 let currentSocket = null;
 let simulating = false;
 let simHuman = false;
 let postureOperation = null;
 let stopping = false;
+let standing = false;
 
 function updateButtons() {
   const busy = postureOperation !== null || stopping || currentSocket !== null;
   for (const button of [startButton, standButton, lieDownButton, sitButton]) button.disabled = busy;
   stopButton.disabled = stopping;
+  walkModeSelect.disabled = busy || !standing;
 }
 
 async function loadConfig() {
@@ -62,6 +66,11 @@ startButton.addEventListener("click", () => changePosture("/api/stand", "立ち�
 standButton.addEventListener("click", () => changePosture("/api/stand", "立ち上がっています…", "立ち上がりを確認できませんでした"));
 lieDownButton.addEventListener("click", () => changePosture("/api/lie-down", "伏せています…", "伏せたことを確認できませんでした"));
 sitButton.addEventListener("click", () => changePosture("/api/sit", "座っています…", "座ったことを確認できませんでした"));
+walkModeSelect.addEventListener("change", () => {
+  const mode = walkModeSelect.value;
+  walkModeSelect.value = "";
+  if (mode) changePosture(`/api/walk-mode/${mode}`, "歩行モードを切り替えています…", "歩行モードを確認できませんでした");
+});
 
 function startFollow() {
   statusText.textContent = "確認中…";
@@ -498,26 +507,19 @@ function drawPositions(go2, target, simTag, heading, goal, obstacles) {
   const origin = point(gx, gy);
   const tag = point(tx, ty);
 
-  if (obstacles?.points.length) {
-    // LiDAR の点は機体基準（前・左）。Go2 の向きで回してから、地図の座標に重ねる。
+  if (obstacles?.cells?.length) {
+    // 回避判定と同じマスを機体座標から地図座標に戻して塗る。
     const c = Math.cos(yaw), s = Math.sin(yaw);
-    const [low, high] = obstacles.band;
-    const drawCloud = (insideBand, size) => {
-      ctx.beginPath();
-      for (const [x, y, z] of obstacles.points) {
-        if ((low <= z && z <= high) !== insideBand) continue;
-        const [px, py] = point(gx + c * x - s * y, gy + s * x + c * y);
-        ctx.rect(px - size / 2, py - size / 2, size, size);
-      }
-      ctx.fill();
-    };
+    const size = Math.max(2, obstacles.cell_size * scale);
     ctx.save();
-    ctx.fillStyle = color("--muted");
-    ctx.globalAlpha = 0.35;
-    drawCloud(false, 2);
     ctx.fillStyle = color("--stop");
     ctx.globalAlpha = 0.85;
-    drawCloud(true, 3);
+    ctx.beginPath();
+    for (const [x, y] of obstacles.cells) {
+      const [px, py] = point(gx + c * x - s * y, gy + s * x + c * y);
+      ctx.rect(px - size / 2, py - size / 2, size, size);
+    }
+    ctx.fill();
     ctx.restore();
   }
 
@@ -774,6 +776,23 @@ function drawLidar(obstacles) {
   line(ring(range));
   ctx.setLineDash([]);
 
+  // 点群と同じ視点で、回避判定に使うマスを下限の高さに描く。
+  ctx.fillStyle = color("--stop");
+  ctx.globalAlpha = 0.7;
+  ctx.beginPath();
+  const halfCell = (obstacles?.cell_size ?? 0) / 2;
+  for (const [x, y] of obstacles?.cells ?? []) {
+    if (Math.hypot(x, y) > range) continue;
+    const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([dx, dy]) =>
+      project([x + dx * halfCell, y + dy * halfCell, floor]));
+    if (corners.some((p) => !p)) continue;
+    ctx.moveTo(corners[0].x, corners[0].y);
+    for (const p of corners.slice(1)) ctx.lineTo(p.x, p.y);
+    ctx.closePath();
+  }
+  ctx.fill();
+  ctx.globalAlpha = 1;
+
   // 点：奥から手前の順に描く。障害物の判定より上の点は薄くする
   const points = [];
   let count = 0, zLow = Infinity, zHigh = -Infinity;
@@ -896,7 +915,7 @@ function renderLidar(obstacles, disconnected) {
   latestObstacles = disconnected ? null : obstacles;
   const cloud = latestObstacles;
   const status = disconnected ? "通信断" : cloud
-    ? (cloud.nearest != null ? "受信中・障害物候補あり" : "受信中・障害物候補なし")
+    ? (cloud.nearest != null ? "受信中・障害物マスあり" : "受信中・障害物マスなし")
     : "点群を受信していません";
   if (lidarStatus.textContent !== status) lidarStatus.textContent = status;
   lidarNearest.textContent = cloud?.nearest == null ? "—"
@@ -909,6 +928,12 @@ function renderLidar(obstacles, disconnected) {
 lidarRange.addEventListener("change", () => drawLidar(latestObstacles));
 
 function renderPositions(data, disconnected = false) {
+  const walkState = disconnected ? null : data.walk_state;
+  standing = walkState?.standing === true;
+  walkStateLabel.textContent = walkState
+    ? `${walkState.label ?? "歩行状態不明"} (${walkState.code})`
+    : (disconnected ? "通信断" : "受信待ち");
+  updateButtons();
   const { go2 = null, uwb = null, sim_tag: simTag = null, obstacles = null, heading = null, goal = null } = data;
   lidarEnabled.textContent = data.lidar_enabled == null ? "—" : data.lidar_enabled ? "PC 回避 ON" : "PC 回避 OFF";
   renderLidar(obstacles, disconnected);

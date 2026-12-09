@@ -303,6 +303,7 @@ class BridgeCore(ClassicWalkState):
             return
         code = self.error_code
         posture = state_from_error_code(code)
+        classic = self.classic_walk_flag(api_id, parameter, posture)
         if api_id == STAND_UP and posture == LYING:
             self._go(FIXED_STAND, sim)
             self._finish(now, STAND_S, 1002)
@@ -322,9 +323,10 @@ class BridgeCore(ClassicWalkState):
             self._go(TROTTING, sim + RISE_WALK_S)
             self._finish(now, STAND_S, 1013)
             self._note(f"{name}（Gazebo では伏せからの立ち上がりで代用）")
-        elif api_id in GESTURES and posture == STANDING or self.takes_classic_walk(api_id, parameter, posture):
+        elif (api_id in GESTURES and posture == STANDING) or classic is not None:
             self._stop(sim)
-            self.classic |= api_id == CLASSIC_WALK
+            if classic is not None:
+                self.classic = classic
             self._finish(now, GAIT_S if api_id == CLASSIC_WALK else GESTURE_S, 1013)
             self._note(f"{name}（Gazebo では再現なし）")
         elif api_id == MOVE and code in (1013, 1015):

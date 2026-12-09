@@ -1,10 +1,11 @@
-"""いつも公式の ClassicWalk（api 2049、{"data": true}）で歩く：立つたびに入れ、追尾の前と間も Classic（2010）に保つ。"""
+"""ClassicWalk の既定動作と、追尾の歩行モード切り替え。"""
 
 import logging
 import threading
 from types import SimpleNamespace
 
 import pytest
+from fastapi.testclient import TestClient
 
 from go2_nl_control.actions import (ACTIONS, BALANCE_STAND, CLASSIC, CLASSIC_WALK, HELLO, LYING, MOVE, STAND_UP,
                                     STANDING)
@@ -44,9 +45,9 @@ def test_fake_go2_reports_classic_and_still_walks():
     assert sim.x > 0.1 and sim.error_code == 1015 and sim.reported_code == CLASSIC
 
 
-@pytest.mark.parametrize("posture,parameter", [(LYING, ON), (STANDING, '{"data": false}'), (STANDING, "{}"),
+@pytest.mark.parametrize("posture,parameter", [(LYING, ON), (STANDING, '{"data": 1}'), (STANDING, "{}"),
                                                (STANDING, "")])
-def test_classic_walk_is_taken_only_standing_with_data_true(posture, parameter):
+def test_classic_walk_requires_standing_and_a_boolean_flag(posture, parameter):
     sim = SimGo2(posture=posture)
     sim.handle(CLASSIC_WALK, parameter, 0.0)
     assert not sim.classic and CLASSIC_WALK not in sim.accepted
@@ -61,6 +62,17 @@ def test_bridge_takes_classic_walk_as_pretend():
     assert b.step(10.0) is None                        # controller には何も送らない（歩き方は同じ）
     b.step(12.0)
     assert b.classic and b.error_code == 1013 and b.reported_code == CLASSIC
+
+
+@pytest.mark.parametrize("make", [lambda: SimGo2(posture=STANDING), standing_core])
+def test_simulated_go2_can_leave_classic_walk(make):
+    robot = make()
+    robot.handle(CLASSIC_WALK, ON, 10.0)
+    robot.step(12.0)
+    assert robot.reported_code == CLASSIC
+    robot.handle(CLASSIC_WALK, '{"data": false}', 12.0)
+    robot.step(14.0)
+    assert robot.reported_code == 1013
 
 
 # ---- 追従のページ（voice_ltl/follow.py） ----
@@ -87,6 +99,41 @@ def test_stand_puts_a_standing_go2_in_classic_walk(walker, monkeypatch, after, a
 
 def test_stand_sends_nothing_when_already_classic(walker):  # noqa: F811
     assert walker.stand() == "Go2 は立っています" and sent(walker) == []
+
+
+def test_walk_mode_applies_and_still_leaves_classic_off_when_following(walker, monkeypatch):
+    monkeypatch.setattr(follow, "CLASSIC_WAIT_S", 0)
+    app = follow.create_follow_app(walker, 8810, walker.positions)
+    page = "http://localhost:8810"
+    client = TestClient(app, base_url=page, headers={"origin": page})
+    path = "/api/walk-mode"
+    walker.positions.stationary_after.return_value = False
+    assert client.post(f"{path}/standard").status_code == 409
+    assert sent(walker) == [] and walker.classic_walk
+
+    walker.positions.stationary_after.return_value = True
+    assert client.post(f"{path}/standard").status_code == 409  # The robot still reports Classic.
+    assert walker.classic_walk
+    walker.link.error_code.side_effect = [CLASSIC, AGILE]
+    assert client.post(f"{path}/standard").status_code == 200
+    assert sent(walker)[-1] == Command(CLASSIC_WALK, {"data": False})
+    assert not walker.classic_walk
+
+    walker.link.error_code.side_effect = None
+    walker.link.error_code.return_value = AGILE
+    walker.link.send.reset_mock()
+    assert walker.stand() == "Go2 は立っています"
+    walker.owner = threading.Event()
+    assert client.post(f"{path}/classic").status_code == 409
+    for _ in range(10):
+        walker._tick(0.1)
+    assert sent(walker) and all(cmd.api_id == MOVE for cmd in sent(walker))
+    assert client.post(f"{path}/unsupported").status_code == 422
+    walker.owner = None
+    walker.link.error_code.side_effect = [AGILE, CLASSIC]
+    assert client.post(f"{path}/classic").status_code == 200
+    assert sent(walker)[-1] == Command(CLASSIC_WALK)
+    assert walker.classic_walk
 
 
 @pytest.mark.parametrize("after,notice", [(CLASSIC, ""), (AGILE, follow.CLASSIC_NOT_ENTERED)])

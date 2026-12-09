@@ -1,3 +1,4 @@
+import json
 import math
 import threading
 from types import SimpleNamespace
@@ -36,7 +37,7 @@ def test_positions_are_available_before_start_and_expire(monkeypatch):
     monkeypatch.setattr(follow, "time", SimpleNamespace(monotonic=lambda: clock.now))
     positions = follow.FollowPositions.__new__(follow.FollowPositions)
     pose = SimpleNamespace(position=[2, 3], imu_state=SimpleNamespace(rpy=[0, 0, math.pi / 2]),
-                           velocity=[0, 0, 0], yaw_speed=0)
+                           velocity=[0, 0, 0], yaw_speed=0, error_code=follow.CLASSIC)
     remote = SimpleNamespace(distance_est=2, orientation_est=-math.pi / 2, channel=0, error_state=0)
     positions.on_pose(pose)
     positions.on_uwb(remote)
@@ -53,6 +54,7 @@ def test_positions_are_available_before_start_and_expire(monkeypatch):
     assert response.headers["cache-control"] == "no-store"
     data = response.json()
     assert data["go2"] == [2, 3, 0]
+    assert data["walk_state"] == {"code": follow.CLASSIC, "label": "ClassicWalk", "standing": True}
     assert data["uwb"]["position"] == pytest.approx([4, 3])
     assert data["uwb"]["channel"] == 0
     track.start.assert_not_called()
@@ -205,6 +207,7 @@ def walker():
     positions = Mock()
     positions.lidar_settings = None
     positions.measurement.return_value = (3.0, 0.0)
+    positions.measurement_during_gap.return_value = None
     return follow.WalkToUwb(link, positions, side=follow.side_config({"FOLLOW_SIDE": "behind"}))
 
 
@@ -568,7 +571,7 @@ def test_motion_telemetry_must_report_fresh_stationary_samples(monkeypatch):
     monkeypatch.setattr(follow, "time", SimpleNamespace(monotonic=lambda: clock.now))
     positions = follow.FollowPositions.__new__(follow.FollowPositions)
     pose = SimpleNamespace(position=[0, 0], imu_state=SimpleNamespace(rpy=[0, 0, 0]),
-                           velocity=[0, 0, 0], yaw_speed=0.4)
+                           velocity=[0, 0, 0], yaw_speed=0.4, error_code=follow.CLASSIC)
     positions.on_pose(pose)
     assert not positions.stationary_after(0)
     pose.yaw_speed = 0
@@ -607,6 +610,59 @@ def test_positions_measurement_drops_stale_and_errors(monkeypatch):
     assert positions.measurement() is None
     positions.on_uwb(SimpleNamespace(distance_est=2, orientation_est=0.5, channel=0, error_state=3))
     assert positions.measurement() is None
+
+
+def test_follow_bridges_short_uwb_dropouts_and_stops_at_deadline(walker, monkeypatch):
+    clock = SimpleNamespace(now=5.0)
+    monkeypatch.setattr(follow, "time", SimpleNamespace(
+        monotonic=lambda: clock.now, time=lambda: clock.now, sleep=lambda seconds: None))
+    positions = follow.FollowPositions.__new__(follow.FollowPositions)
+    positions.pose = (clock.now, (0.0, 0.0, 0.0))
+    remote = SimpleNamespace(distance_est=3.0, orientation_est=0.0, channel=0, error_state=0)
+    positions.on_uwb(remote)
+    walker.positions = positions
+    walker._tick(1.0)
+    assert walker.velocity[0] > follow.UWB_GAP_MAX_SPEED
+
+    clock.now = 5.6
+    walker.link.pose.return_value = (0.25, 0.0, math.pi / 6)
+    assert positions.measurement() is None
+    assert positions.measurement_during_gap(walker.link.pose()) == pytest.approx((2.75, -math.pi / 6))
+    walker._tick(0.1)
+    assert walker.link.send.call_args.args[0].api_id == follow.MOVE
+    assert 0.0 < walker.velocity[0] <= follow.UWB_GAP_MAX_SPEED
+    assert "再受信" in walker.message
+
+    remote.error_state = 3
+    clock.now = 5.8
+    positions.on_uwb(remote)
+    walker._tick(0.1)
+    assert walker.link.send.call_args.args[0].api_id == follow.MOVE
+
+    clock.now = 6.01
+    positions.on_uwb(remote)
+    walker._tick(0.1)
+    assert walker.link.send.call_args.args[0] == STOP
+    assert "見失いました" in walker.message
+
+    remote.error_state = 0
+    positions.pose = (clock.now, (0.25, 0.0, 0.0))
+    walker.link.pose.return_value = positions.pose[1]
+    positions.on_uwb(remote)
+    walker._tick(0.1)
+    assert walker.link.send.call_args.args[0].api_id == follow.MOVE
+
+    # The grace period still respects the LiDAR stop and requires fresh UWB to restart.
+    positions.lidar_settings = follow.FollowLidarSettings(enabled=True, min_height_cm=-25, max_height_cm=40)
+    clock.now = 6.1
+    remote.error_state = 3
+    positions.on_uwb(remote)
+    walker._tick(0.1)
+    assert walker.link.send.call_args.args[0] == STOP
+    assert "LiDAR" in walker.message
+    walker.link.send.reset_mock()
+    walker._tick(0.1)
+    walker.link.send.assert_not_called()
 
 
 def test_simulation_endpoints():
@@ -701,23 +757,62 @@ def test_lidar_snapshot_in_robot_coordinates_with_nearest_and_front_free(monkeyp
     positions.lidar_settings = settings
     points = square(2.0, 0.0)
     tall = np.column_stack([points, np.full(len(points), 0.8)])   # 判定より上の点も表示には出る
-    positions.cloud = (clock.now, points, tall, settings)
+    positions.cloud = follow.FollowCloud(clock.now, points, tall, settings)
     obstacles = positions.snapshot()["obstacles"]
     assert obstacles["front_free"] == pytest.approx(2.0 - 0.225 - 0.35)
     assert obstacles["nearest"] == pytest.approx(1.775, abs=0.01)
     assert obstacles["nearest_bearing"] == pytest.approx(0, abs=0.03)
     np.testing.assert_allclose(obstacles["points"], tall, atol=0.0051)
     assert obstacles["band"] == [PerceptionConfig().z_min, PerceptionConfig().z_max]
-    positions.cloud = (clock.now, np.empty((0, 2)), np.empty((0, 3)), settings)
+    positions.cloud = follow.FollowCloud(clock.now, np.empty((0, 2)), np.empty((0, 3)), settings)
     assert positions.snapshot()["obstacles"] == {
-        "points": [], "band": [PerceptionConfig().z_min, PerceptionConfig().z_max],
+        "points": [], "cells": [], "cell_size": 0.05, "band": [PerceptionConfig().z_min, PerceptionConfig().z_max],
         "nearest": None, "nearest_bearing": None, "front_free": None}
     clock.now += 1
     assert positions.snapshot()["obstacles"] is None
 
 
+def test_lidar_map_keeps_cells_fixed_as_go2_moves_and_expires_them(monkeypatch):
+    clock = SimpleNamespace(now=5.0)
+    monkeypatch.setattr(follow, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    positions = follow.FollowPositions.__new__(follow.FollowPositions)
+    positions.uwb = None
+    positions.perception = PerceptionConfig(lidar_x=0, lidar_z=0)
+    positions.lidar_settings = follow.default_lidar_settings(positions.perception)
+    scan = np.array([[1.0, 0.0, 0.1], [1.0, 0.0, 0.9]])
+    monkeypatch.setattr(follow.point_cloud2, "read_points", lambda *a, **kw: dict(zip("xyz", scan.T)))
+    positions.pose = (clock.now, (0.0, 0.0, 0.0))
+    positions.on_cloud(None)
+    np.testing.assert_allclose(positions.obstacles(), [[1.0, 0.0]])
+
+    # It leaves the height band in the current scan. The old cell remains in the map,
+    # even after translating and rotating the body frame.
+    scan = scan[1:]
+    clock.now = 5.4
+    positions.pose = (clock.now, (0.2, 0.0, math.pi / 2))
+    positions.on_cloud(None)
+    np.testing.assert_allclose(positions.obstacles(), [[0.0, -0.8]], atol=1e-8)
+    track = Mock(spec=follow.WalkToUwb)
+    track.plan.return_value = track.goal_position.return_value = None
+    app = follow.create_follow_app(track, 8810, positions)
+    position = next(route.endpoint for route in app.routes if route.path == "/api/position")
+    assert json.loads(position().body)["obstacles"]["cells"] == [[0.0, -0.8]]
+
+    for stamp in (5.8, 6.2):
+        clock.now = stamp
+        positions.pose = (clock.now, (0.2, 0.0, math.pi / 2))
+        positions.on_cloud(None)
+    assert positions.obstacles().shape == (0, 2)
+    assert positions.obstacle_snapshot()["cells"] == []
+
+    clock.now = 6.8
+    assert positions.obstacles() is None
+    assert positions.obstacle_snapshot() is None
+
+
 def test_lidar_web_settings_apply_to_the_next_cloud(walker, monkeypatch):
     positions = follow.FollowPositions.__new__(follow.FollowPositions)
+    positions.pose = None
     positions.perception = PerceptionConfig(lidar_x=0, lidar_z=0)
     defaults = follow.FollowLidarSettings(min_height_cm=-25, max_height_cm=40)
     positions.lidar_defaults = positions.lidar_settings = defaults

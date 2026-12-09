@@ -225,7 +225,7 @@ body.follow {
     overflow-y: auto;
   }
 }
-@media (max-width: 640px) {
+@media (max-width: 860px) {
   .fbar { flex-wrap: wrap; padding: 8px 12px; gap: 8px; }
   .fstatus { order: 3; flex-basis: 100%; }
   .fbar-controls { flex: 1 1 auto; flex-wrap: wrap; justify-content: flex-end; }

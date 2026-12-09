@@ -29,6 +29,11 @@
       </div>
       <button id="follow-start" type="button" class="fbtn fbtn-primary">追尾開始</button>
       <button id="follow-stop" type="button" class="fbtn fbtn-stop">止まる</button>
+      <select id="walk-mode-select" class="fbtn" aria-label="歩行モードを切り替える" disabled>
+        <option value="">歩行モード変更</option>
+        <option value="classic">ClassicWalk にする</option>
+        <option value="standard">ClassicWalk を解除する</option>
+      </select>
       <div class="fposture" role="group" aria-label="Go2 の姿勢">
         <button id="follow-stand" type="button" class="fbtn">立つ</button>
         <button id="follow-lie-down" type="button" class="fbtn">伏せる</button>
@@ -38,18 +43,19 @@
   </header>
 
   <main class="fmain">
-    <section class="fpane fpane-map" aria-label="Go2 とリモコンの位置、LiDAR 点群">
+    <section class="fpane fpane-map" aria-label="Go2 とリモコンの位置、LiDAR の障害物マス">
       <div class="fmap-view">
-        <canvas id="follow-map" class="fmap" role="img" aria-label="Go2 とリモコンの位置、LiDAR 点群を上から見た図"></canvas>
+        <canvas id="follow-map" class="fmap" role="img" aria-label="Go2 とリモコンの位置、障害物マスを上から見た図"></canvas>
         <div class="foverlay ftop">
           <span class="fchip">位置地図</span>
           <span class="fchip"><i class="fkey fkey-uwb"></i>リモコン</span>
           <span class="fchip"><i class="fkey fkey-goal"></i>目標</span>
-          <span class="fchip"><i class="fkey fkey-lidar"></i>LiDAR（判定高さ）</span>
+          <span class="fchip"><i class="fkey fkey-lidar"></i>障害物マス</span>
           <span id="sim-hint" class="fchip" hidden>クリックでリモコンを移動</span>
         </div>
         <dl class="foverlay fbottom ffacts">
           <div><dt>Go2</dt><dd id="go2-position">—</dd></div>
+          <div><dt>歩行状態</dt><dd id="go2-walk-state">受信待ち</dd></div>
           <div><dt>リモコン</dt><dd id="uwb-position">—</dd></div>
           <div><dt>距離</dt><dd id="uwb-relative">—</dd></div>
           <div id="go2-speed-fact" hidden><dt>Go2 実測速度</dt><dd id="go2-speed">—</dd></div>
@@ -117,7 +123,7 @@
       <canvas id="lidar-map" class="fmap flidar-map" role="img" aria-label="Go2 を中央にした点群の 3D 表示。ドラッグで視点を回せる。色は高さ"></canvas>
       <dl class="flidar-facts">
         <div><dt>表示点</dt><dd id="lidar-count">—</dd></div>
-        <div><dt>最寄りの判定点</dt><dd id="lidar-nearest">—</dd></div>
+        <div><dt>最寄りの障害物マス</dt><dd id="lidar-nearest">—</dd></div>
         <div><dt>前方の空き</dt><dd id="lidar-clearance">—</dd></div>
         <div><dt>点の高さ</dt><dd id="lidar-height">—</dd></div>
       </dl>
@@ -125,7 +131,7 @@
         <summary>障害物設定 <span id="lidar-enabled">—</span></summary>
         <form id="lidar-settings">
           <fieldset id="lidar-fields" disabled>
-            <label><input type="checkbox" name="enabled"> PC の LiDAR 点群で障害物を回避する</label>
+            <label><input type="checkbox" name="enabled"> PC の障害物マスで回避する</label>
             <p>実機では Go2 本体の回避も働きます。設定は追尾を停止してから適用してください。</p>
             <div class="flidar-inputs">
               <label>高さの下限 (cm)<input type="number" name="min_height_cm" min="-80" max="150" step="any" required></label>

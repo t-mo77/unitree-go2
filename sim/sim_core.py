@@ -113,14 +113,17 @@ class ClassicWalkState:
         return CLASSIC if self.classic and self.error_code in (1013, 1015) else self.error_code
 
     @staticmethod
-    def takes_classic_walk(api_id: int, parameter: str, posture: str) -> bool:
-        """立っているときの ClassicWalk {"data": true} か（このアプリはこれだけを送る。ほかは受け付けない）。"""
+    def classic_walk_flag(api_id: int, parameter: str, posture: str) -> Optional[bool]:
+        """立っているときの ClassicWalk の切り替え値。対象外や不正な指令では None。"""
         if api_id != CLASSIC_WALK or posture != STANDING:
-            return False
+            return None
         try:
-            return json.loads(parameter) == {"data": True}
+            body = json.loads(parameter)
         except ValueError:
-            return False
+            return None
+        if isinstance(body, dict) and body.keys() == {"data"} and isinstance(body["data"], bool):
+            return body["data"]
+        return None
 
 
 class SimGo2(ClassicWalkState):
@@ -160,6 +163,7 @@ class SimGo2(ClassicWalkState):
         if now < self._busy_until - _EPS:        # 動作中は受け付けない
             return
         posture = self.posture
+        classic = self.classic_walk_flag(api_id, parameter, posture)
         if api_id == STAND_UP and posture == LYING:
             self._start(api_id, now, 1.5, 1002)
         elif api_id == BALANCE_STAND and self.error_code in (1002, 1013):
@@ -172,11 +176,12 @@ class SimGo2(ClassicWalkState):
             self._start(api_id, now, 2.0, 1007)
         elif api_id == RISE_SIT and posture == SITTING:
             self._start(api_id, now, 1.5, 1013)
-        elif api_id in GESTURES and posture == STANDING or self.takes_classic_walk(api_id, parameter, posture):
+        elif (api_id in GESTURES and posture == STANDING) or classic is not None:
             self._set_vel((0.0, 0.0, 0.0), now)
             if self.error_code == 1015:          # 歩きながらでも、受け付けたら止まって 1013 に戻る
                 self.error_code = 1013
-            self.classic |= api_id == CLASSIC_WALK
+            if classic is not None:
+                self.classic = classic
             self._start(api_id, now, GAIT_S if api_id == CLASSIC_WALK else GESTURE_S, self.error_code)
         elif api_id == MOVE and self.error_code in (1013, 1015):
             try:
