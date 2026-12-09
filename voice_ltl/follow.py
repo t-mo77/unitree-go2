@@ -641,8 +641,10 @@ class WalkToUwb:
             if not self.halt.is_set():
                 check_robot(self.link)
             while executor.busy and not self.halt.is_set():
-                reading = self.link.reading(time.time())
-                env = SENSOR_LOST if SENSOR_LOST in (reading.front, reading.back) else CLEAR
+                # その場の旋回は /sportmodestate の向きだけで測る（障害物の判定 BLOCKED は前進にだけ効く）。
+                # link.reading は使わない：追尾のページの RosLink は LiDAR を購読しないので、シミュレーション
+                # （PC が判定する）では、いつも途切れになり、15 秒で中止してしまう
+                env = CLEAR if self.link.state_fresh(time.time()) else SENSOR_LOST
                 for command in executor.tick(time.monotonic(), env, self.link.pose()):
                     if not self._send_motion(command):
                         break

@@ -14,7 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from go2_nl_control.actions import BALANCE_STAND, LYING, MOVE, STAND_UP, STANDING, STOP_MOVE
-from go2_nl_control.supervisor import CLEAR
+from go2_nl_control.supervisor import CLEAR, SENSOR_LOST
 from voice_ltl import follow
 from voice_ltl.notify import MockNotifier
 from voice_ltl.sensing import Reading
@@ -150,6 +150,7 @@ class TurnLink:
         self.z = 0.0
         self.t = time.monotonic()
         self.sent = []
+        self.fresh = True   # /sportmodestate が届いている
 
     def _advance(self):
         now = time.monotonic()
@@ -160,7 +161,7 @@ class TurnLink:
         pass
 
     def state_fresh(self, now):
-        return True
+        return self.fresh
 
     def posture(self):
         return self._posture
@@ -174,7 +175,9 @@ class TurnLink:
             return (0.0, 0.0, self.yaw)
 
     def reading(self, now):
-        return Reading(CLEAR, CLEAR, None, None)
+        # 追尾のページの RosLink は LiDAR を購読しない（subscribe_lidar=False）。シミュレーション
+        # （obstacle_authority="pc"）では、点群が来ないので、いつも途切れと答える
+        return Reading(SENSOR_LOST, SENSOR_LOST, None, None)
 
     def send(self, command):
         with self.lock:
@@ -214,6 +217,22 @@ def test_turn_left_turns_ninety_degrees_and_stops():
     assert 89.0 <= abs(track.link.yaw) * 180 / 3.141592653589793 < 135.0
     assert track.link.sent[-1] == STOP_MOVE and track.link.z == 0.0
     assert MOVE in track.link.sent
+
+
+def test_turn_holds_while_the_go2_state_is_not_arriving():
+    # 旋回は /sportmodestate の向きで測る。途切れている間は回らずに待ち、届けば続ける（LiDAR は見ない）
+    track = turner()
+    motion = follow.WatchMotion(track)
+    motion.turn_left(90.0, motion.generation())
+    track.link.fresh = False
+    time.sleep(0.3)
+    held = track.link.pose()[2]
+    time.sleep(0.3)
+    assert track.turning and track.link.z == 0.0 and track.link.pose()[2] == held
+    track.link.fresh = True
+    wait_turn(track)
+    assert motion.status() == "done"
+    assert 89.0 <= abs(track.link.yaw) * 180 / 3.141592653589793 < 135.0
 
 
 def test_turn_left_stands_up_first_from_lying(monkeypatch):
