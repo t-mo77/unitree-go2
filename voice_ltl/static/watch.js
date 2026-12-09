@@ -8,9 +8,10 @@ const STATE_TEXT = {
   confirming: "確かめ待ち",
   alerted: "転倒を検知",
 };
-const SESSION_TEXT = {
-  idle: "空いている", done: "空いている", error: "空いている",
-  thinking: "考え中", executing: "動作中", waiting: "待機中", transcribing: "書き起こし中",
+// motion_status：追尾のページと分け合う Go2 の空き具合（voice_ltl/follow.py の WatchMotion.status）
+const MOTION_TEXT = {
+  idle: "空いている", done: "空いている", error: "空いている", stopped: "空いている",
+  busy: "追尾・動作中",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -110,7 +111,7 @@ function render() {
   $("now").disabled = snap.state !== "waiting";
   $("ack").hidden = snap.state !== "alerted";
   $("vision").textContent = snap.vision;
-  $("session").textContent = SESSION_TEXT[snap.session_status] || snap.session_status;
+  $("motion").textContent = MOTION_TEXT[snap.motion_status] || snap.motion_status;
 
   syncList($("shots"), snap.shots, (s) => s.id, shotCard);
   $("shots-empty").hidden = snap.shots.length > 0;

@@ -1,7 +1,10 @@
 """Speech to text with faster-whisper (Japanese).
 
-A press with no speech must give "" (UI-2): Whisper otherwise makes up text such as
-「ご視聴ありがとうございました」, which would end the running plan as a new instruction. So
+Used by the tracking page's voice commands (「来て」「止まって」, behind POST /api/voice through
+voice_ltl.voice_command.VoiceListener).
+
+A recording with no speech must give "" (UI-2): Whisper otherwise makes up text such as
+「ご視聴ありがとうございました」, which would be taken as a command. So
 segments Whisper itself marks as no speech are dropped, and a result made only of the phrases
 it makes up (HALLUCINATIONS) is empty. Measured with the small model (int8): faint noise gives
 that phrase at no_speech_prob 0.87-0.93 but avg_logprob -0.86 to -0.98, while a clear 「止まって」
@@ -52,9 +55,10 @@ def _is_speech(segment) -> bool:
 
 
 class Transcriber:
-    def __init__(self, model_size: str = "small", compute_type: str = "int8"):
+    def __init__(self, model_size: str = "small", compute_type: str = "int8", cpu_threads: int = 0):
         self.model_size = model_size
         self.compute_type = compute_type
+        self.cpu_threads = cpu_threads  # 0: faster-whisper's default
         self._model = None  # loaded on first real use, or by load()
         self._load_lock = threading.Lock()
         self.last_load_seconds: float | None = None  # model load of the latest call; None if none
@@ -67,7 +71,8 @@ class Transcriber:
                 from faster_whisper import WhisperModel
 
                 self._model = WhisperModel(self.model_size, compute_type=self.compute_type,
-                                           device=os.environ.get("WHISPER_DEVICE", "auto"))
+                                           device=os.environ.get("WHISPER_DEVICE", "auto"),
+                                           cpu_threads=self.cpu_threads)
         return time.monotonic() - loading
 
     @staticmethod
@@ -99,6 +104,8 @@ class Transcriber:
             return ""
         if self._model is None:
             self.last_load_seconds = self.load()
+        # beam_size は 5 のまま。beam_size=1 と without_timestamps=True は、small で「止まって」を
+        # 「と待って」と書くことがあった（5 回のうち 1 回。docs/follow_voice.md）
         segments, _ = self._model.transcribe(
             io.BytesIO(audio), language="ja", vad_filter=False, beam_size=5
         )

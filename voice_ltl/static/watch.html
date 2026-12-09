@@ -6,6 +6,16 @@
   <title>見守り — Go2</title>
   <link rel="stylesheet" href="/static/style.css">
   <style>
+    /* the header (style.css keeps only the tracking page's rules) */
+    .brand { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; min-width: 0; }
+    .brand-sub { font-size: 13px; color: var(--muted); }
+    .topbar-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .pill { display: inline-flex; align-items: center; gap: 8px; height: 32px; padding: 0 14px;
+            border-radius: 999px; font-size: 13px; white-space: nowrap; color: var(--text); text-decoration: none; }
+    .pill .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: 0 0 auto; }
+    .link { background: var(--surface); border: 1px solid var(--line); }
+    .link[data-tone="ok"] .dot { background: var(--ok); }
+    @media (max-width: 640px) { .brand-sub { display: none; } .topbar-right { gap: 8px; } }
     .watch-grid { display: grid; gap: 16px; }
     .watch-card { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px; }
     .watch-card h2 { font-size: 15px; margin: 0 0 10px; color: var(--text); }
@@ -49,7 +59,7 @@
       </div>
       <div class="topbar-right">
         <span id="link" class="pill link" data-tone="off"><span class="dot" aria-hidden="true"></span><span id="link-text">つないでいます…</span></span>
-        <a class="pill" href="/">声の操作へ</a>
+        <a class="pill link" href="/">追尾へ</a>
       </div>
     </div>
   </header>
@@ -63,7 +73,7 @@
         <button id="toggle" type="button" class="primary">見守りを始める</button>
         <button id="now" type="button">今すぐ見回す</button>
       </div>
-      <div class="watch-meta">AI：<span id="vision">—</span> ／ 声の操作：<span id="session">—</span></div>
+      <div class="watch-meta">AI：<span id="vision">—</span> ／ Go2：<span id="motion">—</span></div>
     </section>
 
     <section class="watch-card" aria-labelledby="alerts-title">

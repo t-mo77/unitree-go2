@@ -1,5 +1,7 @@
 # Gazebo Harmonic（ROS 2 Jazzy）の Go2 を動かせるかの試し（Task 15b の記録）
 
+> この記録は、声のページのころ（2026-11-04）のものです。文中の `app` のコンテナは、今の追尾のページの `follow` にあたります（`voice_ltl.server` は声のページのサーバーで、ブランチ `backup/main-with-voice-page` に残っています）。
+
 - 試した日：2026-11-04
 - 場所：この Mac（Apple Silicon、arm64）の Docker Desktop。CPU 8、メモリ 8 GB、GPU なし。
 - 土台のイメージ：`ros:jazzy-ros-base-noble`（Ubuntu 24.04、arm64）。app コンテナ（`go2-voice-ltl:dev`、Humble）とは別のイメージ（`go2-voice-ltl-gazebo:dev`）。

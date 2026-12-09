@@ -3,7 +3,7 @@
 実機の状態表（actions._ERROR_CODE_TO_STATE）に合わせた error_code の遷移、
 速度の積分、箱との衝突、箱の LiDAR 点群を持つ。時刻は呼び出し側が渡す。
 
-名前つきの物（SimGo2.objects：box_1・chair_1 など）は、画面のボタンで置く箱（boxes）とは別に持つ。
+名前つきの物（SimGo2.objects：box_1・chair_1 など）は、/sim/obstacles で置く箱（boxes）とは別に持つ。
 物も衝突と LiDAR 点群には入るが、/sim/world と clear_boxes には入らない（R22）。
 FakeCamera は Gazebo の logical camera と同じ視野（120°、0.1〜8 m）で物を見て、見た物を覚えておく。
 """
@@ -278,7 +278,7 @@ class SimGo2(ClassicWalkState):
         return box
 
     def clear_boxes(self) -> None:
-        """画面のボタンで置いた箱だけをどける（名前つきの物はそのまま）。"""
+        """/sim/obstacles で置いた箱だけをどける（名前つきの物はそのまま）。"""
         self.boxes.clear()
         self.collided = False
 

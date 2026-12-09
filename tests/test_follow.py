@@ -372,7 +372,7 @@ def test_real_follow_refuses_to_start_when_onboard_avoidance_is_unavailable(monk
     run = Mock()
     monkeypatch.setattr(follow, "RosLink", ros_link)
     monkeypatch.setattr(follow.uvicorn, "run", run)
-    monkeypatch.setattr(follow, "_preload", Mock())
+    monkeypatch.setenv("FOLLOW_VOICE", "0")   # 音声認識のモデルを読まない
 
     with pytest.raises(SystemExit, match="障害物回避が無効"):
         follow.main()
@@ -674,14 +674,14 @@ def test_simulation_endpoints():
     app = follow.create_follow_app(track, 8810, Mock(), sim=sim)
     client = TestClient(app, base_url=PAGE, headers={"origin": PAGE})
     assert client.get("/api/config").json() == {"control": "own", "sim": True, "camera": False, "voice": False,
-                                                   "fall": False}
+                                                   "fall": False, "watch": False}
     assert client.post("/api/sim/uwb", json={"x": 1, "y": 2}).json() == {"position": [1.0, 2.0]}
     sim.place.side_effect = ValueError("遠すぎます")
     assert client.post("/api/sim/uwb", json={"x": 99, "y": 0}).status_code == 400
     assert client.post("/api/sim/stand").status_code == 200
     real = TestClient(follow.create_follow_app(track, 8810, Mock()), base_url=PAGE, headers={"origin": PAGE})
     assert real.get("/api/config").json() == {"control": "own", "sim": False, "camera": False, "voice": False,
-                                              "fall": False}
+                                              "fall": False, "watch": False}
     assert real.get("/api/camera").status_code == 204
     assert real.post("/api/stand").json() == {"message": "Go2 が立ちました"}
     assert real.post("/api/sim/uwb", json={"x": 1, "y": 2}).status_code in (404, 405)
@@ -872,6 +872,7 @@ def test_walks_on_again_when_the_person_resumes(walker, monkeypatch):
     ("こっちに来て", follow.VOICE_COME), ("おいで", follow.VOICE_COME), ("ついてきて", follow.VOICE_COME),
     ("", None), ("こんにちは", None), ("動かないで", None),
     ("ちょっと休憩しようか", follow.VOICE_STOP),
+    ("意見がまとまって", None), ("まとめて", None), ("まとめて止まって", follow.VOICE_STOP),   # NOT_STOP
     ("今日は天気がいいので公園まで行こうと思うんだけど", None),   # 長い会話は指示とみなさない
 ])
 def test_voice_intent(text, intent):

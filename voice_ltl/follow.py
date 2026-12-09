@@ -35,7 +35,8 @@ from unitree_go.msg import SportModeState, UwbState
 
 from go2_nl_control.actions import (ACTIONS, CLASSIC, CLASSIC_WAIT_S, CLASSIC_WALK, LYING, MOVE, SITTING,
                                     STANDING, TO_CLASSIC, state_from_error_code)
-from go2_nl_control.executor import STOP, Command
+from go2_nl_control.executor import STOP, Command, Executor
+from go2_nl_control.supervisor import CLEAR, SENSOR_LOST, Step
 from sim.human import WALK_SPEED
 from voice_ltl.camera import SimCamera, VideoHubCamera
 from voice_ltl.avoid import AvoidConfig, choose_heading, follow_cloud_points, free_length
@@ -45,9 +46,9 @@ from voice_ltl.follow_settings_store import FollowSettingsStore, follow_settings
 from voice_ltl.still_images import StillCamera, load_still_images, placeholder_images
 from voice_ltl.perception_config import perception_config
 from voice_ltl.ros_link import LIDAR_TOPIC, STATE_TIMEOUT, STATE_TOPIC, RosLink
-from voice_ltl.server import (MAX_AUDIO_BYTES, STATIC, LocalOnly, listen_address, sim_mode, ui_port,
-                              wait_ready_seconds)
-from voice_ltl.session import STAND_LOCK
+from voice_ltl.voice_command import MAX_VOICE_BYTES, VoiceListener
+from voice_ltl.watch import add_watch_routes, make_watch, watch_config, watch_loop
+from voice_ltl.web import STATIC, LocalOnly, listen_address, sim_mode, ui_port, wait_ready_seconds
 
 UWB_STATE_TOPIC = "/uwbstate"
 UWB_STATE_TIMEOUT = 1.0
@@ -73,6 +74,10 @@ CONTROL_PERIOD = 0.1  # 自前の制御が Move を送る間隔 [s]（Move は 1
 CLASSIC_CHECK_S = 0.5   # 追尾の間、Go2 が ClassicWalk（error_code 2010）かを見る間隔 [s]
 CLASSIC_RESEND_S = 5.0  # ClassicWalk の送り直しは、この秒数に 1 回まで
 CLASSIC_NOT_ENTERED = "ClassicWalk に入りませんでした（Go2 のソフトが V1.1.6 より前かもしれません）"
+# Standing Lock の error_code：StandUp は終わり、BalanceStand はまだ（姿勢は UNKNOWN）。
+# api_id の BALANCE_STAND（これも 1002）とは別のもの
+STAND_LOCK = 1002
+BUSY_WITH_OTHER = "追尾や立ち上がりが終わってから操作してください"
 WALK_STATE_LABELS = {
     100: "Agile", 1001: "脱力", STAND_LOCK: "立位ロック", 1004: "伏せ", 1007: "おすわり",
     1013: "バランス立ち", 1015: "通常歩行", 1016: "通常走行", 1017: "持久歩行",
@@ -86,6 +91,12 @@ log = logging.getLogger(__name__)
 VOICE_STOP = "stop"    # 追尾を止めて座る
 VOICE_COME = "come"    # 立って追尾を始める
 VOICE_MAX_CHARS = 20   # これより長い文は指示とみなさない（会話を拾って動かないように。「ちょっと休憩しようか」程度は通す）
+VOICE_OFF = "音声認識が使えません"
+VOICE_TOO_LONG = f"音声が長すぎます（{MAX_VOICE_BYTES // 1024} KiB まで）"
+VOICE_OFF_VALUES = ("0", "false", "off", "no")   # FOLLOW_VOICE がこのどれかなら声の操作を切る
+VOICE_ON_VALUES = ("", "1", "true", "on", "yes")
+WHISPER_MODEL = "small"   # WHISPER_MODEL の既定
+WHISPER_THREADS = 2       # WHISPER_THREADS の既定（追尾の制御と同じ PC で動かすので控えめ）
 STOP_PHRASES = ("止まって", "止まれ", "とまって", "とまれ", "止まろう", "とまろう", "停止", "ストップ", "stop",
                 "待て", "待って", "まて", "まって", "やめて", "おすわり", "お座り", "座って", "すわって",
                 "休憩", "きゅうけい", "休もう", "やすもう", "一休み", "ひとやすみ", "おしまい", "終わり", "おわり")
@@ -93,6 +104,9 @@ COME_PHRASES = ("動いて", "うごいて", "こっち来て", "こっちきて
                 "来て", "おいで", "ついてきて", "ついて来て", "付いてきて", "付いて来て",
                 "追いかけて", "追尾開始", "スタート", "行こう", "いこう", "行くよ", "いくよ",
                 "歩こう", "あるこう", "歩くよ", "あるくよ", "出発", "しゅっぱつ")
+# 止める言葉を含むが、止める言葉ではないふだんの言葉（「まとまって」は「とまって」「まって」を含む）。
+# 外してから STOP_PHRASES を見る（「まとめて止まって」は止める）
+NOT_STOP = ("まとめて", "まとまって")
 
 
 def voice_intent(text):
@@ -101,7 +115,10 @@ def voice_intent(text):
                 if not (ch.isspace() or unicodedata.category(ch)[0] in "PSZ"))
     if not t or len(t) > VOICE_MAX_CHARS:
         return None
-    if any(word in t for word in STOP_PHRASES):
+    rest = t
+    for word in NOT_STOP:
+        rest = rest.replace(word, "")
+    if any(word in rest for word in STOP_PHRASES):
         return VOICE_STOP
     if any(word in t for word in COME_PHRASES):
         return VOICE_COME
@@ -676,6 +693,22 @@ def _ramp_up(current, target, step):
     return target
 
 
+def stand_steps(posture, code, classic_walk=True):
+    """伏せ・おすわり・Standing Lock から立つ指令（classic_walk なら最後に ClassicWalk）。
+    姿勢がわからなければ RuntimeError。"""
+    if code == STAND_LOCK:
+        steps = ACTIONS["stand"].sequence[1:]
+    elif posture == SITTING:
+        steps = ACTIONS["rise_sit"].sequence
+    elif posture != LYING:
+        raise RuntimeError("リモコンで Go2 を伏せさせてから立たせてください")
+    else:
+        steps = ACTIONS["stand"].sequence
+    if not classic_walk and steps[-len(TO_CLASSIC):] == TO_CLASSIC:
+        steps = steps[:-len(TO_CLASSIC)]
+    return steps
+
+
 class WalkToUwb:
     """このプログラムが UWB の位置へ Go2 を歩かせる。"""
 
@@ -701,6 +734,10 @@ class WalkToUwb:
         self.standing_up = False
         self.stop_unconfirmed = False
         self.stop_epoch = 0
+        self.moves = 0             # Go2 を動かす操作（追尾開始・立つ・座る・伏せる・見守りの旋回）の通し番号
+        self.turning = False       # 見守りの旋回中か（turn_left）
+        self.turn_result = None    # 最後の旋回："done"・"error"・"stopped"（None はまだ無い・旋回中）
+        self.turn_thread = None
         self.owner = None
         self.thread = None
         self.fault = None
@@ -735,11 +772,13 @@ class WalkToUwb:
                 raise RuntimeError("追尾を開始済みです")
             if self.standing_up:
                 raise RuntimeError("Go2 が立ち上がるまで待ってください")
+            self._end_turn()
             check_robot(self.link)
             if self.positions.measurement() is None:
                 raise RuntimeError("UWB リモコンの測位が届いていません")
             if owner.is_set():
                 raise RuntimeError("ブラウザとの通信が途切れました")
+            self.moves += 1
             self.owner = owner
             self.fault = None
             self.message = "追尾を始めます"
@@ -759,12 +798,16 @@ class WalkToUwb:
             self.thread = threading.Thread(target=self._run, name="go2-walk-to-uwb", daemon=True)
             self.thread.start()
 
-    def stand(self):
+    def stand(self, stop_epoch=None):
+        """stop_epoch：それから止める操作があったら立たない（声の「来て」のあとに「止まる」を押したとき）。"""
         with self.lock:
+            if stop_epoch is not None and self.stop_epoch != stop_epoch:
+                raise RuntimeError(STOPPED)
             if self.stop_unconfirmed:
                 raise RuntimeError(STOP_UNCONFIRMED)
             if self.owner is not None or self.standing_up:
-                raise RuntimeError("追尾や立ち上がりが終わってから操作してください")
+                raise RuntimeError(BUSY_WITH_OTHER)
+            self._end_turn()
             check_robot_state(self.link)
             posture = self.link.posture()
             code = self.link.error_code()
@@ -774,16 +817,9 @@ class WalkToUwb:
                 steps = TO_CLASSIC if self.classic_walk else ()
                 done = "Go2 を ClassicWalk にしました" if self.classic_walk else "Go2 は立っています"
             else:
-                steps, done = ACTIONS["stand"].sequence, "Go2 が立ちました"   # 最後に ClassicWalk
-                if code == STAND_LOCK:
-                    steps = steps[1:]
-                elif posture == SITTING:
-                    steps = ACTIONS["rise_sit"].sequence   # 最後に ClassicWalk
-                elif posture != LYING:
-                    raise RuntimeError("リモコンで Go2 を伏せさせてから立たせてください")
-                if not self.classic_walk and steps[-len(TO_CLASSIC):] == TO_CLASSIC:
-                    steps = steps[:-len(TO_CLASSIC)]
+                steps, done = stand_steps(posture, code, self.classic_walk), "Go2 が立ちました"
             self.halt.clear()
+            self.moves += 1
             self.standing_up = True
         try:
             for api, delay in steps:
@@ -804,6 +840,9 @@ class WalkToUwb:
         with self.lock:
             if self.owner is not None or self.standing_up or self.stop_unconfirmed:
                 raise RuntimeError("追尾や姿勢変更が終わってから歩行モードを切り替えてください")
+            # 人の操作が先：見守りの旋回を止め、止まったかを見る前に数える（見守りがすぐ回り直さないように）
+            self._end_turn()
+            self.moves += 1
             check_robot(self.link)
             if not self.positions.stationary_after():
                 raise RuntimeError("Go2 が立って止まってから歩行モードを切り替えてください")
@@ -834,7 +873,8 @@ class WalkToUwb:
             if self.stop_unconfirmed:
                 raise RuntimeError(STOP_UNCONFIRMED)
             if self.owner is not None or self.standing_up:
-                raise RuntimeError("追尾や立ち上がりが終わってから操作してください")
+                raise RuntimeError(BUSY_WITH_OTHER)
+            self._end_turn()
             check_robot_state(self.link)
             posture = self.link.posture()
             rise = ()
@@ -851,6 +891,7 @@ class WalkToUwb:
             elif posture != STANDING:
                 raise RuntimeError("Go2 の姿勢がわからないため座らせません")
             self.halt.clear()
+            self.moves += 1
             self.standing_up = True
         try:
             if posture == LYING:
@@ -876,7 +917,8 @@ class WalkToUwb:
             if self.stop_unconfirmed:
                 raise RuntimeError(STOP_UNCONFIRMED)
             if self.owner is not None or self.standing_up:
-                raise RuntimeError("追尾や立ち上がりが終わってから操作してください")
+                raise RuntimeError(BUSY_WITH_OTHER)
+            self._end_turn()
             check_robot_state(self.link)
             posture = self.link.posture()
             if posture == LYING:
@@ -891,6 +933,7 @@ class WalkToUwb:
             else:
                 raise RuntimeError("Go2 の姿勢がわからないため伏せさせません")
             self.halt.clear()
+            self.moves += 1
             self.standing_up = True
         try:
             for api, delay in steps:
@@ -903,6 +946,81 @@ class WalkToUwb:
         finally:
             with self.lock:
                 self.standing_up = False
+
+    def turn_left(self, degrees, expect_moves=None):
+        """見守りの見回し：追尾していない Go2 をその場で左に degrees 度回す（裏のスレッドで）。
+        伏せ・おすわりなら、立ってから回る。
+
+        追尾・立ち上がり・旋回の最中か、expect_moves が今の moves と違えば（間に人の操作があった）
+        回らずに False。Go2 の様子で回れなければ RuntimeError。回し始めたら True。
+        追尾開始・立つ・座る・伏せるは、旋回を止めてから行う（人の操作が先）。止める操作（stop）は
+        halt で旋回も止める。旋回のスレッドは self.lock を取らない（_end_turn が待つので）。"""
+        with self.lock:
+            if self.owner is not None or self.standing_up or self.turning:
+                return False
+            if expect_moves is not None and self.moves != expect_moves:
+                return False
+            if self.stop_unconfirmed:
+                raise RuntimeError(STOP_UNCONFIRMED)
+            check_robot_state(self.link)
+            posture = self.link.posture()
+            stand = () if posture == STANDING else stand_steps(posture, self.link.error_code(), self.classic_walk)
+            self.halt.clear()
+            self.moves += 1
+            self.turning = True
+            self.turn_result = None
+            self.turn_thread = threading.Thread(target=self._run_turn, args=(degrees, stand),
+                                                name="go2-watch-turn", daemon=True)
+            self.turn_thread.start()
+            return True
+
+    def _end_turn(self):
+        """見守りの旋回中なら止めて、終わるのを待つ。self.lock の中で呼ぶ。"""
+        thread = self.turn_thread
+        if thread is None or not thread.is_alive():
+            return
+        self.halt.set()
+        thread.join()
+        self._send_stop()
+
+    def _run_turn(self, degrees, stand):
+        executor = Executor(ACTIONS)
+        executor.load([Step("turn_left", degrees)])
+        result = "error"
+        try:
+            for api, delay in stand:
+                if not self._send_motion(Command(api)) or self.halt.wait(delay):
+                    break
+            if not self.halt.is_set():
+                check_robot(self.link)
+            while executor.busy and not self.halt.is_set():
+                # その場の旋回は /sportmodestate の向きだけで測る（障害物の判定 BLOCKED は前進にだけ効く）。
+                # link.reading は使わない：追尾のページの RosLink は LiDAR を購読しないので、シミュレーション
+                # （PC が判定する）では、いつも途切れになり、15 秒で中止してしまう
+                env = CLEAR if self.link.state_fresh(time.time()) else SENSOR_LOST
+                for command in executor.tick(time.monotonic(), env, self.link.pose()):
+                    if not self._send_motion(command):
+                        break
+                if executor.busy:
+                    self.halt.wait(CONTROL_PERIOD)
+            if self.halt.is_set():
+                result = "stopped"
+            elif any(e.startswith("完了") for e in executor.events):
+                result = "done"
+            else:
+                log.info("見守りの旋回を終えられませんでした: %s", executor.events[-1] if executor.events else "")
+        except RuntimeError as exc:
+            log.info("見守りの旋回を終えられませんでした: %s", exc)
+        except Exception:
+            log.exception("見守りの旋回で異常が起きました")
+        finally:
+            if result != "done" and not self.halt.is_set():
+                try:
+                    self._send_stop()
+                except RuntimeError as exc:
+                    log.error("%s", exc)
+            self.turn_result = result
+            self.turning = False
 
     def _run(self):
         try:
@@ -1256,6 +1374,31 @@ class WalkToUwb:
         self.stop()
 
 
+class WatchMotion:
+    """見守り（voice_ltl.watch.Watch）が、追尾（WalkToUwb）と分け合う Go2 を回すための窓口。"""
+
+    def __init__(self, track):
+        self.track = track
+
+    def stop_count(self):
+        """止める操作（画面の「止まる」・「止まって」）の回数。"""
+        return self.track.stop_epoch
+
+    def generation(self):
+        return self.track.moves
+
+    def status(self):
+        t = self.track
+        if t.owner is not None or t.standing_up or t.turning:
+            return "busy"
+        return t.turn_result or "idle"
+
+    def turn_left(self, degrees, expect_gen):
+        if not self.track.turn_left(degrees, expect_moves=expect_gen):
+            return None
+        return self.track.moves
+
+
 class SpinningLink:
     """RosLink の受信を裏で処理し続ける RosLink の代わり。
 
@@ -1311,9 +1454,12 @@ class SimTools:
         return self.tag.place(x, y)
 
 
-def create_follow_app(track, page_port, positions, sim=None, camera=None, transcribe=None, fall=None, *,
-                      settings_store=None):
-    """fall：倒れの確かめ（follow_fall.FallCheck）。あれば、その API と、返事を待つ間の声の扱いを足す。"""
+def create_follow_app(track, page_port, positions, sim=None, camera=None, transcribe=None, fall=None,
+                      watch=None, *, settings_store=None):
+    """transcribe：声を文字にする VoiceListener（ただの関数なら VoiceListener に包む）。None なら声の操作なし。
+    fall：倒れの確かめ（follow_fall.FallCheck）。あれば、その API と、返事を待つ間の声の扱いを足す。
+    watch：家の中の見守り（watch.Watch）。あれば /watch の画面と API を足す。"""
+    voice = transcribe if transcribe is None or isinstance(transcribe, VoiceListener) else VoiceListener(transcribe)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(LocalOnly, page_port=page_port)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -1334,7 +1480,7 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, transc
     @app.get("/api/config")
     def config():
         flags = {"control": "own", "sim": sim is not None, "camera": camera is not None,
-                 "voice": transcribe is not None, "fall": fall is not None}
+                 "voice": voice is not None, "fall": fall is not None, "watch": watch is not None}
         if sim_human:
             flags["sim_human"] = True
         return flags
@@ -1400,23 +1546,48 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, transc
         _, kind, data = frame
         return HttpResponse(content=data, media_type=kind, headers={"Cache-Control": "no-store"})
 
+    if voice is not None:
+        @app.get("/api/voice/state")
+        def voice_state():
+            """音声認識のモデルが使えるか（"loading"・"ready"・"failed"）。ページがマイクの欄に出す。"""
+            return JSONResponse({"state": voice.state}, headers={"Cache-Control": "no-store"})
+
+    def stop_by_voice():
+        """声の「止まって」で止める。思わぬ例外も、停止を確かめられないこと（RuntimeError）にする。"""
+        try:
+            track.stop(confirm=True)
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            # 意図: /api/voice を 500 にしない。止まったかは分からないので、純正リモコンで止めてもらう
+            log.exception("「止まって」で止めるときに思わぬ異常が起きました")
+            raise RuntimeError(STOP_UNCONFIRMED) from exc
+
     @app.post("/api/voice")
-    async def voice(request: Request):
-        """押して話した音声を書き起こし、止める（座る）か、立って追尾を始めるかを決める。
+    async def hear_voice(request: Request, after_stop: bool = False):
+        """話した区間の音声を書き起こし、止める（座る）か、立って追尾を始めるかを決める。
 
         止める指示は、ここで追尾を止めて座らせる。始める指示は、ここで立たせるだけで、
         追尾はページが /ws/follow で始める（ブラウザが見ている間だけ動くように）。
+        区間を録り始めてから止める操作があったら（after_stop：ページが知らせる、またはここで受けてから）、
+        始める指示では立たせない。
+        音声認識のモデルがまだ・もう使えない、文字にできないときは、何もせずに文を返す（200。model に
+        モデルの様子を付ける）。
         """
-        if transcribe is None:
-            return JSONResponse({"message": "音声認識が使えません"}, status_code=503)
+        if voice is None:
+            return JSONResponse({"message": VOICE_OFF}, status_code=503)
+        stop_epoch = track.stop_epoch
         # 「大丈夫ですか？」の返事を受ける間に届いた声は、書き起こしの間に時間切れになっても返事として扱う
         reply = fall is not None and await run_in_threadpool(fall.listening)
         body = bytearray()
         async for chunk in request.stream():
             body += chunk
-            if len(body) > MAX_AUDIO_BYTES:
-                raise HTTPException(413, f"音声が大きすぎます（{MAX_AUDIO_BYTES // 2**20} MB まで）")
-        text = await run_in_threadpool(transcribe, bytes(body))
+            if len(body) > MAX_VOICE_BYTES:
+                return JSONResponse({"message": VOICE_TOO_LONG}, status_code=413)
+        heard = await run_in_threadpool(voice.hear, bytes(body))
+        if "error" in heard:
+            return {"text": "", "intent": None, "message": heard["error"], "model": voice.state}
+        text = heard["text"]
         if reply or (fall is not None and await run_in_threadpool(fall.listening)):
             # 返事を受ける間は、聞こえた言葉をすべて返事として扱う。
             # 倒れた人の「待って、助けて」で追尾が止まり、見守りが消えないように（止めるのは画面のボタン）。
@@ -1426,12 +1597,14 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, transc
         result = {"text": text, "intent": intent}
         try:
             if intent == VOICE_STOP:
-                await run_in_threadpool(track.stop, confirm=True)
+                await run_in_threadpool(stop_by_voice)
                 result["message"] = await run_in_threadpool(track.sit)
             elif intent == VOICE_COME and track.owner is not None:
                 result["message"] = "もう追尾しています"
             elif intent == VOICE_COME:
-                result["message"] = await run_in_threadpool(track.stand)
+                if after_stop:
+                    raise RuntimeError(STOPPED)
+                result["message"] = await run_in_threadpool(track.stand, stop_epoch)
             else:
                 result["message"] = (f"「{text}」は追尾の指示ではありません" if text
                                      else "声が聞き取れませんでした")
@@ -1568,14 +1741,46 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, transc
 
     if fall is not None:
         add_fall_routes(app, fall)
+    if watch is not None:
+        add_watch_routes(app, watch, WatchMotion(track))
     return app
 
 
-def _preload(transcriber):
+def voice_listener(env):
+    """声の操作の VoiceListener を作る。FOLLOW_VOICE が 0・false・off・no（大文字小文字は問わない）なら
+    None（声の操作を切る。Whisper は読まない）。モデルは WHISPER_MODEL（既定 small）、書き起こしの
+    スレッドの数は WHISPER_THREADS（1 以上の整数、既定 2）。声は足すものなので、値の誤りで追尾の
+    ページは止めない：ログに出して、FOLLOW_VOICE は入れたまま、WHISPER_THREADS は既定で動かす。
+    av・faster-whisper・ctranslate2（voice_ltl.stt が使う）を読めない・Transcriber を作れないときも、
+    ログに出して None（声なしで追尾のページを動かす。/api/config の voice は false）。"""
+    switch = (env.get("FOLLOW_VOICE") or "").strip().lower()
+    if switch in VOICE_OFF_VALUES:
+        log.info("FOLLOW_VOICE=%s なので、声の操作を使いません", env.get("FOLLOW_VOICE"))
+        return None
+    if switch not in VOICE_ON_VALUES:
+        log.warning("FOLLOW_VOICE は 1 か 0 にしてください（今: %r）。声の操作を使います", env.get("FOLLOW_VOICE"))
+    raw = (env.get("WHISPER_THREADS") or "").strip()
+    threads = int(raw) if raw.isdecimal() else 0
+    if raw and threads < 1:
+        log.warning("WHISPER_THREADS は 1 以上の整数にしてください（今: %r）。%d で動かします", raw, WHISPER_THREADS)
+    if threads < 1:
+        threads = WHISPER_THREADS
     try:
-        log.info("音声認識のモデルを読み込みました（%.1f 秒）", transcriber.load())
+        # stt は faster-whisper（と、その中の ctranslate2）をモデルを読むとき（load）にだけ読むので、
+        # ここで読めるかを確かめる。読めなければ、起動のあとでモデルの読み込みが失敗するのではなく、
+        # 声なしで動かす。av は stt を読むときに読む
+        import ctranslate2  # noqa: F401
+        import faster_whisper  # noqa: F401
+
+        from voice_ltl.stt import Transcriber  # 声を切ったときは読まない
+
+        return VoiceListener(Transcriber((env.get("WHISPER_MODEL") or "").strip() or WHISPER_MODEL,
+                                         cpu_threads=threads))
     except Exception:
-        log.exception("音声認識のモデルを読み込めません")
+        # 意図: 声は足すもの。av・faster-whisper・ctranslate2 が無い・壊れている、Transcriber を作れないなど、
+        # どんな失敗でも追尾のページは止めない。ログに出して、声なし（None）で動かす。
+        log.exception("声の操作を準備できません。声の操作を使わずに追尾のページを動かします")
+        return None
 
 
 WATCH_SAMPLES = Path(__file__).resolve().parents[1] / "watch_samples"   # 利用者の写真（git に入らない）
@@ -1614,6 +1819,21 @@ def start_fall_check(kind, track, camera):
     return fall, stop
 
 
+def start_watch(settings, kind, track, camera, stop):
+    """家の中の見守りを作って裏で動かす。作れなければ None（追尾だけで動く）。
+    設定の誤り（ValueError）は起動を止める（追尾のほかの設定と同じ）。"""
+    motion = WatchMotion(track)
+    try:
+        watch = make_watch(settings, os.environ, kind, motion, WATCH_SAMPLES, camera=camera)
+    except ValueError:
+        raise
+    except Exception as exc:   # 実機のカメラが作れない など
+        log.error("見守りは使えません（%s: %s）。追尾だけで動きます", type(exc).__name__, exc)
+        return None
+    threading.Thread(target=watch_loop, args=(watch, stop), name="go2-watch", daemon=True).start()
+    return watch
+
+
 def main():
     logging.basicConfig(level=logging.INFO)
     try:
@@ -1623,16 +1843,17 @@ def main():
         simulating = sim_mode(os.environ)
         kind = follow_kind(os.environ, simulating)
         check_fall_settings(os.environ, kind)
+        watch_settings = watch_config(os.environ)
         gazebo_human = kind == "gazebo"
         perception = perception_config()
         map_perception = perception_config(ignore_left_front_reflection=not simulating)
         store = FollowSettingsStore(follow_settings_path(os.environ, simulating, Path(__file__).resolve().parents[1]))
         walk, side, lidar_defaults = load_follow_defaults(store, side_config(os.environ), map_perception,
                                                          gazebo=gazebo_human)
-        from voice_ltl.stt import Transcriber
-        transcriber = Transcriber((os.environ.get("WHISPER_MODEL") or "").strip() or "small")
-        # 最初の「止まって」が遅れないよう、裏でモデルを読み込んでおく。
-        threading.Thread(target=_preload, args=(transcriber,), name="go2-follow-stt", daemon=True).start()
+        voice = voice_listener(os.environ)
+        if voice is not None:
+            # 最初の「止まって」が遅れないよう、裏でモデルを読み込んでおく（追尾は待たない）。
+            threading.Thread(target=voice.warm_up, name="go2-follow-stt", daemon=True).start()
         link = RosLink(perception, obstacle_authority="pc" if simulating else "go2",
                        subscribe_lidar=False)
     except (ValueError, RuntimeError) as exc:
@@ -1649,16 +1870,22 @@ def main():
                   closing(follow_camera(kind, positions.node, still=fall_enabled(os.environ))) as camera):
                 sim = SimTools(positions.fake.tag, positions.fake if gazebo_human else None) if simulating else None
                 fall, fall_stop = start_fall_check(kind, track, camera)
+                watch = None
                 try:
+                    watch = start_watch(watch_settings, kind, track, camera, fall_stop)
                     log.info("UWB 追尾のページ: http://localhost:%d", page_port)
-                    uvicorn.run(create_follow_app(track, page_port, positions, sim, camera, transcriber, fall,
-                                                  settings_store=store),
+                    if watch is not None:
+                        log.info("見守り: http://localhost:%d/watch（AI: %s）", page_port, watch.vision_label)
+                    uvicorn.run(create_follow_app(track, page_port, positions, sim, camera, voice, fall,
+                                                  watch, settings_store=store),
                                 host=host, port=port, timeout_graceful_shutdown=2)
                 finally:
                     fall_stop.set()
+                    if watch is not None:
+                        watch.close()
                     if fall is not None:
                         fall.close()
-    except RuntimeError as exc:
+    except (ValueError, RuntimeError) as exc:   # ValueError：見守りの AI の設定の誤り
         raise SystemExit(str(exc)) from None
     except KeyboardInterrupt:
         pass
