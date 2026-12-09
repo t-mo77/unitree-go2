@@ -32,6 +32,7 @@ class PerceptionConfig:
     lidar_yaw: float = 0.0
     remove_ground: bool = False    # 実機用。広く支持された、機体より下の床平面だけを除く
     ignore_left_front_reflection: bool = False  # この実機で採取した左前の反射を除く
+    lidar_y: float = 0.0
 
 
 def remove_left_front_reflection(body: np.ndarray) -> np.ndarray:
@@ -57,6 +58,7 @@ class ObstacleMonitor:
         rz = np.array([[cy, -sy, 0], [sy, cy, 0], [0, 0, 1]])
         out = pts @ (rz @ ry).T
         out[:, 0] += c.lidar_x
+        out[:, 1] += c.lidar_y
         out[:, 2] += c.lidar_z
         return out
 

@@ -1,14 +1,23 @@
 const startButton = document.getElementById("follow-start");
 const stopButton = document.getElementById("follow-stop");
+const standButton = document.getElementById("follow-stand");
+const lieDownButton = document.getElementById("follow-lie-down");
+const sitButton = document.getElementById("follow-sit");
+const walkModeSelect = document.getElementById("walk-mode-select");
+const walkStateLabel = document.getElementById("go2-walk-state");
 const statusText = document.getElementById("follow-status");
 let currentSocket = null;
 let simulating = false;
-let standing = false;
+let simHuman = false;
+let postureOperation = null;
 let stopping = false;
+let standing = false;
 
 function updateButtons() {
-  startButton.disabled = standing || stopping || currentSocket !== null;
+  const busy = postureOperation !== null || stopping || currentSocket !== null;
+  for (const button of [startButton, standButton, lieDownButton, sitButton]) button.disabled = busy;
   stopButton.disabled = stopping;
+  walkModeSelect.disabled = busy || !standing;
 }
 
 async function loadConfig() {
@@ -16,7 +25,11 @@ async function loadConfig() {
     const config = await (await fetch("/api/config")).json();
     document.getElementById("follow-mode").textContent = config.sim ? "シミュレーション" : "実機";
     simulating = config.sim;
-    document.getElementById("sim-hint").hidden = !simulating;
+    simHuman = config.sim_human === true;
+    const simHint = document.getElementById("sim-hint");
+    simHint.hidden = !simulating;
+    if (simHuman) simHint.textContent = "クリックで人を移動";
+    document.getElementById("sim-human-controls").hidden = !simHuman;
     map.classList.toggle("sim-drag", simulating);
     if (config.camera) startCamera(config.sim);
     if (config.voice) {
@@ -28,26 +41,35 @@ async function loadConfig() {
   }
 }
 
-// 追尾開始：伏せ・おすわりなら立たせてから、追尾を始める
-startButton.addEventListener("click", async () => {
-  standing = true;
+async function changePosture(path, pending, failure, followAfter = false) {
+  if (postureOperation || stopping || currentSocket !== null) return;
+  const operation = { interrupted: false };
+  postureOperation = operation;
   updateButtons();
-  statusText.textContent = "立ち上がっています…";
+  statusText.textContent = pending;
   try {
-    const response = await fetch("/api/stand", { method: "POST" });
+    const response = await fetch(path, { method: "POST" });
     const result = await response.json();
-    if (stopping) return;
-    statusText.textContent = result.message;
-    if (response.ok) {
-      standing = false;
-      startFollow();
-    }
+    if (operation.interrupted) return;
+    statusText.textContent = result.message ?? failure;
+    if (response.ok && followAfter) startFollow();
   } catch {
-    if (!stopping) statusText.textContent = "立ち上がりを確認できませんでした";
+    if (!operation.interrupted) statusText.textContent = failure;
   } finally {
-    standing = false;
+    postureOperation = null;
     updateButtons();
   }
+}
+
+// 追尾開始：伏せ・おすわりなら立たせてから、追尾を始める
+startButton.addEventListener("click", () => changePosture("/api/stand", "立ち上がっています…", "立ち上がりを確認できませんでした", true));
+standButton.addEventListener("click", () => changePosture("/api/stand", "立ち上がっています…", "立ち上がりを確認できませんでした"));
+lieDownButton.addEventListener("click", () => changePosture("/api/lie-down", "伏せています…", "伏せたことを確認できませんでした"));
+sitButton.addEventListener("click", () => changePosture("/api/sit", "座っています…", "座ったことを確認できませんでした"));
+walkModeSelect.addEventListener("change", () => {
+  const mode = walkModeSelect.value;
+  walkModeSelect.value = "";
+  if (mode) changePosture(`/api/walk-mode/${mode}`, "歩行モードを切り替えています…", "歩行モードを確認できませんでした");
 });
 
 function startFollow() {
@@ -86,6 +108,7 @@ function startFollow() {
 stopButton.addEventListener("click", async () => {
   const socket = currentSocket;
   currentSocket = null;
+  if (postureOperation) postureOperation.interrupted = true;
   stopping = true;
   updateButtons();
   socket?.close();
@@ -268,7 +291,7 @@ async function sendNext() {
     if (result.intent) {
       talk.querySelector("#talk-sub").textContent = `「${result.text}」`;
       statusText.textContent = result.message;
-      if (response.ok && result.intent === "come" && currentSocket === null && !stopping) startFollow();
+      if (response.ok && result.intent === "come" && currentSocket === null && !stopping && !postureOperation) startFollow();
     } else if (result.text) {
       talk.querySelector("#talk-sub").textContent = `「${result.text}」（指示なし）`;
     }
@@ -294,6 +317,134 @@ function resumeListening() {
 }
 
 const map = document.getElementById("follow-map");
+const followSettingsForm = document.getElementById("follow-settings");
+const followSettingsFields = document.getElementById("follow-fields");
+const followSettingsStatus = document.getElementById("follow-settings-status");
+const followSettingsDetails = followSettingsForm.closest("details");
+let followDefaults = null;
+
+function decimalPlaces(value) {
+  const [mantissa, exponent = "0"] = String(value).split("e");
+  return Math.max(0, Math.min(100, (mantissa.split(".")[1]?.length ?? 0) - Number(exponent)));
+}
+
+function addNumberControls(input, getDefault) {
+  const label = input.closest("label");
+  const field = document.createElement("div");
+  field.className = "fnumber-field";
+  label.before(field);
+  field.append(label);
+  const controls = document.createElement("div");
+  controls.className = "fnumber-controls";
+  const name = label.textContent.trim();
+
+  function adjust(direction) {
+    const initial = getDefault();
+    const current = Number.isFinite(input.valueAsNumber) ? input.valueAsNumber : initial;
+    const places = decimalPlaces(initial);
+    const precision = Math.max(places, decimalPlaces(current));
+    const next = Number((current + direction * 10 ** -places).toFixed(precision));
+    const min = input.min === "" ? -Infinity : Number(input.min);
+    const max = input.max === "" ? Infinity : Number(input.max);
+    if (Number.isFinite(next)) input.value = Math.max(min, Math.min(max, next));
+  }
+
+  for (const [direction, symbol, action] of [[1, "▲", "増やす"], [-1, "▼", "減らす"]]) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = symbol;
+    button.setAttribute("aria-label", `${name}を${action}`);
+    button.addEventListener("click", () => adjust(direction));
+    controls.append(button);
+  }
+  field.append(controls);
+  input.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+    event.preventDefault();
+    adjust(event.key === "ArrowUp" ? 1 : -1);
+  });
+}
+
+function fillFollowSettings(settings) {
+  const mode = followSettingsForm.elements.namedItem("mode");
+  mode.value = settings.mode;
+  document.getElementById("follow-setting-mode").textContent = mode.selectedOptions[0]?.textContent ?? "";
+  for (const group of ["walk", "side"]) {
+    for (const [name, value] of Object.entries(settings[group])) {
+      followSettingsForm.elements.namedItem(`${group}.${name}`).value = value;
+    }
+  }
+}
+
+followSettingsDetails.addEventListener("toggle", async () => {
+  if (!followSettingsDetails.open || followDefaults) return;
+  try {
+    const response = await fetch("/api/follow-settings", { cache: "no-store", signal: AbortSignal.timeout(3000) });
+    if (!response.ok) throw new Error(response.status);
+    const data = await response.json();
+    const panels = data.fields.map(([title, group, fields]) => {
+      const panel = document.createElement("section");
+      const heading = document.createElement("h3");
+      heading.textContent = title;
+      const inputs = document.createElement("div");
+      inputs.className = "ffollow-inputs";
+      for (const [name, text, unit, min, max] of fields) {
+        const label = document.createElement("label");
+        label.textContent = `${text} (${unit})`;
+        const input = document.createElement("input");
+        Object.assign(input, { type: "number", name: `${group}.${name}`, min, step: "any", required: true });
+        if (max != null) input.max = max;
+        label.append(input);
+        inputs.append(label);
+        addNumberControls(input, () => followDefaults[group][name]);
+      }
+      panel.append(heading, inputs);
+      return panel;
+    });
+    document.getElementById("follow-setting-groups").replaceChildren(...panels);
+    fillFollowSettings(data.settings);
+    followDefaults = data.defaults;
+    followSettingsFields.disabled = false;
+    followSettingsStatus.textContent = "";
+  } catch {
+    followSettingsStatus.textContent = "設定を読み込めませんでした。閉じて開き直すと再試行します。";
+  }
+});
+
+async function applyFollowSettings(settings, saveDefault = false) {
+  followSettingsFields.disabled = true;
+  followSettingsStatus.textContent = saveDefault ? "保存中…" : "適用中…";
+  try {
+    const response = await fetch(saveDefault ? "/api/follow-settings?save_default=true" : "/api/follow-settings", {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(settings), signal: AbortSignal.timeout(3000),
+    });
+    const result = await response.json();
+    if (response.ok) {
+      fillFollowSettings(result);
+      if (saveDefault) followDefaults = result;
+      followSettingsStatus.textContent = saveDefault ? "初期値として保存しました。再起動後も使います。"
+        : "適用しました。次の追尾から使います。";
+    } else {
+      followSettingsStatus.textContent = typeof result.detail === "string" ? result.detail : "設定の値を確認してください。";
+    }
+  } catch {
+    followSettingsStatus.textContent = saveDefault ? "設定の保存を確認できませんでした。" : "設定の適用を確認できませんでした。";
+  } finally {
+    followSettingsFields.disabled = false;
+  }
+}
+
+followSettingsForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const settings = { mode: followSettingsForm.elements.namedItem("mode").value, walk: {}, side: {} };
+  for (const input of followSettingsFields.querySelectorAll("input")) {
+    const [group, name] = input.name.split(".");
+    settings[group][name] = input.valueAsNumber;
+  }
+  applyFollowSettings(settings, event.submitter?.value === "save-default");
+});
+document.getElementById("follow-defaults").addEventListener("click", () => applyFollowSettings(followDefaults));
 const uwbRelative = document.getElementById("uwb-relative");
 const go2Position = document.getElementById("go2-position");
 const uwbPosition = document.getElementById("uwb-position");
@@ -321,7 +472,7 @@ function prepareCanvas(canvas) {
   return { ctx, color, w, h };
 }
 
-function drawPositions(go2, target, simTag, heading, goal) {
+function drawPositions(go2, target, simTag, heading, goal, obstacles) {
   const canvas = prepareCanvas(map);
   if (!canvas) return;
   const { ctx, color, w, h } = canvas;
@@ -355,6 +506,22 @@ function drawPositions(go2, target, simTag, heading, goal) {
   const point = (x, y) => [w / 2 + (x - cx) * scale, h / 2 - (y - cy) * scale];
   const origin = point(gx, gy);
   const tag = point(tx, ty);
+
+  if (obstacles?.cells?.length) {
+    // 回避判定と同じマスを機体座標から地図座標に戻して塗る。
+    const c = Math.cos(yaw), s = Math.sin(yaw);
+    const size = Math.max(2, obstacles.cell_size * scale);
+    ctx.save();
+    ctx.fillStyle = color("--stop");
+    ctx.globalAlpha = 0.85;
+    ctx.beginPath();
+    for (const [x, y] of obstacles.cells) {
+      const [px, py] = point(gx + c * x - s * y, gy + s * x + c * y);
+      ctx.rect(px - size / 2, py - size / 2, size, size);
+    }
+    ctx.fill();
+    ctx.restore();
+  }
 
   // 追尾中に進もうとしている向き
   if (heading != null) {
@@ -420,12 +587,17 @@ function drawPositions(go2, target, simTag, heading, goal) {
   ctx.fillText("Go2", origin[0] - 12, origin[1] - 16);
 
   if (simTag) {
+    const [px, py] = point(...simTag);
     ctx.strokeStyle = color("--muted");
     ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.arc(...point(...simTag), 8, 0, 2 * Math.PI);
+    ctx.arc(px, py, 8, 0, 2 * Math.PI);
     ctx.stroke();
     ctx.lineWidth = 1;
+    if (simHuman) {
+      ctx.fillStyle = color("--muted");
+      ctx.fillText("人", px + 10, py - 7);
+    }
   }
 
   if (target) {
@@ -451,71 +623,299 @@ const lidarStatus = document.getElementById("lidar-status");
 const lidarCount = document.getElementById("lidar-count");
 const lidarNearest = document.getElementById("lidar-nearest");
 const lidarClearance = document.getElementById("lidar-clearance");
+const lidarHeight = document.getElementById("lidar-height");
+const lidarViewSelect = document.getElementById("lidar-view");
+const lidarEnabled = document.getElementById("lidar-enabled");
+const lidarForm = document.getElementById("lidar-settings");
+const lidarFields = document.getElementById("lidar-fields");
+const lidarSettingsStatus = document.getElementById("lidar-settings-status");
+let lidarDefaults = null;
 let latestObstacles = null;
+
+function fillLidarSettings(settings) {
+  for (const [name, value] of Object.entries(settings)) {
+    const input = lidarForm.elements.namedItem(name);
+    if (input.type === "checkbox") input.checked = value;
+    else input.value = value;
+  }
+}
+
+const lidarDetails = lidarForm.closest("details");
+lidarDetails.addEventListener("toggle", async () => {
+  if (!lidarDetails.open || lidarDefaults) return;
+  try {
+    const response = await fetch("/api/lidar-settings", { cache: "no-store", signal: AbortSignal.timeout(3000) });
+    if (!response.ok) throw new Error(response.status);
+    const data = await response.json();
+    fillLidarSettings(data.settings);
+    lidarDefaults = data.defaults;
+    for (const input of lidarFields.querySelectorAll('input[type="number"]')) {
+      addNumberControls(input, () => lidarDefaults[input.name]);
+    }
+    lidarFields.disabled = false;
+    lidarSettingsStatus.textContent = "";
+  } catch {
+    lidarSettingsStatus.textContent = "設定を読み込めませんでした。閉じて開き直すと再試行します。";
+  }
+});
+
+async function applyLidarSettings(settings, saveDefault = false) {
+  lidarFields.disabled = true;
+  lidarSettingsStatus.textContent = saveDefault ? "保存中…" : "適用中…";
+  try {
+    const response = await fetch(saveDefault ? "/api/lidar-settings?save_default=true" : "/api/lidar-settings", {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(settings), signal: AbortSignal.timeout(3000),
+    });
+    const result = await response.json();
+    if (!response.ok) {
+      lidarSettingsStatus.textContent = typeof result.detail === "string" ? result.detail : "設定の値を確認してください。";
+      return;
+    }
+    fillLidarSettings(result);
+    if (saveDefault) lidarDefaults = result;
+    lidarSettingsStatus.textContent = saveDefault ? "初期値として保存しました。再起動後も使います。"
+      : "適用しました。次の点群から反映します。";
+  } catch {
+    lidarSettingsStatus.textContent = saveDefault ? "設定の保存を確認できませんでした。" : "設定の適用を確認できませんでした。";
+  } finally {
+    lidarFields.disabled = false;
+  }
+}
+
+lidarForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const settings = {};
+  for (const input of lidarFields.querySelectorAll("input")) {
+    settings[input.name] = input.type === "checkbox" ? input.checked : input.valueAsNumber;
+  }
+  applyLidarSettings(settings, event.submitter?.value === "save-default");
+});
+document.getElementById("lidar-defaults").addEventListener("click", () => applyLidarSettings(lidarDefaults));
 const direction = (radians) => {
   const angle = degrees(radians);
   return Math.abs(angle) <= 10 ? "正面" : `${angle > 0 ? "左" : "右"} ${Math.abs(angle)}°`;
 };
+
+// 3D 表示：機体座標（x 前・y 左・z 上、胴の中心が 0）を透視投影で描く。ドラッグで視点を回す。
+const VIEWS = {
+  oblique: { az: 0, el: 35 },   // 斜め後ろ上から
+  top: { az: 0, el: 89 },       // 真上から（前が上）
+  side: { az: 90, el: 8 },      // 右横から（前が右）
+};
+let lidarView = { ...VIEWS.oblique };
+const BODY = { x: 0.35, y: 0.15, z0: -0.10, z1: 0.10 };   // 表示用の Go2 の胴（おおよそ）[m]
+
+function heightColor(t, alpha) {
+  // 低い = 青、高い = 橙。t は 0〜1
+  const hue = 215 - 190 * Math.min(1, Math.max(0, t));
+  return `hsla(${hue}, 80%, 52%, ${alpha})`;
+}
+
+function lidarCamera(w, h, range) {
+  const az = lidarView.az * Math.PI / 180, el = lidarView.el * Math.PI / 180;
+  const dist = range * 3;
+  const target = [0, 0, 0];
+  const cam = [-dist * Math.cos(el) * Math.cos(az), -dist * Math.cos(el) * Math.sin(az), dist * Math.sin(el)];
+  const f = [-cam[0] / dist, -cam[1] / dist, -cam[2] / dist];
+  // 右 = f × 上（真上から見るときも決まるよう、上は z と前の混ぜ合わせ）
+  let r = [f[1], -f[0], 0];
+  let rn = Math.hypot(r[0], r[1]);
+  if (rn < 1e-6) { r = [Math.sin(az), -Math.cos(az), 0]; rn = 1; }
+  r = [r[0] / rn, r[1] / rn, 0];
+  const u = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
+  const focal = Math.min(w, h) * 0.42 * dist / range;
+  const cx = w / 2, cy = h / 2;
+  return ([x, y, z]) => {
+    const d = [x - cam[0] - target[0], y - cam[1] - target[1], z - cam[2] - target[2]];
+    const depth = d[0] * f[0] + d[1] * f[1] + d[2] * f[2];
+    if (depth < 0.05) return null;
+    const sx = d[0] * r[0] + d[1] * r[1] + d[2] * r[2];
+    const sy = d[0] * u[0] + d[1] * u[1] + d[2] * u[2];
+    return { x: cx + focal * sx / depth, y: cy - focal * sy / depth, depth, size: focal / depth };
+  };
+}
 
 function drawLidar(obstacles) {
   const canvas = prepareCanvas(lidarMap);
   if (!canvas) return;
   const { ctx, color, w, h } = canvas;
   const range = Number(lidarRange.value);
-  const radius = Math.max(1, Math.min(w - 56, h - 52) / 2);
-  const cx = w / 2, cy = h / 2;
-  const scale = radius / range;
+  const project = lidarCamera(w, h, range);
+  const [bandLow, bandHigh] = obstacles?.band ?? [-0.25, 0.40];
+  const floor = bandLow;   // 目盛りの円は表示する高さの下限に描く
   const ringStep = range / 2;
 
-  ctx.strokeStyle = color("--line-strong");
-  ctx.beginPath();
-  ctx.moveTo(cx - radius, cy);
-  ctx.lineTo(cx + radius, cy);
-  ctx.moveTo(cx, cy - radius);
-  ctx.lineTo(cx, cy + radius);
-  ctx.stroke();
-  ctx.setLineDash([3, 4]);
-  for (const meters of [ringStep, range]) {
+  const line = (points) => {
+    let started = false;
     ctx.beginPath();
-    ctx.arc(cx, cy, meters * scale, 0, 2 * Math.PI);
+    for (const p of points) {
+      const s = project(p);
+      if (!s) { started = false; continue; }
+      if (started) ctx.lineTo(s.x, s.y); else ctx.moveTo(s.x, s.y);
+      started = true;
+    }
     ctx.stroke();
-  }
+  };
+  const ring = (radius) => Array.from({ length: 73 }, (_, i) => {
+    const a = i / 72 * 2 * Math.PI;
+    return [radius * Math.cos(a), radius * Math.sin(a), floor];
+  });
+  const label = (text, p) => {
+    const s = project(p);
+    if (s) ctx.fillText(text, s.x, s.y + 4);
+  };
+
+  // 目盛り（床側の円と十字）
+  ctx.strokeStyle = color("--line-strong");
+  ctx.lineWidth = 1;
+  line([[-range, 0, floor], [range, 0, floor]]);
+  line([[0, -range, floor], [0, range, floor]]);
+  ctx.setLineDash([3, 4]);
+  line(ring(ringStep));
+  line(ring(range));
   ctx.setLineDash([]);
 
-  let count = 0;
-  const near = color("--stop"), far = color("--accent-text");
-  for (const [forward, left] of obstacles?.points ?? []) {
-    const distance = Math.hypot(forward, left);
-    if (distance > range) continue;
-    ctx.fillStyle = distance < 0.9 ? near : far;
-    ctx.fillRect(cx - left * scale - 1.5, cy - forward * scale - 1.5, 3, 3);
-    count++;
+  // 点群と同じ視点で、回避判定に使うマスを下限の高さに描く。
+  ctx.fillStyle = color("--stop");
+  ctx.globalAlpha = 0.7;
+  ctx.beginPath();
+  const halfCell = (obstacles?.cell_size ?? 0) / 2;
+  for (const [x, y] of obstacles?.cells ?? []) {
+    if (Math.hypot(x, y) > range) continue;
+    const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([dx, dy]) =>
+      project([x + dx * halfCell, y + dy * halfCell, floor]));
+    if (corners.some((p) => !p)) continue;
+    ctx.moveTo(corners[0].x, corners[0].y);
+    for (const p of corners.slice(1)) ctx.lineTo(p.x, p.y);
+    ctx.closePath();
   }
+  ctx.fill();
+  ctx.globalAlpha = 1;
+
+  // 点：奥から手前の順に描く。障害物の判定より上の点は薄くする
+  const points = [];
+  let count = 0, zLow = Infinity, zHigh = -Infinity;
+  for (const [x, y, z] of obstacles?.points ?? []) {
+    if (Math.hypot(x, y) > range) continue;
+    const s = project([x, y, z]);
+    count++;
+    zLow = Math.min(zLow, z);
+    zHigh = Math.max(zHigh, z);
+    if (s) points.push({ s, z });
+  }
+  points.sort((a, b) => b.s.depth - a.s.depth);
+  const topZ = Math.max(bandHigh + 0.05, zHigh);
+  const robot = project([0, 0, 0]);
+  const drawPoint = ({ s, z }) => {
+    const t = (z - bandLow) / (topZ - bandLow);
+    ctx.fillStyle = heightColor(t, z > bandHigh ? 0.35 : 0.95);
+    const size = Math.min(6, Math.max(2, s.size * 0.03));
+    ctx.fillRect(s.x - size / 2, s.y - size / 2, size, size);
+  };
+  let i = 0;
+  for (; i < points.length && robot && points[i].s.depth > robot.depth; i++) drawPoint(points[i]);
+  drawGo2(ctx, color, project);
+  for (; i < points.length; i++) drawPoint(points[i]);
+
   lidarCount.textContent = obstacles ? count.toLocaleString("ja-JP") : "—";
+  lidarHeight.textContent = count ? `${zLow.toFixed(2)} 〜 ${zHigh.toFixed(2)} m` : "—";
 
   ctx.fillStyle = color("--muted");
   ctx.textAlign = "center";
-  ctx.fillText("前", cx, cy - radius - 9);
-  ctx.fillText("後", cx, cy + radius + 18);
-  ctx.fillText("左", cx - radius - 14, cy + 4);
-  ctx.fillText("右", cx + radius + 14, cy + 4);
-  ctx.fillText(`${ringStep} m`, cx + ringStep * scale / Math.SQRT2, cy - ringStep * scale / Math.SQRT2 - 6);
+  ctx.font = `12px ${color("--font")}`;
+  label("前", [range * 1.12, 0, floor]);
+  label("後", [-range * 1.12, 0, floor]);
+  label("左", [0, range * 1.12, floor]);
+  label("右", [0, -range * 1.12, floor]);
+  label(`${ringStep} m`, [ringStep * Math.SQRT1_2, -ringStep * Math.SQRT1_2, floor]);
+  ctx.textAlign = "start";
+  drawHeightLegend(ctx, color, w, h, bandLow, bandHigh, topZ);
+}
+
+function drawGo2(ctx, color, project) {
+  const { x, y, z0, z1 } = BODY;
+  const c = [[x, y, z0], [x, -y, z0], [-x, -y, z0], [-x, y, z0], [x, y, z1], [x, -y, z1], [-x, -y, z1], [-x, y, z1]];
+  const s = c.map(project);
+  if (s.some((p) => !p)) return;
+  const faces = [[4, 5, 6, 7], [0, 1, 5, 4], [3, 2, 6, 7], [0, 3, 7, 4], [1, 2, 6, 5]];
   ctx.fillStyle = color("--robot");
-  ctx.beginPath();
-  ctx.moveTo(cx, cy - 10);
-  ctx.lineTo(cx - 7, cy + 7);
-  ctx.lineTo(cx + 7, cy + 7);
-  ctx.closePath();
-  ctx.fill();
-  ctx.fillText("Go2", cx, cy + 21);
+  ctx.strokeStyle = color("--robot");
+  ctx.globalAlpha = 0.25;
+  for (const face of faces) {
+    ctx.beginPath();
+    face.forEach((k, j) => (j ? ctx.lineTo(s[k].x, s[k].y) : ctx.moveTo(s[k].x, s[k].y)));
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  for (const [a, b] of [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4], [0, 4], [1, 5], [2, 6], [3, 7]]) {
+    ctx.beginPath();
+    ctx.moveTo(s[a].x, s[a].y);
+    ctx.lineTo(s[b].x, s[b].y);
+    ctx.stroke();
+  }
+  // 前を示す矢印（胴の上）
+  const tail = project([x - 0.1, 0, z1]), tip = project([x + 0.25, 0, z1]);
+  if (tail && tip) {
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(tail.x, tail.y);
+    ctx.lineTo(tip.x, tip.y);
+    ctx.stroke();
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(tip.x, tip.y, 3, 0, 2 * Math.PI);
+    ctx.fill();
+  }
+}
+
+function drawHeightLegend(ctx, color, w, h, low, band, top) {
+  const x = w - 22, y0 = 32, y1 = Math.min(h - 10, 150);
+  const at = (z) => y1 - (z - low) / (top - low) * (y1 - y0);
+  for (let y = y0; y <= y1; y++) {
+    const z = low + (y1 - y) / (y1 - y0) * (top - low);
+    ctx.fillStyle = heightColor((z - low) / (top - low), z > band ? 0.35 : 0.95);
+    ctx.fillRect(x, y, 8, 1);
+  }
+  ctx.fillStyle = color("--muted");
+  ctx.textAlign = "right";
+  ctx.font = `11px ${color("--font")}`;
+  ctx.fillText(`${top.toFixed(2)}`, x - 4, y0 + 8);
+  ctx.fillText(`${band.toFixed(2)}`, x - 4, at(band) + 4);
+  ctx.fillText(`${low.toFixed(2)}`, x - 4, y1 + 4);
+  ctx.fillText("高さ m", x + 10, 18);
   ctx.textAlign = "start";
 }
+
+// ドラッグで回す（左右 = 向き、上下 = 見下ろす角度）
+let orbiting = null;
+lidarMap.addEventListener("pointerdown", (event) => {
+  orbiting = { x: event.clientX, y: event.clientY };
+  lidarMap.setPointerCapture(event.pointerId);
+});
+lidarMap.addEventListener("pointermove", (event) => {
+  if (!orbiting) return;
+  lidarView.az -= (event.clientX - orbiting.x) * 0.4;
+  lidarView.el = Math.min(89, Math.max(2, lidarView.el + (event.clientY - orbiting.y) * 0.4));
+  orbiting = { x: event.clientX, y: event.clientY };
+  lidarViewSelect.value = "";
+  drawLidar(latestObstacles);
+});
+const endOrbit = () => { orbiting = null; };
+lidarMap.addEventListener("pointerup", endOrbit);
+lidarMap.addEventListener("pointercancel", endOrbit);
+lidarViewSelect.addEventListener("change", () => {
+  const preset = VIEWS[lidarViewSelect.value];
+  if (preset) lidarView = { ...preset };
+  drawLidar(latestObstacles);
+});
 
 function renderLidar(obstacles, disconnected) {
   latestObstacles = disconnected ? null : obstacles;
   const cloud = latestObstacles;
   const status = disconnected ? "通信断" : cloud
-    ? (cloud.points.length ? "障害物点群を受信中" : "受信中・障害物点なし")
+    ? (cloud.nearest != null ? "受信中・障害物マスあり" : "受信中・障害物マスなし")
     : "点群を受信していません";
   if (lidarStatus.textContent !== status) lidarStatus.textContent = status;
   lidarNearest.textContent = cloud?.nearest == null ? "—"
@@ -528,7 +928,14 @@ function renderLidar(obstacles, disconnected) {
 lidarRange.addEventListener("change", () => drawLidar(latestObstacles));
 
 function renderPositions(data, disconnected = false) {
+  const walkState = disconnected ? null : data.walk_state;
+  standing = walkState?.standing === true;
+  walkStateLabel.textContent = walkState
+    ? `${walkState.label ?? "歩行状態不明"} (${walkState.code})`
+    : (disconnected ? "通信断" : "受信待ち");
+  updateButtons();
   const { go2 = null, uwb = null, sim_tag: simTag = null, obstacles = null, heading = null, goal = null } = data;
+  lidarEnabled.textContent = data.lidar_enabled == null ? "—" : data.lidar_enabled ? "PC 回避 ON" : "PC 回避 OFF";
   renderLidar(obstacles, disconnected);
   const target = uwb?.position ?? null;
   go2Position.textContent = go2 ? `${xy(go2)} m ・ ${degrees(go2[2])}°` : "未受信";
@@ -538,23 +945,62 @@ function renderPositions(data, disconnected = false) {
     : uwb?.distance != null
       ? `${uwb.distance.toFixed(1)} m ${Math.abs(angle) <= 5 ? "正面" : `${angle > 0 ? "左" : "右"} ${Math.abs(angle)}°`}`
     : uwb?.error ? `エラー ${uwb.error}` : "測位なし";
-  drawPositions(go2, target, simTag, heading, goal);
+  const goalGap = go2 && goal ? Math.hypot(go2[0] - goal[0], go2[1] - goal[1]) : null;
+  for (const [id, value, unit] of [
+    ["go2-speed", data.go2_speed, "m/s"], ["human-speed", data.sim_tag_speed, "m/s"], ["goal-gap", goalGap, "m"],
+  ]) {
+    const visible = !disconnected && Number.isFinite(value);
+    document.getElementById(`${id}-fact`).hidden = !visible;
+    document.getElementById(id).textContent = visible ? `${value.toFixed(2)} ${unit}` : "—";
+  }
+  drawPositions(go2, target, simTag, heading, goal, disconnected ? null : obstacles);
 }
 
 // シミュレーション：地図のクリック・ドラッグでにせ UWB リモコンを動かす（送るのは 10 Hz まで）
-let dragging = false, lastSent = 0, pendingPlace = null;
+let dragging = false, lastSent = -Infinity;
+const humanMode = document.getElementById("sim-human-mode");
+const humanSpeed = document.getElementById("sim-human-speed");
+addNumberControls(humanSpeed, () => Number(humanSpeed.defaultValue));
+const humanStatus = document.getElementById("sim-human-status");
+let humanRequest = 0;
+
+async function sendHumanCommand(command) {
+  const id = ++humanRequest;
+  try {
+    const response = await fetch("/api/sim/human", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(command),
+    });
+    const result = await response.json();
+    if (id !== humanRequest) return;
+    const labels = {
+      walk: "人の行き先を送りました",
+      circle: "周回コースを送りました。人は円周まで歩いてから周回します。",
+      place: "人の移動先を送りました",
+      stop: "人に停止を送りました",
+    };
+    humanStatus.textContent = response.ok ? labels[command.cmd] : result.message;
+  } catch {
+    if (id === humanRequest) humanStatus.textContent = "人の操作を送れませんでした";
+  }
+}
+
+document.getElementById("sim-human-stop").addEventListener("click", () => sendHumanCommand({cmd: "stop"}));
 
 function placeAt(event) {
   if (!simulating || !view) return;
   const rect = map.getBoundingClientRect();
   const px = event.clientX - rect.left, py = event.clientY - rect.top;
-  pendingPlace = { x: view.cx + (px - view.w / 2) / view.scale, y: view.cy - (py - view.h / 2) / view.scale };
+  const position = { x: view.cx + (px - view.w / 2) / view.scale, y: view.cy - (py - view.h / 2) / view.scale };
   const now = performance.now();
   if (now - lastSent < 100) return;
   lastSent = now;
-  const body = JSON.stringify(pendingPlace);
-  pendingPlace = null;
-  fetch("/api/sim/uwb", { method: "POST", headers: { "Content-Type": "application/json" }, body })
+  if (simHuman) {
+    const cmd = humanMode.value;
+    if (cmd !== "place" && !humanSpeed.reportValidity()) return;
+    sendHumanCommand({ cmd, ...position, speed: humanSpeed.valueAsNumber });
+    return;
+  }
+  fetch("/api/sim/uwb", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(position) })
     .catch(() => { statusText.textContent = "リモコンの位置を送れませんでした"; });
 }
 
@@ -562,17 +1008,19 @@ map.addEventListener("pointerdown", (event) => {
   if (!simulating) return;
   dragging = true;
   map.setPointerCapture(event.pointerId);
-  placeAt(event);
+  if (!simHuman || humanMode.value === "place") placeAt(event);
 });
-map.addEventListener("pointermove", (event) => { if (dragging) placeAt(event); });
+map.addEventListener("pointermove", (event) => {
+  if (dragging && (!simHuman || humanMode.value === "place")) placeAt(event);
+});
 const endDrag = (event) => {
   if (!dragging) return;
   dragging = false;
-  lastSent = 0;
+  lastSent = -Infinity;
   placeAt(event);   // 離した位置を必ず送る
 };
 map.addEventListener("pointerup", endDrag);
-map.addEventListener("pointercancel", endDrag);
+map.addEventListener("pointercancel", () => { dragging = false; });
 
 async function updatePositions() {
   try {

@@ -61,7 +61,8 @@ from go2_nl_control.actions import MOVE
 from gazebo.bridge_core import (OBJECT_SPAWN_Z, BoxWorld, BridgeCore, ControllerInput,
                                 ObjectMemory, StillGate, api_name, box_sdf, compose,
                                 drop_box_points, drop_ground_and_self_points, footprint_size,
-                                lidar_points_world, log_time, object_label, object_sdf, parse_switch)
+                                 lidar_points_world, log_time, object_label, object_sdf, parse_switch)
+from gazebo.human import GazeboHuman
 from sim.sim_core import BOX_HEIGHT
 from voice_ltl.objects import DEFAULT_LAYOUT, OBJECTS_HZ, OBJECTS_TOPIC
 
@@ -134,9 +135,11 @@ class GazeboBridge(Node):
             depth=100, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.VOLATILE))
         self._create = self.create_client(SpawnEntity, CREATE_SERVICE)
         self._remove = self.create_client(DeleteEntity, REMOVE_SERVICE)
+        self.human = GazeboHuman(self, WORLD_NAME, self._create)
         wall = Clock(clock_type=ClockType.STEADY_TIME)   # Gazebo が止まっても回る
         self.create_timer(1.0 / TICK_HZ, self._on_tick, clock=wall)
         self.create_timer(1.0 / WORLD_HZ, self._publish_world, clock=wall)
+        self.create_timer(1.0 / WORLD_HZ, self._update_human, clock=wall)
         self.create_timer(1.0 / OBJECTS_HZ, self._publish_objects, clock=wall)
         self._spawn_timer = self.create_timer(1.0 / SPAWN_HZ, self._spawn_objects, clock=wall)
 
@@ -342,6 +345,9 @@ class GazeboBridge(Node):
     def _publish_world(self) -> None:
         x, y = (self._pose[0], self._pose[1]) if self._pose is not None else (math.inf, math.inf)
         self._world_pub.publish(String(data=json.dumps(self.boxes.world(x, y))))
+
+    def _update_human(self) -> None:
+        self.human.update(self._now()[1], self._pose)
 
 
 def main() -> None:

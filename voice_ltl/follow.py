@@ -9,6 +9,7 @@ import asyncio
 import logging
 import math
 import os
+import sys
 import threading
 import time
 import unicodedata
@@ -16,6 +17,7 @@ from collections import deque
 from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import rclpy
@@ -23,6 +25,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response as HttpResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import PointCloud2
@@ -31,12 +34,14 @@ from starlette.concurrency import run_in_threadpool
 from unitree_go.msg import SportModeState, UwbState
 
 from go2_nl_control.actions import (ACTIONS, CLASSIC, CLASSIC_WAIT_S, CLASSIC_WALK, LYING, MOVE, SITTING,
-                                    STANDING, TO_CLASSIC)
+                                    STANDING, TO_CLASSIC, state_from_error_code)
 from go2_nl_control.executor import STOP, Command
+from sim.human import WALK_SPEED
 from voice_ltl.camera import SimCamera, VideoHubCamera
-from voice_ltl.avoid import free_length, obstacle_points
+from voice_ltl.avoid import AvoidConfig, choose_heading, follow_cloud_points, free_length
 from voice_ltl.follow_fall import (add_fall_routes, check_fall_settings, fall_enabled, fall_loop, make_fall_check,
                                   reply_message)
+from voice_ltl.follow_settings_store import FollowSettingsStore, follow_settings_path
 from voice_ltl.still_images import StillCamera, load_still_images, placeholder_images
 from voice_ltl.perception_config import perception_config
 from voice_ltl.ros_link import LIDAR_TOPIC, STATE_TIMEOUT, STATE_TOPIC, RosLink
@@ -54,13 +59,25 @@ STOP_CONFIRM_S = 0.3
 MAX_TURN_WITHOUT_PROGRESS = math.radians(540)  # 進めないまま回ってよい角度（1.5 周）
 TURN_PROGRESS_M = 0.15   # 目標までの距離がこれだけ縮んだら、回った量を数え直す [m]
 MOVED_PROGRESS_M = 0.3   # Go2 がこれだけ動いても、回った量を数え直す [m]
-UWB_FRESH_S = 0.5     # 自前の制御は、これより古い UWB の測定では動かない [s]
-CLOUD_FRESH_S = 0.5   # これより古い点群は表示しない [s]
+UWB_FRESH_S = 0.5      # 通常の追尾と追尾開始に使える測位の鮮度 [s]
+UWB_GAP_MAX_AGE = 1.0  # 最後の正常な測位から、低速で追尾を続ける上限 [s]
+UWB_GAP_MAX_SPEED = 0.20  # [m/s]
+UWB_GAP_MAX_TURN = 0.35   # [rad/s]
+CLOUD_FRESH_S = 0.5   # これより古い点群は表示・移動の判定に使わない [s]
 CLOUD_MAX_POINTS = 3000  # LiDAR 表示に送る点の数の上限
+FOLLOW_AVOID = AvoidConfig(half_width=0.40)  # 横へ動くときも胴の前後を含める帯の半幅 [m]
+OBSTACLE_MEMORY_S = 1.0  # 再観測されなくなったマスを保持する時間 [s]
+OBSTACLE_MEMORY_RANGE = 4.0  # 蓄積する範囲 [m]。最新の点は範囲外でも判定に使う
+FOLLOW_BRAKE_DECEL = 0.6  # 点群の空き距離から停止余裕を見積もるための減速度 [m/s²]
 CONTROL_PERIOD = 0.1  # 自前の制御が Move を送る間隔 [s]（Move は 1 秒で切れる）
 CLASSIC_CHECK_S = 0.5   # 追尾の間、Go2 が ClassicWalk（error_code 2010）かを見る間隔 [s]
 CLASSIC_RESEND_S = 5.0  # ClassicWalk の送り直しは、この秒数に 1 回まで
 CLASSIC_NOT_ENTERED = "ClassicWalk に入りませんでした（Go2 のソフトが V1.1.6 より前かもしれません）"
+WALK_STATE_LABELS = {
+    100: "Agile", 1001: "脱力", STAND_LOCK: "立位ロック", 1004: "伏せ", 1007: "おすわり",
+    1013: "バランス立ち", 1015: "通常歩行", 1016: "通常走行", 1017: "持久歩行",
+    2006: "伏せ", CLASSIC: "ClassicWalk",
+}
 log = logging.getLogger(__name__)
 
 
@@ -103,18 +120,59 @@ def check_robot(link):
         raise RuntimeError("Go2 を立たせてから追尾を開始してください")
 
 
+class FollowLidarSettings(BaseModel):
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False, extra="forbid")
+
+    enabled: bool = False
+    x_cm: float = Field(0, ge=-50, le=50)
+    y_cm: float = Field(0, ge=-50, le=50)
+    z_cm: float = Field(0, ge=-50, le=50)
+    pitch_deg: float = Field(0, ge=-180, le=180)
+    yaw_deg: float = Field(0, ge=-180, le=180)
+    min_height_cm: float = Field(ge=-80, le=150)
+    max_height_cm: float = Field(ge=-80, le=150)
+    ignore_radius_cm: float = Field(0, ge=0, le=100)
+
+
+def _body_to_map_rotation(yaw):
+    c, s = math.cos(yaw), math.sin(yaw)
+    return np.array([[c, s], [-s, c]])
+
+
+@dataclass(frozen=True)
+class FollowCloud:
+    received_at: float
+    body: np.ndarray
+    view: np.ndarray
+    settings: FollowLidarSettings
+    pose: tuple | None = None
+    cells: np.ndarray | None = None  # 地図座標の x, y と最終観測時刻
+
+    def obstacles(self, now, pose):
+        if self.cells is None or pose is None:
+            return self.body
+        recent = self.cells[now - self.cells[:, 2] <= OBSTACLE_MEMORY_S, :2]
+        return (recent - pose[:2]) @ _body_to_map_rotation(pose[2]).T
+
+
 class FollowPositions:
-    """追尾開始前にも見られる、位置表示専用の購読。"""
+    """追尾開始前から UWB・姿勢・LiDAR を購読する。"""
 
     fake = None   # シミュレーションのにせ UWB リモコン（sim.fake_uwb.FakeUwb）
     perception = None  # LiDAR の取り付け（None なら点群を受けない）
-    cloud = None  # (受けた時刻, 機体座標の障害物の点 M×2)
+    lidar_settings = None
+    cloud = None
     motion = None
+    uwb = None
+    last_valid_uwb = None
+    walk_state = None
 
-    def __init__(self, simulate_uwb=False, perception=None):
+    def __init__(self, simulate_uwb=False, perception=None, lidar_defaults=None, *, gazebo_human=False):
         self.pose = None
-        self.uwb = None
         self.perception = perception
+        if perception is not None:
+            self.lidar_defaults = lidar_defaults or default_lidar_settings(perception, enabled=gazebo_human)
+            self.lidar_settings = self.lidar_defaults
         self.node = rclpy.create_node("go2_follow_positions")
         self.node.create_subscription(SportModeState, STATE_TOPIC, self.on_pose, qos_profile_sensor_data)
         self.node.create_subscription(UwbState, UWB_STATE_TOPIC, self.on_uwb, qos_profile_sensor_data)
@@ -124,7 +182,7 @@ class FollowPositions:
         self.executor.add_node(self.node)
         if simulate_uwb:
             from sim.fake_uwb import FakeUwb
-            self.fake = FakeUwb()
+            self.fake = FakeUwb(gazebo_human=gazebo_human)
             self.executor.add_node(self.fake)
         self.thread = threading.Thread(target=self.executor.spin, name="go2-follow-positions", daemon=True)
         self.thread.start()
@@ -133,6 +191,7 @@ class FollowPositions:
         now = time.monotonic()
         pose = (float(msg.position[0]), float(msg.position[1]), float(msg.imu_state.rpy[2]))
         self.pose = (now, pose) if all(map(math.isfinite, pose)) else None
+        self.walk_state = (now, int(msg.error_code))
         speed = math.hypot(float(msg.velocity[0]), float(msg.velocity[1]))
         yaw_speed = abs(float(msg.yaw_speed))
         previous = self.motion
@@ -141,9 +200,9 @@ class FollowPositions:
             still_since = now
             if previous is not None and now - previous[0] <= STATE_TIMEOUT and previous[1] is not None:
                 still_since = previous[1]
-        self.motion = (now, still_since)
+        self.motion = (now, still_since, speed)
 
-    def stationary_after(self, start):
+    def stationary_after(self, start=-math.inf):
         sample = self.motion
         return (sample is not None and sample[1] is not None
                 and time.monotonic() - sample[0] <= STATE_TIMEOUT
@@ -151,30 +210,84 @@ class FollowPositions:
 
     def on_uwb(self, msg):
         now = time.monotonic()
-        self.uwb = (now, float(msg.distance_est), float(msg.orientation_est),
-                    int(msg.channel), int(msg.error_state), self._recent_pose(now))
+        sample = (now, float(msg.distance_est), float(msg.orientation_est),
+                  int(msg.channel), int(msg.error_state), self._recent_pose(now))
+        previous = self.uwb
+        self.uwb = sample
+        if self._valid_uwb(sample):
+            self.last_valid_uwb = sample
+        elif previous is not None and previous[3] != sample[3]:
+            self.last_valid_uwb = None
 
     def on_cloud(self, msg):
+        now = time.monotonic()
         points = point_cloud2.read_points(msg, field_names=("x", "y", "z"), skip_nans=True)
         xyz = np.column_stack([points[name] for name in ("x", "y", "z")])
-        now = time.monotonic()
-        self.cloud = (now, obstacle_points(xyz, self.perception))
+        settings = self.lidar_settings
+        cfg = self.perception
+        # y の補正は取り付けの回転後、機体の左方向に加える。
+        perception = replace(cfg, lidar_x=cfg.lidar_x + settings.x_cm / 100,
+                             lidar_y=cfg.lidar_y + settings.y_cm / 100, lidar_z=cfg.lidar_z + settings.z_cm / 100,
+                             lidar_pitch=cfg.lidar_pitch + math.radians(settings.pitch_deg),
+                             lidar_yaw=cfg.lidar_yaw + math.radians(settings.yaw_deg),
+                             z_min=settings.min_height_cm / 100, z_max=settings.max_height_cm / 100)
+        avoid = replace(FOLLOW_AVOID, self_radius=settings.ignore_radius_cm / 100)
+        obstacles, view = follow_cloud_points(xyz, perception, avoid)
+        pose = self._recent_pose(now)
+        cells = None if pose is None else self._update_obstacle_cells(now, pose, obstacles, settings)
+        self.cloud = FollowCloud(now, obstacles, view, settings, pose, cells)
+
+    def _update_obstacle_cells(self, now, pose, obstacles, settings):
+        previous = self._fresh_cloud(now, CLOUD_FRESH_S)
+        grid = FOLLOW_AVOID.grid
+        position = np.asarray(pose[:2])
+        world = obstacles @ _body_to_map_rotation(pose[2]) + position
+        current = np.column_stack([np.rint(world / grid) * grid, np.full(len(world), now)])
+        if (previous is not None and previous.settings is settings and previous.cells is not None
+                and math.dist(previous.pose[:2], pose[:2]) <= 0.5):
+            old = previous.cells
+            keep = ((now - old[:, 2] <= OBSTACLE_MEMORY_S)
+                    & (np.linalg.norm(old[:, :2] - position, axis=1) <= OBSTACLE_MEMORY_RANGE))
+            current = np.concatenate([current, old[keep]])
+        # 新しい観測を先に並べ、マスごとに最初の観測を残す。
+        _, indices = np.unique(current[:, :2], axis=0, return_index=True)
+        return current[indices]
+
+    def _fresh_cloud(self, now, max_age):
+        cloud = self.cloud
+        if cloud is None or cloud.settings is not self.lidar_settings or now - cloud.received_at > max_age:
+            return None
+        return cloud
 
     def obstacles(self, max_age=CLOUD_FRESH_S):
-        """新しい点群から求めた、機体座標の障害物の点（M×2）。届いていない・古ければ None。"""
-        cloud = self.cloud
-        if cloud is None or time.monotonic() - cloud[0] > max_age:
-            return None
-        return cloud[1]
+        """最近観測した障害物マスの中心（機体座標）。点群が古ければ None。"""
+        now = time.monotonic()
+        cloud = self._fresh_cloud(now, max_age)
+        return None if cloud is None else cloud.obstacles(now, self._recent_pose(now))
 
-    def obstacle_snapshot(self):
-        """LiDAR 表示用の機体座標の点と距離。点群が無いか古ければ None。"""
-        body = self.obstacles()
-        if body is None:
+    def obstacle_snapshot(self, now=None, pose=None):
+        """LiDAR 表示用の機体座標の点（高さ付き）と距離。点群が無いか古ければ None。
+
+        nearest・front_free は回避判定と同じ cells から求める。points は 3D 表示用で、
+        障害物の判定より上の点も含む。band は障害物とみなす高さの範囲 [z_min, z_max]。
+        """
+        if now is None:
+            now = time.monotonic()
+            pose = self._recent_pose(now)
+        cloud = self._fresh_cloud(now, CLOUD_FRESH_S)
+        if cloud is None:
             return None
-        front_free = free_length(body, 0.0)
-        step = max(1, -(-len(body) // CLOUD_MAX_POINTS))
-        result = {"points": np.round(body[::step], 2).tolist(),
+        body = cloud.obstacles(now, pose)
+        view, settings = cloud.view, cloud.settings
+        front_free = free_length(body, 0.0, FOLLOW_AVOID)
+        step = max(1, -(-len(view) // CLOUD_MAX_POINTS))
+        view = view[::step]
+        if cloud.pose is not None and pose is not None:
+            world_xy = view[:, :2] @ _body_to_map_rotation(cloud.pose[2]) + cloud.pose[:2]
+            view = np.column_stack([(world_xy - pose[:2]) @ _body_to_map_rotation(pose[2]).T, view[:, 2]])
+        result = {"points": np.round(view, 2).tolist(),
+                  "cells": np.round(body, 3).tolist(), "cell_size": FOLLOW_AVOID.grid,
+                  "band": [settings.min_height_cm / 100, settings.max_height_cm / 100],
                   "nearest": None, "nearest_bearing": None,
                   "front_free": None if math.isinf(front_free) else front_free}
         if len(body):
@@ -188,36 +301,68 @@ class FollowPositions:
         pose = self.pose
         return pose[1] if pose and now - pose[0] <= STATE_TIMEOUT else None
 
+    @staticmethod
+    def _valid_uwb(sample):
+        _, distance, bearing, _, error, _ = sample
+        return error == 0 and distance > 0 and math.isfinite(distance) and math.isfinite(bearing)
+
+    @staticmethod
+    def _uwb_position(sample):
+        _, distance, bearing, _, _, pose = sample
+        x, y, yaw = pose
+        return x + distance * math.cos(yaw + bearing), y + distance * math.sin(yaw + bearing)
+
     def measurement(self, max_age=UWB_FRESH_S):
         """新しい UWB の測定 (距離 [m], 方向 [rad]、左が正)。古い・エラー・不正なら None。"""
         sample = self.uwb
-        if sample is None or time.monotonic() - sample[0] > max_age:
+        if sample is None or time.monotonic() - sample[0] > max_age or not self._valid_uwb(sample):
             return None
-        _, distance, bearing, _, error, _ = sample
-        if error != 0 or not (distance > 0 and math.isfinite(distance) and math.isfinite(bearing)):
-            return None
+        _, distance, bearing, _, _, _ = sample
         return distance, math.atan2(math.sin(bearing), math.cos(bearing))
+
+    def measurement_during_gap(self, pose):
+        """最後に測れた位置を、現在の機体から見た距離と方向に換算する。"""
+        sample = self.last_valid_uwb
+        latest = self.uwb
+        if (pose is None or sample is None or sample[5] is None or latest is None or sample[3] != latest[3]
+                or time.monotonic() - sample[0] > UWB_GAP_MAX_AGE):
+            return None
+        x, y = self._uwb_position(sample)
+        dx, dy = x - pose[0], y - pose[1]
+        bearing = math.atan2(dy, dx) - pose[2]
+        return math.hypot(dx, dy), math.atan2(math.sin(bearing), math.cos(bearing))
 
     def snapshot(self):
         now = time.monotonic()
         pose = self._recent_pose(now)
         result = {"go2": pose, "uwb": None}
+        walk_state = self.walk_state
+        if walk_state is not None and now - walk_state[0] <= STATE_TIMEOUT:
+            code = walk_state[1]
+            result["walk_state"] = {"code": code, "label": WALK_STATE_LABELS.get(code),
+                                    "standing": state_from_error_code(code) == STANDING}
+        motion = self.motion
+        if motion is not None and now - motion[0] <= STATE_TIMEOUT and math.isfinite(motion[2]):
+            result["go2_speed"] = motion[2]
         if self.fake is not None:
-            result["sim_tag"] = self.fake.tag.position
+            result["sim_tag"] = self.fake.tag_position()
+            person_speed = self.fake.human_speed()
+            if person_speed is not None:
+                result["sim_tag_speed"] = person_speed
         if self.perception is not None:
-            result["obstacles"] = self.obstacle_snapshot()
+            result["obstacles"] = self.obstacle_snapshot(now, pose)
+            if self.lidar_settings is not None:
+                result["lidar_enabled"] = self.lidar_settings.enabled
         sample = self.uwb
         if sample is None or now - sample[0] > UWB_STATE_TIMEOUT:
             return result
         _, distance, bearing, channel, error, pose_at_sample = sample
         uwb = {"channel": channel, "error": error, "distance": None, "bearing": None, "position": None}
-        if error == 0 and distance > 0 and math.isfinite(distance) and math.isfinite(bearing):
+        if self._valid_uwb(sample):
             bearing = math.atan2(math.sin(bearing), math.cos(bearing))
             uwb.update(distance=distance, bearing=bearing)
             if pose is not None and pose_at_sample is not None:
-                x, y, yaw = pose_at_sample
-                uwb["position"] = (x + distance * math.cos(yaw + bearing),
-                                   y + distance * math.sin(yaw + bearing))
+                uwb["position"] = self._uwb_position(sample)
         result["uwb"] = uwb
         return result
 
@@ -257,6 +402,7 @@ class SideConfig:
     min_person: float = 0.7       # 人にこれより近いときは、人へ近づく向きに動かない [m]（足元に寄らない）
     gain: float = 0.8             # 横の位置とのずれを詰める速さ [1/s]
     max_lateral: float = 0.2      # 横歩きの速さの上限 [m/s]
+    diagonal_limit: float = math.pi / 2  # 前進しながら横に動く角度の上限（90°で制限なし）
     # 人の位置・向きの推定。UWB の位置は人が止まっていても揺れるので、揺れに目標が振り回されないようにする。
     # 高齢者は歩くのが遅い（0.3 m/s を下回る人もいる）。遅い歩きも拾えるよう、長めの時間で動きを見る。
     median_s: float = 1.5         # 人の位置は、この間の測定の中央値 [s]
@@ -268,6 +414,8 @@ class SideConfig:
     face_person_deadband: float = math.radians(15)  # 待つとき、人の方向とのずれがこれより小さければ向き直さない
     heading_tau: float = 1.5      # 人の向きのならしの時定数 [s]（測った向きへ少しずつ寄せる）
     reverse_angle: float = math.radians(120)  # 歩く向きがこれ以上変わったら、引き返したとみなす
+    heading_confirm_s: float = 0.0            # 歩行中の方向転換を確認してから反映するまで [s]
+    heading_change_angle: float = math.radians(30)  # 確認待ちの対象になる向きの変化
     # Go2 の動き。高齢者のそばなので、穏やかに動く（後ろからついていく WalkConfig より控えめ）。
     max_speed: float = 0.6        # 横に並ぶとき・回り込むときの前進の上限 [m/s]（高齢者の歩く速さより少し速く）
     acc: float = 0.4              # 前進・横歩きの加速度の上限 [m/s^2]（減速は制限しない）
@@ -294,6 +442,124 @@ def side_config(env):
     return SideConfig(side=sides[value], auto=auto, lead=lead_m)
 
 
+# 設定画面に出す追尾パラメータ。制御ループや通信断のしきい値は含めない。
+FOLLOW_FIELDS = (
+    ("旋回と接近（共通）", "walk", (
+        ("turn_only", "旋回しながら前進できる方位差", "°", 5, 80),
+        ("face_deadband", "旋回しない小さな方位差", "°", 0, 40),
+        ("speed_gain", "距離に応じた前進の強さ", "1/s", 0.1, 2),
+        ("turn_gain", "方位差に応じた旋回の強さ", "1/s", 0.1, 3),
+        ("turn_acc", "旋回の加速度上限", "rad/s²", 0.1, 3),
+    )),
+    ("後ろから追尾", "walk", (
+        ("max_speed", "最大前進速度", "m/s", 0.05, None),
+        ("stop_distance", "リモコンまでの停止距離", "m", 0.7, 5),
+        ("resume_margin", "再開するまでの追加距離", "m", 0, 2),
+        ("acc", "前進の加速度上限", "m/s²", 0.05, 0.8),
+        ("max_turn", "最大旋回速度", "rad/s", 0.05, None),
+    )),
+    ("横に並んで追尾", "side", (
+        ("max_speed", "最大前進速度", "m/s", 0.05, None),
+        ("max_lateral", "最大横歩き速度", "m/s", 0.05, None),
+        ("diagonal_limit", "前進と横歩きを同時にする角度の上限", "°", 0, 90),
+        ("acc", "前進・横歩きの加速度上限", "m/s²", 0.05, 0.8),
+        ("max_turn", "最大旋回速度", "rad/s", 0.05, None),
+        ("offset", "リモコンから横に離れる距離", "m", 0.7, 5),
+        ("lead", "リモコンより前に出る距離", "m", 0, 1),
+        ("min_person", "リモコンに近づく動きを抑える距離", "m", 0.7, 5),
+        ("switch_margin", "並ぶ左右を切り替える距離差（自動）", "m", 0, 3),
+    )),
+    ("横に並ぶ位置の切り替え", "side", (
+        ("near", "並走に切り替える目標までの距離", "m", 0.2, 3),
+        ("far", "並走から回り込みに戻る距離", "m", 0.3, 5),
+        ("hold", "人が止まったときに横で待つ距離", "m", 0.05, 2),
+        ("gain", "並走中に目標とのずれを詰める強さ", "1/s", 0.1, 2),
+        ("face_person_deadband", "待機中に人へ向き直さない角度", "°", 0, 60),
+    )),
+    ("並走時のリモコン測位・方向転換", "side", (
+        ("median_s", "測位を中央値でならす時間", "秒", 0.2, 5),
+        ("velocity_s", "人の速度を推定する時間幅", "秒", 0.3, 5),
+        ("walk_speed", "歩き出したと判断する速さ", "m/s", 0.05, 1),
+        ("walk_confirm_s", "歩き出しを確認する時間", "秒", 0, 5),
+        ("hold_radius", "停止中に無視する位置の揺れ", "m", 0, 2),
+        ("heading_rate", "推定した進行方向を変える速さの上限", "°/s", 5, 180),
+        ("heading_tau", "推定した進行方向をならす時間", "秒", 0.1, 5),
+        ("reverse_angle", "引き返しとみなす角度", "°", 60, 180),
+        ("heading_confirm_s", "歩行中の方向転換を確認する時間（0で追加なし）", "秒", 0, 5),
+        ("heading_change_angle", "確認待ちを使う方向変化の角度", "°", 5, 90),
+    )),
+)
+FOLLOW_MODES = ("auto", "left", "right", "behind")
+
+
+def follow_settings(walk, side):
+    mode = "behind" if not side.side else "auto" if side.auto else "left" if side.side > 0 else "right"
+    values = {"mode": mode, "walk": {}, "side": {}}
+    for _, group, fields in FOLLOW_FIELDS:
+        for name, _, unit, _, _ in fields:
+            value = getattr(walk if group == "walk" else side, name)
+            values[group][name] = round(math.degrees(value), 6) if unit in ("°", "°/s") else value
+    return values
+
+
+def follow_configs(values):
+    mode = values.get("mode")
+    if mode not in FOLLOW_MODES:
+        raise ValueError("追尾する位置を選択してください")
+    params = {"walk": {}, "side": {}}
+    for _, group, fields in FOLLOW_FIELDS:
+        supplied = values.get(group)
+        if not isinstance(supplied, dict):
+            raise ValueError("追尾設定の値を確認してください")
+        for name, label, unit, low, high in fields:
+            value = supplied.get(name)
+            upper = sys.float_info.max if high is None else high
+            if type(value) not in (int, float) or not low <= value <= upper:
+                bounds = f"{low} {unit} 以上の有限値" if high is None else f"{low}〜{high} {unit}"
+                raise ValueError(f"「{label}」は {bounds} で指定してください")
+            params[group][name] = math.radians(value) if unit in ("°", "°/s") else float(value)
+    walk = WalkConfig(**params["walk"])
+    side = replace(side_config({"FOLLOW_SIDE": mode}), **params["side"])
+    if walk.face_deadband >= walk.turn_only:
+        raise ValueError("旋回しない方位差は、前進できる方位差より小さくしてください")
+    if not side.hold < side.near < side.far:
+        raise ValueError("横で待つ距離、並走に切り替える距離、回り込みに戻る距離の順に大きくしてください")
+    if side.offset < side.min_person:
+        raise ValueError("横に離れる距離は、リモコンに近づく動きを抑える距離以上にしてください")
+    return walk, side
+
+
+def default_lidar_settings(perception, *, enabled=False):
+    return FollowLidarSettings(enabled=enabled, min_height_cm=perception.z_min * 100,
+                               max_height_cm=perception.z_max * 100)
+
+
+def load_follow_defaults(store, side, perception, *, gazebo=False):
+    walk = WalkConfig()
+    lidar = default_lidar_settings(perception, enabled=gazebo)
+    try:
+        saved = store.read()
+    except OSError as exc:
+        log.warning("保存した初期値を読み込めません。起動時の初期値を使います: %s", exc)
+        return walk, side, lidar
+    if "follow" in saved:
+        try:
+            if not isinstance(saved["follow"], dict):
+                raise ValueError("追尾設定の形式が正しくありません")
+            walk, side = follow_configs(saved["follow"])
+        except ValueError as exc:
+            log.warning("保存した追尾設定を使えません: %s", exc)
+    if "lidar" in saved:
+        try:
+            tuned = FollowLidarSettings.model_validate(saved["lidar"])
+            if tuned.min_height_cm > tuned.max_height_cm:
+                raise ValueError("高さの下限は上限以下にしてください")
+            lidar = tuned
+        except ValueError as exc:
+            log.warning("保存した LiDAR 設定を使えません: %s", exc)
+    return walk, side, lidar
+
+
 class PersonTracker:
     """UWB の測定から、人（リモコン）のオドメトリ座標の位置・進む向き・速さを推定する。ROS に依存しない。
 
@@ -317,6 +583,7 @@ class PersonTracker:
         self.velocity = (0.0, 0.0)
         self.walking = False
         self.moving_since = None
+        self.heading_candidate = None  # (確認を始めた時刻, 測った進行方向)
         self.time = None
 
     def update(self, now, position):
@@ -345,20 +612,34 @@ class PersonTracker:
             self.moving_since = None
         self.walking = self.moving_since is not None and now - self.moving_since >= cfg.walk_confirm_s
         if self.walking:
-            target = math.atan2(self.velocity[1], self.velocity[0])
-            if self.heading is None:
-                self.heading = target
-            else:
-                dt = now - self.time
-                diff = math.atan2(math.sin(target - self.heading), math.cos(target - self.heading))
-                # 引き返したときは一気に向きを変える（少しずつ回すと、並ぶ位置が人の前を回ってしまう）。
-                change = diff if abs(diff) >= cfg.reverse_angle else _clamp(
-                    diff * min(1.0, dt / cfg.heading_tau), cfg.heading_rate * dt)
-                self.heading = math.atan2(math.sin(self.heading + change), math.cos(self.heading + change))
+            self._update_heading(now)
+        else:
+            self.heading_candidate = None
         if (self.walking or self.place is None
                 or math.hypot(x - self.place[0], y - self.place[1]) > cfg.hold_radius):
             self.place = self.position
         self.time = now
+
+    def _update_heading(self, now):
+        cfg = self.cfg
+        target = math.atan2(self.velocity[1], self.velocity[0])
+        if self.heading is None:
+            self.heading = target
+            return
+        diff = math.atan2(math.sin(target - self.heading), math.cos(target - self.heading))
+        if cfg.heading_confirm_s > 0 and abs(diff) >= cfg.heading_change_angle:
+            candidate = self.heading_candidate
+            if candidate is None or abs(math.remainder(target - candidate[1], math.tau)) >= cfg.heading_change_angle:
+                candidate = self.heading_candidate = (now, target)
+            if now - candidate[0] < cfg.heading_confirm_s:
+                return
+        else:
+            self.heading_candidate = None
+        dt = now - self.time
+        # 引き返しが確認できたら、一気に向きを変える。
+        change = diff if abs(diff) >= cfg.reverse_angle else _clamp(
+            diff * min(1.0, dt / cfg.heading_tau), cfg.heading_rate * dt)
+        self.heading = math.atan2(math.sin(self.heading + change), math.cos(self.heading + change))
 
     def speed_along(self, heading):
         """歩いている人の速さのうち、向き heading の成分（止まっていれば・後ろ向きは 0）[m/s]。"""
@@ -398,7 +679,7 @@ def _ramp_up(current, target, step):
 class WalkToUwb:
     """このプログラムが UWB の位置へ Go2 を歩かせる。"""
 
-    def __init__(self, link, positions, cfg=WalkConfig(), side=SideConfig()):
+    def __init__(self, link, positions, cfg=WalkConfig(), side=SideConfig(), *, gazebo_follow=False):
         self.link = link
         self.positions = positions
         self.side_cfg = side
@@ -407,8 +688,11 @@ class WalkToUwb:
         self.facing_guess = None  # 人がまだ動いていないときに仮に使う人の向き
         self.waiting = False      # 人の横で止まり、人の方を向いているか
         self.beside_side = None   # いま並んでいる側（1: 人の左、-1: 右）。追尾を始めてから決める
+        self.avoid_side = 0       # 障害物を回り込む側。直進が空くまで優先する
         self.moved_from = None  # 回った量を数え始めたときの Go2 の位置
         self.cfg = cfg
+        self.gazebo_follow = gazebo_follow
+        self.default_follow_configs = (cfg, side)
         self.heading = None  # 地図用：いま進もうとしている向き（オドメトリ座標の角度）
         self.goal = None     # 地図用：並ぼうとしている人の横の位置（オドメトリ座標）
         self.lock = threading.Lock()
@@ -428,6 +712,18 @@ class WalkToUwb:
         self.progress_distance = math.inf
         self.classic_check = 0.0   # 次に ClassicWalk かを見るまでの秒数
         self.classic_resend = 0.0  # 次に ClassicWalk を送り直してよいまでの秒数
+        self.classic_walk = True
+
+    def set_follow_configs(self, walk, side, store=None):
+        with self.lock:
+            if self.owner is not None or self.standing_up or self.stop_unconfirmed:
+                raise RuntimeError("追尾を停止し、Go2 が止まってから設定を適用してください")
+            if store is not None:
+                store.save("follow", follow_settings(walk, side))
+                self.default_follow_configs = (walk, side)
+            self.cfg, self.side_cfg = walk, side
+            self.person = PersonTracker(side)
+            self.goal = self.heading = None
 
     def start(self, owner, stop_epoch=None):
         with self.lock:
@@ -458,6 +754,7 @@ class WalkToUwb:
             self.facing_guess = None
             self.waiting = False
             self.beside_side = None
+            self.avoid_side = 0
             self.halt.clear()
             self.thread = threading.Thread(target=self._run, name="go2-walk-to-uwb", daemon=True)
             self.thread.start()
@@ -472,9 +769,10 @@ class WalkToUwb:
             posture = self.link.posture()
             code = self.link.error_code()
             if posture == STANDING:
-                if code == CLASSIC:
+                if (code == CLASSIC) == self.classic_walk:
                     return "Go2 は立っています"
-                steps, done = TO_CLASSIC, "Go2 を ClassicWalk にしました"   # 立っていても ClassicWalk に入れる
+                steps = TO_CLASSIC if self.classic_walk else ()
+                done = "Go2 を ClassicWalk にしました" if self.classic_walk else "Go2 は立っています"
             else:
                 steps, done = ACTIONS["stand"].sequence, "Go2 が立ちました"   # 最後に ClassicWalk
                 if code == STAND_LOCK:
@@ -483,6 +781,8 @@ class WalkToUwb:
                     steps = ACTIONS["rise_sit"].sequence   # 最後に ClassicWalk
                 elif posture != LYING:
                     raise RuntimeError("リモコンで Go2 を伏せさせてから立たせてください")
+                if not self.classic_walk and steps[-len(TO_CLASSIC):] == TO_CLASSIC:
+                    steps = steps[:-len(TO_CLASSIC)]
             self.halt.clear()
             self.standing_up = True
         try:
@@ -491,13 +791,45 @@ class WalkToUwb:
                 if not self._send_motion(Command(api)) or self.halt.wait(delay):
                     raise RuntimeError("立ち上がりの指令を中断しました")
             check_robot(self.link)
+            if not self.classic_walk:
+                self._switch_classic(False)
+                return done
             return done if self.link.error_code() == CLASSIC else f"{done}。{CLASSIC_NOT_ENTERED}"
         finally:
             with self.lock:
                 self.standing_up = False
 
-    def sit(self):
-        """追尾していない、立った Go2 を座らせる（おすわり）。"""
+    def set_walk_mode(self, mode):
+        classic = mode == "classic"
+        with self.lock:
+            if self.owner is not None or self.standing_up or self.stop_unconfirmed:
+                raise RuntimeError("追尾や姿勢変更が終わってから歩行モードを切り替えてください")
+            check_robot(self.link)
+            if not self.positions.stationary_after():
+                raise RuntimeError("Go2 が立って止まってから歩行モードを切り替えてください")
+            self.halt.clear()
+            self.standing_up = True
+        try:
+            self._switch_classic(classic)
+            with self.lock:
+                if self.halt.is_set():
+                    raise RuntimeError("歩行モードの切り替えを中断しました")
+                self.classic_walk = classic
+            return "ClassicWalk を選択しました" if classic else "ClassicWalk を解除しました"
+        finally:
+            with self.lock:
+                self.standing_up = False
+
+    def _switch_classic(self, classic):
+        if (self.link.error_code() == CLASSIC) != classic:
+            if not self._send_motion(Command(CLASSIC_WALK, {"data": classic})) or self.halt.wait(CLASSIC_WAIT_S):
+                raise RuntimeError("歩行モードの切り替えを中断しました")
+            check_robot(self.link)
+            if (self.link.error_code() == CLASSIC) != classic:
+                raise RuntimeError(CLASSIC_NOT_ENTERED if classic else "ClassicWalk の解除を確認できませんでした")
+
+    def sit(self, *, from_lying=False):
+        """Go2 を座らせる。姿勢ボタンからは、伏せていても立ち上がって座る。"""
         with self.lock:
             if self.stop_unconfirmed:
                 raise RuntimeError(STOP_UNCONFIRMED)
@@ -505,13 +837,28 @@ class WalkToUwb:
                 raise RuntimeError("追尾や立ち上がりが終わってから操作してください")
             check_robot_state(self.link)
             posture = self.link.posture()
-            if posture in (SITTING, LYING):
-                return "Go2 は座っています" if posture == SITTING else "Go2 は伏せています"
-            if posture != STANDING:
+            rise = ()
+            if posture == SITTING:
+                return "Go2 は座っています"
+            if posture == LYING:
+                if not from_lying:
+                    return "Go2 は伏せています"
+                rise = ACTIONS["stand"].sequence
+                if rise[-len(TO_CLASSIC):] == TO_CLASSIC:
+                    rise = rise[:-len(TO_CLASSIC)]
+                if self.link.error_code() == STAND_LOCK:
+                    rise = rise[1:]
+            elif posture != STANDING:
                 raise RuntimeError("Go2 の姿勢がわからないため座らせません")
             self.halt.clear()
             self.standing_up = True
         try:
+            if posture == LYING:
+                for api, delay in rise:
+                    check_robot_state(self.link)
+                    if not self._send_motion(Command(api)) or self.halt.wait(delay):
+                        raise RuntimeError("座る指令を中断しました")
+                check_robot(self.link)
             for api, delay in ACTIONS["sit"].sequence:
                 if not self._send_motion(Command(api)) or self.halt.wait(delay):
                     raise RuntimeError("座る指令を中断しました")
@@ -559,7 +906,10 @@ class WalkToUwb:
 
     def _run(self):
         try:
-            self._enter_classic()
+            if self.classic_walk:
+                self._enter_classic()
+            else:
+                self._switch_classic(False)
             while not self.halt.wait(CONTROL_PERIOD):
                 self._tick(CONTROL_PERIOD)
         except RuntimeError as exc:
@@ -576,31 +926,96 @@ class WalkToUwb:
     def _tick(self, dt):
         check_robot(self.link)
         measured = self.positions.measurement()
+        pose = self.link.pose()
+        previous = self.velocity
+        bridging = measured is None and any(previous)
+        if bridging:
+            measured = self.positions.measurement_during_gap(pose)
+        settings = self.positions.lidar_settings
+        use_lidar = settings is not None and settings.enabled
         if measured is None:
             self.heading = None
+            self.avoid_side = 0
             target = (0.0, 0.0, 0.0)
             self.walking = False
             self.message = "UWB リモコンを見失いました。止まって待っています"
         else:
             distance, bearing = measured
-            pose = self.link.pose()
-            if self.side_cfg.side and pose is not None:
-                target, progress = self._steer_beside(distance, bearing, pose)
+            beside = self.side_cfg.side and pose is not None and (not bridging or self.person.place is not None)
+            if beside:
+                target, progress = self._steer_beside(distance, bearing, pose, update_person=not bridging)
+                stopping_gap = self.side_cfg.near / 2
             else:
                 forward, turn = self._steer(distance, bearing)
                 target, progress = (forward, 0.0, turn), distance
-            self._count_turn(progress, pose, abs(target[2]) * dt)
-        previous = self.velocity
+                stopping_gap = self.cfg.stop_distance
+            if use_lidar and any(target):
+                travel = FOLLOW_AVOID.detour_free if progress is None else progress - stopping_gap
+                target = self._route_around_lidar(target, travel, pose, distance, bearing)
+            if bridging and any(target):
+                x, y, turn = target
+                speed = math.hypot(x, y)
+                scale = UWB_GAP_MAX_SPEED / speed if speed > UWB_GAP_MAX_SPEED else 1.0
+                target = (x * scale, y * scale, _clamp(turn, UWB_GAP_MAX_TURN))
+                self.message = f"UWB の再受信を待ちながら低速で追尾しています。{self.message}"
         acc = self.side_cfg.acc if self.side_cfg.side else self.cfg.acc
-        self.velocity = (_ramp_up(previous[0], target[0], acc * dt),
-                         _ramp_up(previous[1], target[1], acc * dt),
-                         _ramp_up(previous[2], target[2], self.cfg.turn_acc * dt))
+        x, y, turn = target
+        if (use_lidar or self.side_cfg.diagonal_limit < math.pi / 2) and (x or y):
+            # 前後・左右を同じ割合で加速し、選んだ方向からずれないようにする。
+            speed = math.hypot(x, y)
+            along = max(0.0, (previous[0] * x + previous[1] * y) / speed)
+            scale = _ramp_up(along, speed, acc * dt) / speed
+            vx, vy = x * scale, y * scale
+        else:
+            vx, vy = _ramp_up(previous[0], x, acc * dt), _ramp_up(previous[1], y, acc * dt)
+        velocity = (vx, vy, _ramp_up(previous[2], turn, self.cfg.turn_acc * dt))
+        if measured is not None:
+            self._count_turn(progress, pose, abs(turn) * dt)
+        self.velocity = velocity
         if any(self.velocity):
-            self._send_motion(Command(MOVE, {"x": round(self.velocity[0], 3), "y": round(self.velocity[1], 3),
-                                              "z": round(self.velocity[2], 3)}))
+            parameters = {axis: round(value, 3) for axis, value in zip("xyz", self.velocity)}
+            if self.gazebo_follow:
+                parameters["gazebo_follow"] = True
+            self._send_motion(Command(MOVE, parameters))
         elif any(previous):
             self._send_stop()
-        self._keep_classic(dt)
+        if self.classic_walk:
+            self._keep_classic(dt)
+
+    def _route_around_lidar(self, target, travel, pose, distance, bearing):
+        points = self.positions.obstacles()
+        if points is None:
+            self.heading = None
+            self.message = "LiDAR 点群を受信できないため、止まって待っています"
+            return 0.0, 0.0, 0.0
+        x, y, turn = target
+        if not (x or y):
+            return target
+        direct = math.atan2(y, x)
+        heading, free, self.avoid_side = choose_heading(points, direct, travel, self.avoid_side,
+                                                        FOLLOW_AVOID, forward_only=True)
+        if heading is not None and heading != direct:
+            speed = min(math.hypot(x, y), self.side_cfg.max_lateral)
+            x, y = max(0.0, speed * math.cos(heading)), speed * math.sin(heading)
+            if self.side_cfg.side:
+                x, y, _ = self._keep_off_person((x, y, turn), distance, bearing)
+            free = free_length(points, math.atan2(y, x), FOLLOW_AVOID) if (x or y) else 0.0
+            if free > FOLLOW_AVOID.min_free:
+                if pose is not None:
+                    self.heading = pose[2] + math.atan2(y, x)
+                self.message = "LiDAR で空いている方向へ回り込んでいます"
+        if heading is None or free <= FOLLOW_AVOID.min_free:
+            self.heading = None
+            self.message = "LiDAR で通れる方向が見つからないため、止まって待っています"
+            return 0.0, 0.0, 0.0
+        # 点群の鮮度ぶんの反応距離と、減速して止まるまでの距離を空きの中に収める。
+        reaction = FOLLOW_BRAKE_DECEL * CLOUD_FRESH_S
+        limit = math.sqrt(reaction ** 2 + 2 * FOLLOW_BRAKE_DECEL * (free - FOLLOW_AVOID.min_free)) - reaction
+        speed = math.hypot(x, y)
+        if limit < speed:
+            scale = limit / speed
+            return x * scale, y * scale, turn
+        return x, y, turn
 
     def _enter_classic(self):
         """追尾の前：ClassicWalk でなければ送って CLASSIC_WAIT_S 待ち、確かめる。入らなくても追尾は続ける。"""
@@ -661,7 +1076,7 @@ class WalkToUwb:
         self.message = f"{goal}への追尾指令を送っています（残り {distance:.1f} m）"
         return forward, turn
 
-    def _steer_beside(self, distance, bearing, pose):
+    def _steer_beside(self, distance, bearing, pose, *, update_person=True):
         """人（リモコン）の横に並ぶ速度 (前進, 横, 旋回) と、横の位置までの距離（並んでいれば None）。
 
         人の位置と進む向きをオドメトリ座標で推定し、その横 offset [m] の位置を目標にする。
@@ -672,7 +1087,8 @@ class WalkToUwb:
         sc = self.side_cfg
         x, y, yaw = pose
         person = (x + distance * math.cos(yaw + bearing), y + distance * math.sin(yaw + bearing))
-        self.person.update(time.monotonic(), person)
+        if update_person:
+            self.person.update(time.monotonic(), person)
         px, py = self.person.place
         # 人がまだ動いていなければ、追尾を始めたときの Go2 から人へ向かう向きを人の向きとみなす
         # （毎回求め直すと、Go2 が動くたびに目標が人のまわりを回ってしまう）。
@@ -743,7 +1159,15 @@ class WalkToUwb:
                             f"人の{where}横で、人の方を向いて待っています（リモコンまで {distance:.1f} m）")
             return (0.0, 0.0, turn), None
         self.message = f"人の{where}横を歩いています（リモコンまで {distance:.1f} m）"
-        return self._keep_off_person((forward, lateral, turn), distance, bearing), None
+        limit_diagonal = sc.diagonal_limit < math.pi / 2
+        max_slope = math.tan(sc.diagonal_limit)
+        if limit_diagonal and forward > 0:
+            lateral = _clamp(lateral, forward * max_slope)
+        forward, lateral, turn = self._keep_off_person((forward, lateral, turn), distance, bearing)
+        if limit_diagonal and forward > 0 and abs(lateral) > forward * max_slope + 1e-9:
+            # 人に近づかないための速度補正で斜め角度を超えたら、平行移動は見送る。
+            forward = lateral = 0.0
+        return (forward, lateral, turn), None
 
     def _keep_off_person(self, velocity, distance, bearing):
         """人に min_person より近いときは、人へ近づく向きの動きを除く。"""
@@ -876,18 +1300,24 @@ class SpinningLink:
 class SimTools:
     """シミュレーションの UWB リモコンを動かす。"""
 
-    def __init__(self, tag):
+    def __init__(self, tag, human=None):
         self.tag = tag
+        self.human = human
 
     def place(self, x, y):
+        if self.human is not None:
+            result = self.human.move_human("place", x=x, y=y)
+            return result["x"], result["y"]
         return self.tag.place(x, y)
 
 
-def create_follow_app(track, page_port, positions, sim=None, camera=None, transcribe=None, fall=None):
+def create_follow_app(track, page_port, positions, sim=None, camera=None, transcribe=None, fall=None, *,
+                      settings_store=None):
     """fall：倒れの確かめ（follow_fall.FallCheck）。あれば、その API と、返事を待つ間の声の扱いを足す。"""
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(LocalOnly, page_port=page_port)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
+    sim_human = sim is not None and sim.human is not None
 
     @app.middleware("http")
     async def revalidate_static(request, call_next):
@@ -903,8 +1333,64 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, transc
 
     @app.get("/api/config")
     def config():
-        return {"control": "own", "sim": sim is not None, "camera": camera is not None,
-                "voice": transcribe is not None, "fall": fall is not None}
+        flags = {"control": "own", "sim": sim is not None, "camera": camera is not None,
+                 "voice": transcribe is not None, "fall": fall is not None}
+        if sim_human:
+            flags["sim_human"] = True
+        return flags
+
+    @app.get("/api/follow-settings")
+    def get_follow_settings():
+        with track.lock:
+            settings = follow_settings(track.cfg, track.side_cfg)
+            defaults = follow_settings(*track.default_follow_configs)
+        return {"settings": settings, "defaults": defaults, "fields": FOLLOW_FIELDS}
+
+    def store_for(save_default):
+        if save_default and settings_store is None:
+            raise HTTPException(503, "初期値の保存先が設定されていません")
+        return settings_store if save_default else None
+
+    @app.put("/api/follow-settings")
+    def put_follow_settings(values: dict, save_default: bool = False):
+        try:
+            walk, side = follow_configs(values)
+            track.set_follow_configs(walk, side, store_for(save_default))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except OSError as exc:
+            log.warning("追尾設定を保存できません: %s", exc)
+            raise HTTPException(500, "追尾設定を保存できません。保存先を確認してください") from exc
+        return follow_settings(walk, side)
+
+    @app.get("/api/lidar-settings")
+    def lidar_settings():
+        if positions.lidar_settings is None:
+            raise HTTPException(404, "LiDAR を購読していません")
+        with track.lock:
+            return {"settings": positions.lidar_settings, "defaults": positions.lidar_defaults}
+
+    @app.put("/api/lidar-settings")
+    def update_lidar_settings(settings: FollowLidarSettings, save_default: bool = False):
+        if positions.lidar_settings is None:
+            raise HTTPException(404, "LiDAR を購読していません")
+        if settings.min_height_cm > settings.max_height_cm:
+            raise HTTPException(422, "高さの下限は上限以下にしてください")
+        with track.lock:
+            if track.owner is not None or track.standing_up or track.stop_unconfirmed:
+                raise HTTPException(409, "追尾を停止し、Go2 が止まってから設定を適用してください")
+            store = store_for(save_default)
+            if store is not None:
+                try:
+                    store.save("lidar", settings.model_dump())
+                except OSError as exc:
+                    log.warning("LiDAR 設定を保存できません: %s", exc)
+                    raise HTTPException(500, "LiDAR 設定を保存できません。保存先を確認してください") from exc
+                positions.lidar_defaults = settings
+            positions.lidar_settings = settings
+        return settings
 
     @app.get("/api/camera")
     def camera_image():
@@ -954,12 +1440,27 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, transc
             return JSONResponse(result, status_code=409)
         return result
 
-    @app.post("/api/stand")
-    def stand():
+    def posture_response(action):
         try:
-            return {"message": track.stand()}
+            return {"message": action()}
         except RuntimeError as exc:
             return JSONResponse({"message": str(exc)}, status_code=409)
+
+    @app.post("/api/stand")
+    def stand():
+        return posture_response(track.stand)
+
+    @app.post("/api/walk-mode/{mode}")
+    def walk_mode(mode: Literal["classic", "standard"]):
+        return posture_response(lambda: track.set_walk_mode(mode))
+
+    @app.post("/api/lie-down")
+    def lie_down():
+        return posture_response(track.lie_down)
+
+    @app.post("/api/sit")
+    def sit():
+        return posture_response(lambda: track.sit(from_lying=True))
 
     if sim is not None:
         app.add_api_route("/api/sim/stand", stand, methods=["POST"])
@@ -970,6 +1471,21 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, transc
                 return {"position": sim.place(body.get("x"), body.get("y"))}
             except (ValueError, TypeError) as exc:
                 return JSONResponse({"message": str(exc)}, status_code=400)
+            except RuntimeError as exc:
+                return JSONResponse({"message": str(exc)}, status_code=503)
+
+    if sim_human:
+        @app.post("/api/sim/human")
+        def move_human(body: dict):
+            cmd = body.get("cmd")
+            if cmd not in ("walk", "circle", "place", "stop"):
+                return JSONResponse({"message": "人の操作がわかりません"}, status_code=400)
+            try:
+                return sim.human.move_human(cmd, x=body.get("x"), y=body.get("y"), speed=body.get("speed", WALK_SPEED))
+            except (ValueError, TypeError) as exc:
+                return JSONResponse({"message": str(exc)}, status_code=400)
+            except RuntimeError as exc:
+                return JSONResponse({"message": str(exc)}, status_code=503)
 
     @app.get("/api/position")
     def position():
@@ -1107,8 +1623,12 @@ def main():
         simulating = sim_mode(os.environ)
         kind = follow_kind(os.environ, simulating)
         check_fall_settings(os.environ, kind)
+        gazebo_human = kind == "gazebo"
         perception = perception_config()
-        side = side_config(os.environ)
+        map_perception = perception_config(ignore_left_front_reflection=not simulating)
+        store = FollowSettingsStore(follow_settings_path(os.environ, simulating, Path(__file__).resolve().parents[1]))
+        walk, side, lidar_defaults = load_follow_defaults(store, side_config(os.environ), map_perception,
+                                                         gazebo=gazebo_human)
         from voice_ltl.stt import Transcriber
         transcriber = Transcriber((os.environ.get("WHISPER_MODEL") or "").strip() or "small")
         # 最初の「止まって」が遅れないよう、裏でモデルを読み込んでおく。
@@ -1122,16 +1642,17 @@ def main():
         link.wait_ready(wait_s)
         link.prepare_onboard_avoidance()
         stop_times = 3
-        map_perception = perception_config(ignore_left_front_reflection=not simulating)
-        with (closing(FollowPositions(simulate_uwb=simulating, perception=map_perception)) as positions,
+        with (closing(FollowPositions(simulate_uwb=simulating, perception=map_perception,
+                                      lidar_defaults=lidar_defaults, gazebo_human=gazebo_human)) as positions,
               closing(SpinningLink(link)) as spinning):
-            with (closing(WalkToUwb(spinning, positions, side=side)) as track,
+            with (closing(WalkToUwb(spinning, positions, cfg=walk, side=side, gazebo_follow=gazebo_human)) as track,
                   closing(follow_camera(kind, positions.node, still=fall_enabled(os.environ))) as camera):
-                sim = SimTools(positions.fake.tag) if simulating else None
+                sim = SimTools(positions.fake.tag, positions.fake if gazebo_human else None) if simulating else None
                 fall, fall_stop = start_fall_check(kind, track, camera)
                 try:
                     log.info("UWB 追尾のページ: http://localhost:%d", page_port)
-                    uvicorn.run(create_follow_app(track, page_port, positions, sim, camera, transcriber, fall),
+                    uvicorn.run(create_follow_app(track, page_port, positions, sim, camera, transcriber, fall,
+                                                  settings_store=store),
                                 host=host, port=port, timeout_graceful_shutdown=2)
                 finally:
                     fall_stop.set()
