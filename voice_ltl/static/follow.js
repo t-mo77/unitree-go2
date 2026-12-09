@@ -19,6 +19,7 @@ async function loadConfig() {
     document.getElementById("sim-hint").hidden = !simulating;
     map.classList.toggle("sim-drag", simulating);
     if (config.camera) startCamera(config.sim);
+    if (config.watch) document.getElementById("watch-link").hidden = false;
     if (config.voice) {
       document.getElementById("talk").hidden = false;
       resumeListening();

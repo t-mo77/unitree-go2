@@ -50,6 +50,9 @@ body.follow {
   white-space: nowrap;
 }
 .fchip-dark { background: rgba(0, 0, 0, 0.55); border-color: transparent; color: #fff; }
+.flink { text-decoration: none; }
+.flink:hover { background: var(--surface-2); }
+.flink:focus-visible { outline: none; box-shadow: var(--focus); }
 
 .fbtn {
   height: 36px;

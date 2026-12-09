@@ -424,14 +424,14 @@ def test_simulation_endpoints():
     app = follow.create_follow_app(track, 8810, Mock(), sim=sim)
     client = TestClient(app, base_url=PAGE, headers={"origin": PAGE})
     assert client.get("/api/config").json() == {"control": "own", "sim": True, "camera": False, "voice": False,
-                                                   "fall": False}
+                                                   "fall": False, "watch": False}
     assert client.post("/api/sim/uwb", json={"x": 1, "y": 2}).json() == {"position": [1.0, 2.0]}
     sim.place.side_effect = ValueError("遠すぎます")
     assert client.post("/api/sim/uwb", json={"x": 99, "y": 0}).status_code == 400
     assert client.post("/api/sim/stand").status_code == 200
     real = TestClient(follow.create_follow_app(track, 8810, Mock()), base_url=PAGE, headers={"origin": PAGE})
     assert real.get("/api/config").json() == {"control": "own", "sim": False, "camera": False, "voice": False,
-                                              "fall": False}
+                                              "fall": False, "watch": False}
     assert real.get("/api/camera").status_code == 204
     assert real.post("/api/stand").json() == {"message": "Go2 が立ちました"}
     assert real.post("/api/sim/uwb", json={"x": 1, "y": 2}).status_code in (404, 405)
