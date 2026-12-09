@@ -78,6 +78,7 @@ def generate_launch_description() -> LaunchDescription:
             f"/model/{MODEL}/odometry@nav_msgs/msg/Odometry[gz.msgs.Odometry",
             f"/world/{WORLD}/create@ros_gz_interfaces/srv/SpawnEntity",
             f"/world/{WORLD}/remove@ros_gz_interfaces/srv/DeleteEntity",
+            f"/world/{WORLD}/set_pose@ros_gz_interfaces/srv/SetEntityPose",
         ] + (["/gazebo/front_camera/image@sensor_msgs/msg/Image[gz.msgs.Image"] if front_camera else []),
         parameters=[sim_time])
 

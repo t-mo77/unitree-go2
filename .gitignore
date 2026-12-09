@@ -10,6 +10,7 @@ __pycache__/
 
 # runtime output
 out/
+.follow-settings/
 
 # subagent-driven-development scratch
 .superpowers/

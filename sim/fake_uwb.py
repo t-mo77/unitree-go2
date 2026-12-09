@@ -5,6 +5,7 @@
   （Go2 の正面が 0、左が正 [rad]）を求め、10 Hz で /uwbstate に出す。
 - /sim/uwb（std_msgs/String、{"x": 2.0, "y": 0.5}）でリモコンを動かす。
   位置がまだ決まっていなければ、最初に届いた Go2 の位置の 2 m 前に置く。
+- Gazebo の追尾では、/sim/human/pose で受けた人の位置をリモコンの位置にする。
 - 実機の測位の揺れを真似て、距離と方向に小さな雑音を足す（UwbTag の noise_*）。
 
 follow.py はシミュレーションのとき、このノードを同じプロセスの中で動かす。単独でも動く:
@@ -15,21 +16,26 @@ import json
 import math
 import random
 import threading
+import time
+from collections import deque
 from typing import Optional, Tuple
 
 import rclpy
+from geometry_msgs.msg import PoseStamped
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from std_msgs.msg import String
 from unitree_go.msg import SportModeState, UwbState
 
+from sim.human import HUMAN_COMMAND_TOPIC, HUMAN_POSE_TOPIC, MAX_RANGE, human_command
+
 UWB_TOPIC = "/uwbstate"
 SIM_UWB_TOPIC = "/sim/uwb"
 STATE_TOPIC = "/sportmodestate"
 UWB_HZ = 10.0
 START_AHEAD = 2.0   # 最初に置く位置：Go2 の前 [m]
-MAX_RANGE = 30.0    # これより遠い位置には置かない [m]
+HUMAN_FRESH_S = 0.7
 
 Pose = Tuple[float, float, float]
 
@@ -73,20 +79,62 @@ class UwbTag:
 
 
 class FakeUwb(Node):
-    def __init__(self, tag: Optional[UwbTag] = None):
+    def __init__(self, tag: Optional[UwbTag] = None, *, gazebo_human=False):
         super().__init__("fake_uwb")
         self.tag = tag or UwbTag()
         self.pose: Optional[Pose] = None
+        self._human_pub = None
+        self._human_time = None
+        self._human_samples = deque(maxlen=5)
+        self._human_speed = None
+        self._activation_sent = -math.inf
         self._pub = self.create_publisher(UwbState, UWB_TOPIC, qos_profile_sensor_data)
         self.create_subscription(SportModeState, STATE_TOPIC, self._on_state, qos_profile_sensor_data)
-        self.create_subscription(String, SIM_UWB_TOPIC, self._on_place, 10)
+        if gazebo_human:
+            self._human_pub = self.create_publisher(String, HUMAN_COMMAND_TOPIC, 10)
+            self.create_subscription(PoseStamped, HUMAN_POSE_TOPIC, self._on_human, 10)
+        else:
+            self.create_subscription(String, SIM_UWB_TOPIC, self._on_place, 10)
         self.create_timer(1.0 / UWB_HZ, self._on_timer)
 
     def _on_state(self, msg: SportModeState) -> None:
         pose = (float(msg.position[0]), float(msg.position[1]), float(msg.imu_state.rpy[2]))
         if all(map(math.isfinite, pose)):
             self.pose = pose
-            self.tag.place_ahead(pose)
+            if self._human_pub is None:
+                self.tag.place_ahead(pose)
+
+    def _on_human(self, msg):
+        p = msg.pose.position
+        try:
+            x, y = self.tag.place(p.x, p.y)
+        except ValueError:
+            return
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        if self._human_samples and stamp < self._human_samples[-1][0]:
+            self._human_samples.clear()
+        self._human_samples.append((stamp, x, y))
+        t0, x0, y0 = self._human_samples[0]
+        self._human_speed = math.hypot(x - x0, y - y0) / (stamp - t0) if stamp > t0 else None
+        self._human_time = time.monotonic()
+
+    def _human_fresh(self, now):
+        return self._human_time is not None and now - self._human_time <= HUMAN_FRESH_S
+
+    def tag_position(self):
+        if self._human_pub is not None and not self._human_fresh(time.monotonic()):
+            return None
+        return self.tag.position
+
+    def human_speed(self):
+        return self._human_speed if self._human_fresh(time.monotonic()) else None
+
+    def move_human(self, cmd, **params):
+        command = human_command(cmd, **params)
+        if self._human_pub is None or not self._human_fresh(time.monotonic()):
+            raise RuntimeError("Gazebo の人の位置がまだ届いていません")
+        self._human_pub.publish(String(data=json.dumps(command)))
+        return command
 
     def _on_place(self, msg: String) -> None:
         try:
@@ -98,6 +146,12 @@ class FakeUwb(Node):
     def _on_timer(self) -> None:
         pose = self.pose
         if pose is None:
+            return
+        now = time.monotonic()
+        if self._human_pub is not None and not self._human_fresh(now):
+            if now - self._activation_sent >= 1.0:
+                self._human_pub.publish(String(data=json.dumps(human_command("activate"))))
+                self._activation_sent = now
             return
         measured = self.tag.measure(pose)
         if measured is None:

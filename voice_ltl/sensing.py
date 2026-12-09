@@ -35,7 +35,7 @@ class Sensing:
     def __init__(self, cfg: PerceptionConfig):
         self._front = ObstacleMonitor(cfg)
         self._back = ObstacleMonitor(
-            replace(cfg, lidar_x=0.0, lidar_z=0.0, lidar_pitch=0.0, lidar_yaw=0.0,
+            replace(cfg, lidar_x=0.0, lidar_y=0.0, lidar_z=0.0, lidar_pitch=0.0, lidar_yaw=0.0,
                     ignore_left_front_reflection=False))
 
     def update(self, points_lidar: np.ndarray, now: float) -> Reading:

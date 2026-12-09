@@ -117,7 +117,7 @@ FALL_Z = 0.15      # 立っているつもりで胴の高さがこれ未満な�
 UPRIGHT_Z = 0.25   # 胴がこの高さまで上がってから見張る [m]。窓口の 1002 は体が立ち上がりきる前に出るので
 FELL = "（Gazebo で転びました）"
 
-# ---- 速度の倍率（StateTrotting の上限） ----
+# ---- StateTrotting の速度換算（入力の絶対値 1 に対応する速度） ----
 V_X_MAX = 0.4    # ly = 1 で前へ 0.4 m/s
 V_Y_MAX = 0.3    # lx = 1 で右へ 0.3 m/s
 W_Z_MAX = 0.5    # rx = 1 で右回りに 0.5 rad/s
@@ -178,10 +178,12 @@ def _clip(v: float) -> float:
     return max(-1.0, min(1.0, v)) + 0.0   # + 0.0 で −0.0 を 0.0 にする
 
 
-def move_input(x: float, y: float, z: float) -> ControllerInput:
+def move_input(x: float, y: float, z: float, *, gazebo_follow=False) -> ControllerInput:
     """Move の速度（x 前・y 左 [m/s]、z 左回り [rad/s]）を、歩いている controller への入力にする。"""
-    return ControllerInput(TROT_CMD, lx=_clip(-y / V_Y_MAX), ly=_clip(x / V_X_MAX),
-                           rx=_clip(-z / W_Z_MAX))
+    lx, ly, rx = -y / V_Y_MAX, x / V_X_MAX, -z / W_Z_MAX
+    if not gazebo_follow:
+        lx, ly, rx = _clip(lx), _clip(ly), _clip(rx)
+    return ControllerInput(TROT_CMD, lx=lx, ly=ly, rx=rx)
 
 
 def parse_switch(text: str) -> Optional[Tuple[str, str]]:
@@ -334,12 +336,14 @@ class BridgeCore(ClassicWalkState):
         try:
             p = json.loads(parameter)
             x, y, z = (float(p.get(k, 0.0)) for k in ("x", "y", "z"))
-        except (ValueError, TypeError, AttributeError):
-            x = y = z = math.nan
-        if not all(math.isfinite(v) for v in (x, y, z)):
+            if not all(math.isfinite(v) for v in (x, y, z)):
+                raise ValueError("非有限の速度")
+            i = move_input(x, y, z, gazebo_follow=p.get("gazebo_follow") is True)
+            if not all(abs(v) <= 3.402823466e38 for v in (i.lx, i.ly, i.rx)):
+                raise ValueError("速度が controller のメッセージで表せません")
+        except (ValueError, TypeError, AttributeError, OverflowError):
             self._note(f"Move の parameter が読めません: {parameter!r}")
             return
-        i = move_input(x, y, z)
         self._set_velocity((i.lx, i.ly, i.rx), sim)
         self._move_until = now + MOVE_HOLD_S
         self._code = 1015

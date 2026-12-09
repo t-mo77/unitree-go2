@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from go2_nl_control.actions import (BALANCE_STAND, LYING, RISE_SIT, SIT, SITTING, STAND_DOWN, STAND_UP,
                                    STANDING)
 from go2_nl_control.executor import STOP
+from go2_nl_control.perception import PerceptionConfig
 from voice_ltl import follow
 
 PAGE = "http://localhost:8810"
@@ -91,6 +92,109 @@ def test_ramp_limits_speeding_up_only():
     assert follow._ramp_up(-0.1, -0.5, 0.2) == pytest.approx(-0.3)
 
 
+def test_follow_settings_update_the_controller_and_validate_ranges(walker):
+    client = TestClient(follow.create_follow_app(walker, 8810, walker.positions), base_url=PAGE, headers={"origin": PAGE})
+    path = "/api/follow-settings"
+    values = client.get(path).json()["settings"]
+    values["mode"] = "left"
+    values["walk"].update(turn_only=25, stop_distance=1.3)
+    values["side"].update(max_speed=0.35, diagonal_limit=15, heading_confirm_s=1.5)
+    assert client.put(path, json=values).json() == values
+    assert walker.cfg.turn_only == pytest.approx(math.radians(25))
+    assert walker.cfg.stop_distance == 1.3
+    assert walker.side_cfg.side == 1 and not walker.side_cfg.auto
+    assert walker.person.cfg is walker.side_cfg and walker.side_cfg.heading_confirm_s == 1.5
+    assert walker.side_cfg.diagonal_limit == pytest.approx(math.radians(15))
+
+    values["side"]["max_speed"] = -1
+    assert client.put(path, json=values).status_code == 422
+    assert walker.side_cfg.max_speed == 0.35
+    values["side"]["max_speed"] = 0.4
+    walker.owner = threading.Event()
+    assert client.put(path, json=values).status_code == 409
+    assert walker.side_cfg.max_speed == 0.35
+
+
+def test_follow_trial_uses_web_speed_settings_above_old_limits(walker):
+    client = TestClient(follow.create_follow_app(walker, 8810, walker.positions), base_url=PAGE, headers={"origin": PAGE})
+    path = "/api/follow-settings"
+    response = client.get(path).json()
+    fields = {(group, name): high for _, group, rows in response["fields"] for name, _, _, _, high in rows}
+    assert fields["walk", "max_speed"] is fields["side", "max_speed"] is None
+    assert fields["side", "max_lateral"] is fields["side", "max_turn"] is None
+    values = response["settings"]
+    values["walk"].update(max_speed=2.0, max_turn=1.5)
+    values["side"].update(max_speed=2.0, max_lateral=0.5, max_turn=1.5)
+    assert client.put(path, json=values).status_code == 200
+    walker.positions.measurement.return_value = (4.0, 0.0)
+    walker._tick(10.0)
+    assert walker.link.send.call_args.args[0].parameter == {"x": 2.0, "y": 0.0, "z": 0.0}
+    walker.gazebo_follow = True
+    walker._tick(0.1)
+    assert walker.link.send.call_args.args[0].parameter == {"x": 2.0, "y": 0.0, "z": 0.0, "gazebo_follow": True}
+
+
+def test_follow_and_lidar_settings_can_be_saved_as_startup_defaults(walker, tmp_path):
+    real = follow.follow_settings_path({"FOLLOW_SETTINGS_PROFILE": "lab"}, False, tmp_path)
+    gazebo = follow.follow_settings_path({"SIM_KIND": "gazebo", "FOLLOW_SETTINGS_PROFILE": "lab"}, True, tmp_path)
+    fake = follow.follow_settings_path({}, True, tmp_path)
+    assert (real.name, gazebo.name, fake.name) == ("real-lab.json", "gazebo-lab.json", "fake.json")
+    store = follow.FollowSettingsStore(gazebo)
+    perception = PerceptionConfig()
+    positions = follow.FollowPositions.__new__(follow.FollowPositions)
+    positions.lidar_settings = positions.lidar_defaults = follow.default_lidar_settings(perception)
+    app = follow.create_follow_app(walker, 8810, positions, settings_store=store)
+    client = TestClient(app, base_url=PAGE, headers={"origin": PAGE})
+    path = "/api/follow-settings"
+    values = client.get(path).json()["settings"]
+    values["walk"]["max_speed"] = 0.3
+    assert client.put(path, json=values).status_code == 200
+    assert not gazebo.exists()
+    assert client.put(path, params={"save_default": True}, json=values).status_code == 200
+    assert client.get(path).json()["defaults"] == values
+
+    lidar_path = "/api/lidar-settings"
+    lidar_values = client.get(lidar_path).json()["settings"]
+    lidar_values.update(enabled=True, ignore_radius_cm=25)
+    assert client.put(lidar_path, params={"save_default": True}, json=lidar_values).status_code == 200
+    assert client.get(lidar_path).json()["defaults"] == lidar_values
+    assert not real.exists() and not fake.exists()
+
+    walk, side, lidar = follow.load_follow_defaults(follow.FollowSettingsStore(gazebo), follow.SideConfig(), perception)
+    assert follow.follow_settings(walk, side) == values
+    assert lidar.model_dump() == lidar_values
+    assert follow.load_follow_defaults(follow.FollowSettingsStore(real), follow.SideConfig(), perception)[0].max_speed == 0.4
+
+    walker.owner = threading.Event()
+    values["walk"]["max_speed"] = 0.2
+    assert client.put(path, params={"save_default": True}, json=values).status_code == 409
+    assert store.read()["follow"]["walk"]["max_speed"] == 0.3
+
+
+def test_gazebo_enables_lidar_avoidance_by_default(tmp_path):
+    store = follow.FollowSettingsStore(tmp_path / "gazebo.json")
+    perception = PerceptionConfig()
+    assert follow.load_follow_defaults(store, follow.SideConfig(), perception, gazebo=True)[2].enabled
+    assert not follow.load_follow_defaults(store, follow.SideConfig(), perception)[2].enabled
+
+
+def test_direction_change_must_persist_before_heading_is_updated():
+    tracker = follow.PersonTracker(follow.SideConfig(heading_confirm_s=1.0))
+    tracker.heading = 0.0
+    tracker.time = 1.0
+    tracker.velocity = (0.0, 1.0)
+    tracker._update_heading(1.5)
+    assert tracker.heading == 0.0
+    tracker.velocity = (1.0, 0.0)  # 短い揺れは破棄する
+    tracker._update_heading(2.0)
+    tracker.velocity = (0.0, 1.0)
+    tracker._update_heading(2.2)
+    assert tracker.heading == 0.0
+    tracker.time = 3.1
+    tracker._update_heading(3.2)
+    assert tracker.heading > 0.0
+
+
 @pytest.fixture
 def walker():
     link = Mock()
@@ -99,8 +203,18 @@ def walker():
     link.error_code.return_value = follow.CLASSIC   # もう ClassicWalk の Go2
     link.pose.return_value = (0.0, 0.0, 0.0)
     positions = Mock()
+    positions.lidar_settings = None
     positions.measurement.return_value = (3.0, 0.0)
     return follow.WalkToUwb(link, positions, side=follow.side_config({"FOLLOW_SIDE": "behind"}))
+
+
+def test_beside_motion_caps_the_actual_diagonal_angle(walker):
+    walker.side_cfg = follow.SideConfig(side=1, auto=False, diagonal_limit=math.radians(15))
+    walker.person = Mock(place=(1.0, 0.0), heading=0.0, walking=True)
+    walker.person.speed_along.return_value = 0.0
+    velocity, _ = walker._steer_beside(1.0, 0.0, (0.9, 0.45, 0.0))
+    assert velocity[0] > 0 and velocity[1] > 0
+    assert math.atan2(velocity[1], velocity[0]) == pytest.approx(math.radians(15))
 
 
 def test_walker_sends_ramped_moves_and_stops_when_uwb_is_lost(walker):
@@ -166,6 +280,85 @@ def test_onboard_follow_leaves_obstacle_decisions_to_go2_and_stops_on_uwb_loss(w
     track._tick(0.1)
     assert link.send.call_args.args[0] == STOP
     assert track.stop(owner)
+
+
+def test_enabled_lidar_stops_and_resumes_follow_without_changing_onboard_authority(walker):
+    walker.link.obstacle_authority = "go2"
+    walker.positions.lidar_settings = follow.FollowLidarSettings(
+        enabled=True, min_height_cm=-25, max_height_cm=40)
+    walker.positions.obstacles.return_value = np.empty((0, 2))
+    walker._tick(0.1)
+    assert walker.link.send.call_args.args[0].api_id == follow.MOVE
+
+    angles = np.linspace(-math.pi / 2, math.pi / 2, 73)
+    walker.positions.obstacles.return_value = 0.55 * np.column_stack([np.cos(angles), np.sin(angles)])
+    walker._tick(0.1)
+    assert walker.link.send.call_args.args[0] == STOP
+    assert "通れる方向が見つからない" in walker.message
+
+    walker.positions.obstacles.return_value = None
+    walker._tick(0.1)
+    assert walker.link.send.call_args.args[0] == STOP
+    assert "受信できない" in walker.message
+
+    walker.positions.obstacles.return_value = np.array([[0.55, 0.6]])
+    walker._tick(0.1)
+    assert walker.link.send.call_args.args[0].api_id == follow.MOVE
+    assert walker.link.obstacle_authority == "go2"
+
+
+def test_enabled_lidar_slows_high_speed_before_nearby_obstacle(walker):
+    walker.positions.lidar_settings = follow.FollowLidarSettings(
+        enabled=True, min_height_cm=-25, max_height_cm=40)
+    walker.cfg = follow.WalkConfig(max_speed=2.0)
+    walker.positions.measurement.return_value = (5.0, 0.0)
+    walker.positions.obstacles.return_value = np.empty((0, 2))
+    walker._tick(10.0)
+    assert walker.velocity[0] == 2.0
+
+    walker.positions.obstacles.return_value = np.array([[2.0, 0.0]])
+    walker._tick(0.1)
+    assert 0 < walker.velocity[0] < 1.3
+    assert walker.velocity[1] == 0.0
+
+
+@pytest.mark.parametrize(("side", "box_y"), [("behind", 0.0), ("left", 0.35)])
+def test_follow_detours_around_a_box_and_reaches_the_goal(walker, side, box_y):
+    from tests.test_avoid import square
+
+    walker = follow.WalkToUwb(walker.link, walker.positions, side=follow.side_config({"FOLLOW_SIDE": side}))
+    walker.positions.lidar_settings = follow.FollowLidarSettings(
+        enabled=True, min_height_cm=-25, max_height_cm=40)
+    box_center = np.array([1.5, box_y])
+    box = square(*box_center)
+    remote = np.array([4.0, 0.0])
+    position = np.zeros(2)
+    yaw = 0.0
+    detoured = False
+    for _ in range(400):
+        c, s = math.cos(yaw), math.sin(yaw)
+        to_body = np.array([[c, -s], [s, c]])
+        offset = (remote - position) @ to_body
+        distance = np.linalg.norm(offset)
+        bearing = math.atan2(offset[1], offset[0])
+        walker.link.pose.return_value = (*position, yaw)
+        walker.positions.measurement.return_value = (distance, bearing)
+        walker.positions.obstacles.return_value = (box - position) @ to_body
+        walker._tick(0.1)
+        x, y, turn = walker.velocity
+        detoured |= abs(y) > 0.01 and "回り込んでいます" in walker.message
+        assert x >= 0
+        position += 0.1 * (np.array([x, y]) @ to_body.T)
+        yaw += 0.1 * turn
+        gap_from_box = np.maximum(0.0, np.abs(position - box_center) - 0.225)
+        assert np.linalg.norm(gap_from_box) > 0.30
+
+    assert detoured
+    assert walker.avoid_side == 0
+    if side == "behind":
+        assert np.linalg.norm(remote - position) <= walker.cfg.stop_distance + 0.02
+    else:
+        assert walker.waiting and np.linalg.norm(walker.goal - position) < walker.side_cfg.hold
 
 
 def test_real_follow_refuses_to_start_when_onboard_avoidance_is_unavailable(monkeypatch):
@@ -418,6 +611,7 @@ def test_positions_measurement_drops_stale_and_errors(monkeypatch):
 
 def test_simulation_endpoints():
     sim = Mock()
+    sim.human = None
     sim.place.return_value = (1.0, 2.0)
     track = Mock()
     track.stand.return_value = "Go2 が立ちました"
@@ -433,6 +627,45 @@ def test_simulation_endpoints():
     assert real.get("/api/camera").status_code == 204
     assert real.post("/api/stand").json() == {"message": "Go2 が立ちました"}
     assert real.post("/api/sim/uwb", json={"x": 1, "y": 2}).status_code in (404, 405)
+
+
+def test_gazebo_human_controls_accept_walk_circle_place_and_stop():
+    from sim.human import human_command
+
+    human = Mock()
+    human.move_human.side_effect = human_command
+    sim = follow.SimTools(Mock(), human)
+    app = follow.create_follow_app(Mock(), 8810, Mock(), sim=sim)
+    client = TestClient(app, base_url=PAGE, headers={"origin": PAGE})
+    assert client.get("/api/config").json()["sim_human"] is True
+    path = "/api/sim/human"
+    assert client.post(path, json={"cmd": "walk", "x": 1, "y": 2, "speed": 0.6}).json() == {
+        "cmd": "walk", "x": 1.0, "y": 2.0, "speed": 0.6}
+    assert client.post(path, json={"cmd": "walk", "x": 1, "y": 2, "speed": 4}).json()["speed"] == 4.0
+    assert client.post(path, json={"cmd": "walk", "x": 1, "y": 2, "speed": -1}).status_code == 400
+    assert client.post(path, json={"cmd": "circle", "x": 1, "y": 2}).json() == {
+        "cmd": "circle", "x": 1.0, "y": 2.0, "speed": 1.3}
+    assert client.post(path, json={"cmd": "circle", "x": 20, "y": 0}).status_code == 200
+    assert client.post(path, json={"cmd": "circle", "x": 21, "y": 0}).status_code == 400
+    assert client.post(path, json={"cmd": "stop"}).json() == {"cmd": "stop"}
+    assert client.post("/api/sim/uwb", json={"x": 2, "y": 3}).json() == {"position": [2.0, 3.0]}
+
+
+def test_gazebo_human_walks_to_circle_and_keeps_lapping_at_configured_speed():
+    from sim.human import CIRCLE_RADIUS, circle_step
+
+    center = (3.0, 1.0)
+    speed = 1.3
+    pose = circle_step((3.0, 1.0, 0.0), center, speed, 1.0)
+    assert pose == pytest.approx((4.3, 1.0, 0.0))
+    pose = circle_step(pose, center, speed, CIRCLE_RADIUS / speed)
+    assert pose[:2] == pytest.approx((13.0, 1.0))
+    quarter_lap = math.pi * CIRCLE_RADIUS / (2 * speed)
+    pose = circle_step(pose, center, speed, quarter_lap)
+    assert pose == pytest.approx((3.0, 11.0, math.pi))
+    for _ in range(8):
+        pose = circle_step(pose, center, speed, quarter_lap)
+    assert pose == pytest.approx((3.0, 11.0, math.pi))
 
 
 def test_spinning_link_keeps_receiving_and_reports_background_errors():
@@ -463,19 +696,51 @@ def test_lidar_snapshot_in_robot_coordinates_with_nearest_and_front_free(monkeyp
     positions = follow.FollowPositions.__new__(follow.FollowPositions)
     positions.pose = None   # 点群はオドメトリが途切れていても表示できる
     positions.uwb = None
-    positions.perception = object()
+    positions.perception = PerceptionConfig()
+    settings = follow.FollowLidarSettings(min_height_cm=-25, max_height_cm=40)
+    positions.lidar_settings = settings
     points = square(2.0, 0.0)
-    positions.cloud = (clock.now, points)
+    tall = np.column_stack([points, np.full(len(points), 0.8)])   # 判定より上の点も表示には出る
+    positions.cloud = (clock.now, points, tall, settings)
     obstacles = positions.snapshot()["obstacles"]
     assert obstacles["front_free"] == pytest.approx(2.0 - 0.225 - 0.35)
     assert obstacles["nearest"] == pytest.approx(1.775, abs=0.01)
     assert obstacles["nearest_bearing"] == pytest.approx(0, abs=0.03)
-    np.testing.assert_allclose(obstacles["points"], points, atol=0.0051)
-    positions.cloud = (clock.now, np.empty((0, 2)))
+    np.testing.assert_allclose(obstacles["points"], tall, atol=0.0051)
+    assert obstacles["band"] == [PerceptionConfig().z_min, PerceptionConfig().z_max]
+    positions.cloud = (clock.now, np.empty((0, 2)), np.empty((0, 3)), settings)
     assert positions.snapshot()["obstacles"] == {
-        "points": [], "nearest": None, "nearest_bearing": None, "front_free": None}
+        "points": [], "band": [PerceptionConfig().z_min, PerceptionConfig().z_max],
+        "nearest": None, "nearest_bearing": None, "front_free": None}
     clock.now += 1
     assert positions.snapshot()["obstacles"] is None
+
+
+def test_lidar_web_settings_apply_to_the_next_cloud(walker, monkeypatch):
+    positions = follow.FollowPositions.__new__(follow.FollowPositions)
+    positions.perception = PerceptionConfig(lidar_x=0, lidar_z=0)
+    defaults = follow.FollowLidarSettings(min_height_cm=-25, max_height_cm=40)
+    positions.lidar_defaults = positions.lidar_settings = defaults
+    xyz = np.array([[0.45, 0.25, 0.10], [0.7, 0, -0.20], [0.8, 0, 0.45], [0.9, 0, 0.10]])
+    monkeypatch.setattr(follow.point_cloud2, "read_points", lambda *a, **kw: dict(zip("xyz", xyz.T)))
+    positions.on_cloud(None)
+    assert len(positions.obstacles()) == 3
+
+    app = follow.create_follow_app(walker, 8810, positions)
+    client = TestClient(app, base_url=PAGE, headers={"origin": PAGE})
+    path = "/api/lidar-settings"
+    settings = client.get(path).json()["settings"]
+    settings.update(enabled=True, x_cm=10, y_cm=5, min_height_cm=0, max_height_cm=30, ignore_radius_cm=65)
+    assert client.put(path, json={**settings, "min_height_cm": 31}).status_code == 422
+    walker.owner = threading.Event()
+    assert client.put(path, json=settings).status_code == 409
+    walker.owner = None
+    assert client.put(path, json=settings).json() == settings
+    assert positions.obstacles() is None  # Never use a cloud processed with the old settings.
+    positions.on_cloud(None)
+    np.testing.assert_allclose(positions.obstacles(), [[1.0, 0.05]])
+    np.testing.assert_allclose(positions.obstacle_snapshot()["points"], [[0.9, 0.05, 0.45], [1.0, 0.05, 0.10]])
+    assert client.get(path).json()["defaults"] == defaults.model_dump()
 
 
 def test_walker_reports_its_heading_for_the_map(walker):
@@ -594,6 +859,28 @@ def test_lie_down_from_sitting_skips_classic_walk(walker, monkeypatch):
     walker.link.posture.side_effect = [SITTING, LYING]
     assert walker.lie_down() == "Go2 が伏せました"
     assert [a.args[0].api_id for a in walker.link.send.call_args_list] == [RISE_SIT, STAND_DOWN]
+
+
+def test_sit_button_stands_from_lying_and_checks_before_sitting(walker, monkeypatch):
+    monkeypatch.setitem(follow.ACTIONS, "stand", SimpleNamespace(sequence=((STAND_UP, 0),) + follow.TO_CLASSIC))
+    monkeypatch.setitem(follow.ACTIONS, "sit", SimpleNamespace(sequence=((SIT, 0),)))
+    walker.link.posture.side_effect = [LYING, STANDING, SITTING]
+    client = TestClient(follow.create_follow_app(walker, 8810, walker.positions), base_url=PAGE, headers={"origin": PAGE})
+    assert client.post("/api/sit").json() == {"message": "Go2 が座りました"}
+    assert [a.args[0].api_id for a in walker.link.send.call_args_list] == [STAND_UP, SIT]
+
+    walker.link.send.reset_mock()
+    walker.link.posture.side_effect = [LYING, LYING]
+    assert client.post("/api/sit").status_code == 409
+    assert [a.args[0].api_id for a in walker.link.send.call_args_list] == [STAND_UP]
+
+
+def test_posture_buttons_refuse_to_move_during_tracking(walker):
+    client = TestClient(follow.create_follow_app(walker, 8810, walker.positions), base_url=PAGE, headers={"origin": PAGE})
+    walker.owner = threading.Event()
+    for action in ("stand", "lie-down", "sit"):
+        assert client.post(f"/api/{action}").status_code == 409
+    walker.link.send.assert_not_called()
 
 
 def test_rest_endpoint_stops_then_lies_down():
