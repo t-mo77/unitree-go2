@@ -4,10 +4,13 @@
 |---|---|
 | `are_you_ok.wav` | 大丈夫ですか？ 聞こえたら、返事をしてください。 |
 | `notified.wav` | ご家族に連絡しました。 |
+| `are_you_ok_page.wav` | 大丈夫ですか？ 聞こえたら、返事をしてください。（追尾画面の機器用） |
 
 16 kHz・モノラル・16 bit（Go2 のスピーカーのメガホン方式に合わせた形）。
 
 **出典**：Open JTalk で合成。声は HTS Voice「NIT ATR503 M001」（Copyright (c) Nagoya Institute of Technology, Department of Computer Science）を使用。ライセンスは CC BY 3.0（https://creativecommons.org/licenses/by/3.0/）。
+
+`are_you_ok_page.wav` は OpenRouter 経由で Kokoro 82M の日本語音声 `jf_alpha` を使い、同じ文を合成して WAV に変換したものです。
 
 作り直すとき（コンテナで。イメージは変わらない）：
 

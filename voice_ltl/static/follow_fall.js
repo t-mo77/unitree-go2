@@ -1,4 +1,4 @@
-// 追従のページの「倒れの確かめ」の欄：/ws/fall を描き、Go2 の声をこの機器でも読み上げ、
+// 追従のページの「倒れの確かめ」の欄：/ws/fall を描き、この機器で声を再生し、
 // 返事の文・確認した・偽のカメラの絵を送る。文はすべて textContent で入れる。
 "use strict";
 (() => {
@@ -33,6 +33,8 @@
   let shownShot = null;
   let shownAlerts = "";
   let shownNames = "";
+  const player = new Audio();
+  let livePlayback = false;
 
   function el(tag, cls, text) {
     const e = document.createElement(tag);
@@ -89,17 +91,41 @@
     $.cameraRow.append(el("span", "", "偽のカメラの絵："), $.camera);
     $.cameraRow.hidden = true;
     $.note = el("p", "ffall-note", "返事は、右上のマイクがオンのときだけ聞き取ります。");
+    const testSound = el("button", "", "この機器で声かけを試す");
+    testSound.type = "button";
+    testSound.addEventListener("click", () => playSound("are_you_ok"));
+    $.soundNote = el("p", "ffall-note");
+    $.soundNote.setAttribute("role", "status");
     const replyRow = el("div", "ffall-row");
     replyRow.append($.reply, send);
     const title = el("h2", "ffall-title", "倒れの確かめ");
     title.id = "fall-title";
     card.append(title, $.state, $.msg, $.meta, $.shot, $.heard, replyRow,
-                el("div", "ffall-meta", "連絡（モック）"), $.alerts, $.ack, $.cameraRow, $.note);
+                el("div", "ffall-meta", "連絡（モック）"), $.alerts, $.ack, $.cameraRow, $.note,
+                testSound, $.soundNote);
+  }
+
+  async function playSound(name, live = false) {
+    livePlayback = live;
+    $.soundNote.textContent = "";
+    player.src = `/api/fall/sound/${encodeURIComponent(name)}`;
+    try {
+      await player.play();
+    } catch (error) {
+      if (error.name === "AbortError") return;
+      $.soundNote.textContent = error.name === "NotAllowedError"
+        ? "音声を再生するには「この機器で声かけを試す」を押してください。"
+        : "声かけの音声を再生できませんでした。";
+    }
   }
 
   function speak(items, state) {
     if (state === "off") {            // 止めたら黙る（言いかけもやめる）
-      if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+      if (livePlayback) {
+        livePlayback = false;
+        player.pause();
+      }
+      if (items.length) lastInstance = items[items.length - 1].instance;
       spokenUpTo = items.reduce((m, it) => Math.max(m, it.id), spokenUpTo || 0);
       return;
     }
@@ -114,10 +140,7 @@
     for (const it of items) {
       if (it.id <= spokenUpTo) continue;
       spokenUpTo = it.id;
-      if (!("speechSynthesis" in window)) continue;
-      const u = new SpeechSynthesisUtterance(it.text);
-      u.lang = "ja-JP";
-      window.speechSynthesis.speak(u);
+      playSound(it.name, true);
     }
   }
 

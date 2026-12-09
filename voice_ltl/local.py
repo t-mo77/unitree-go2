@@ -20,6 +20,14 @@ def environment(mode, original=None):
     for key, value in dotenv_values(ROOT / "env.txt").items():
         if value is not None:
             env[key] = value
+    if mode in ("follow", "say-check") and env.get("FALL_GO2_TRANSPORT", "").strip() == "webrtc":
+        runtime = ROOT / ".venv" / "go2-webrtc"
+        for variable, directory in (("PYTHONPATH", runtime / "python"), ("LD_LIBRARY_PATH", runtime / "lib")):
+            if directory.is_dir():
+                env[variable] = os.pathsep.join(filter(None, (str(directory), env.get(variable))))
+        ip = (env.get("FALL_GO2_IP") or "").strip() or "192.168.123.161"
+        bypass = ",".join(dict.fromkeys(filter(None, (env.get("NO_PROXY"), env.get("no_proxy"), ip))))
+        env["NO_PROXY"] = env["no_proxy"] = bypass
     if mode == "watch-photo":
         fallback = dotenv_values(ROOT / ".env")
         for key in ("OPENROUTER_API_KEY", "VISION_MODEL"):
