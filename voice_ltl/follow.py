@@ -40,9 +40,7 @@ from voice_ltl.follow_fall import (add_fall_routes, check_fall_settings, fall_en
 from voice_ltl.still_images import StillCamera, load_still_images, placeholder_images
 from voice_ltl.perception_config import perception_config
 from voice_ltl.ros_link import LIDAR_TOPIC, STATE_TIMEOUT, STATE_TOPIC, RosLink
-from voice_ltl.server import (MAX_AUDIO_BYTES, STATIC, LocalOnly, listen_address, sim_mode, ui_port,
-                              wait_ready_seconds)
-from voice_ltl.session import STAND_LOCK
+from voice_ltl.web import STATIC, LocalOnly, listen_address, sim_mode, ui_port, wait_ready_seconds
 
 UWB_STATE_TOPIC = "/uwbstate"
 UWB_STATE_TIMEOUT = 1.0
@@ -61,6 +59,10 @@ CONTROL_PERIOD = 0.1  # 自前の制御が Move を送る間隔 [s]（Move は 1
 CLASSIC_CHECK_S = 0.5   # 追尾の間、Go2 が ClassicWalk（error_code 2010）かを見る間隔 [s]
 CLASSIC_RESEND_S = 5.0  # ClassicWalk の送り直しは、この秒数に 1 回まで
 CLASSIC_NOT_ENTERED = "ClassicWalk に入りませんでした（Go2 のソフトが V1.1.6 より前かもしれません）"
+# Standing Lock の error_code：StandUp は終わり、BalanceStand はまだ（姿勢は UNKNOWN）。
+# api_id の BALANCE_STAND（これも 1002）とは別のもの
+STAND_LOCK = 1002
+MAX_AUDIO_BYTES = 10 * 1024 * 1024  # /api/voice が受ける録音の上限 [byte]。超えたら 413
 log = logging.getLogger(__name__)
 
 
