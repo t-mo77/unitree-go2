@@ -10,13 +10,13 @@
   画面の snapshot を待たせない。
 """
 import logging
-import math
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping
 
+from voice_ltl.env_numbers import env_number, positive_seconds, ratio
 from voice_ltl.notify import Alert, MockNotifier, Notifier
 from voice_ltl.session import BUSY
 from voice_ltl.still_images import StillCamera, load_still_images, placeholder_images
@@ -52,30 +52,14 @@ class WatchConfig:
     turn_timeout_s: float = 60.0
 
 
-def _env_number(env: Mapping[str, str], name: str, default: float, ok: Callable[[float], bool],
-                rule: str) -> float:
-    raw = (env.get(name) or "").strip()
-    if not raw:
-        return default
-    try:
-        value = float(raw)
-    except ValueError:
-        value = math.nan
-    if not ok(value):
-        raise ValueError(f"{name} は{rule}にしてください（今: {raw!r}）")
-    return value
-
-
 def watch_config(env: Mapping[str, str]) -> WatchConfig:
     """env.txt の WATCH_INTERVAL_S・WATCH_CONFIRM_S・WATCH_SUSPECT・WATCH_MIN_CONFIDENCE。空は既定。"""
     d = WatchConfig()
-    seconds = lambda v: 0.0 < v < math.inf    # noqa: E731（nan も外れる）
-    ratio = lambda v: 0.0 <= v <= 1.0         # noqa: E731
     return WatchConfig(
-        interval_s=_env_number(env, "WATCH_INTERVAL_S", d.interval_s, seconds, " 0 より大きい秒数"),
-        confirm_s=_env_number(env, "WATCH_CONFIRM_S", d.confirm_s, seconds, " 0 より大きい秒数"),
-        suspect=_env_number(env, "WATCH_SUSPECT", d.suspect, ratio, " 0〜1 の数"),
-        min_confidence=_env_number(env, "WATCH_MIN_CONFIDENCE", d.min_confidence, ratio, " 0〜1 の数"),
+        interval_s=env_number(env, "WATCH_INTERVAL_S", d.interval_s, positive_seconds, " 0 より大きい秒数"),
+        confirm_s=env_number(env, "WATCH_CONFIRM_S", d.confirm_s, positive_seconds, " 0 より大きい秒数"),
+        suspect=env_number(env, "WATCH_SUSPECT", d.suspect, ratio, " 0〜1 の数"),
+        min_confidence=env_number(env, "WATCH_MIN_CONFIDENCE", d.min_confidence, ratio, " 0〜1 の数"),
     )
 
 
