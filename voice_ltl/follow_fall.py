@@ -346,6 +346,10 @@ class FallCheck:
         elif verdict.fallen_likelihood >= self._ask_bar(now):
             self._shot = shot
             self._start_asking(now)
+        elif verdict.fallen_likelihood >= self.config.suspect:   # 少し前に済んだので、聞き直しを控えた
+            self._shot = shot
+            self._to_watching(now, f"少し前に「大丈夫」と分かったので、声はかけません（見込み "
+                                   f"{verdict.fallen_likelihood:.2f}）", checked=True)
         else:
             self._shot = shot
             self._to_watching(now, f"倒れている様子はありません（見込み {verdict.fallen_likelihood:.2f}）",

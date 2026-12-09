@@ -470,3 +470,13 @@ def test_page_speaker_items_carry_the_instance():
     a.say("are_you_ok")
     b.say("are_you_ok")
     assert a.recent()[0]["instance"] != b.recent()[0]["instance"]
+
+
+def test_message_says_why_no_question_after_an_ok():
+    rig = Rig(script=[0.9, 0.9], replies=[ReplyVerdict("ok", "大丈夫と言っている", "ai")])
+    rig.stop_here()
+    rig.run(3.2)
+    rig.check.hear("大丈夫です")
+    rig.run(21)                                            # 聞き直しを控えている間の撮り直し（見込み 0.9）
+    message = rig.snap()["message"]
+    assert "倒れている様子はありません" not in message and "大丈夫" in message
