@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import Callable, Mapping
 
 from voice_ltl.env_numbers import env_number, positive_seconds, ratio
+from voice_ltl.go2_speaker import SOUNDS_DIR
 from voice_ltl.notify import Alert, MockNotifier, Notifier
 from voice_ltl.reply_judge import ReplyVerdict, judge_reply, make_reply_judge, normalize, urgent_help
 from voice_ltl.still_images import StillCamera
@@ -30,6 +31,7 @@ log = logging.getLogger(__name__)
 
 TEXTS = {"are_you_ok": "大丈夫ですか？ 聞こえたら、返事をしてください。",
          "notified": "ご家族に連絡しました。"}
+PAGE_SOUNDS = {"are_you_ok": "are_you_ok_page.wav", "notified": "notified.wav"}
 
 MSG_NO_FRAME = "カメラから写真が来ません"
 MSG_WALKED = "歩き出したので、確かめをやめました"
@@ -92,8 +94,15 @@ def fall_voices(env: Mapping[str, str], kind: str) -> list[str]:
     return voices
 
 
+def go2_speaker_transport(env):
+    transport = (env.get("FALL_GO2_TRANSPORT") or "").strip() or "dds"
+    if transport not in ("dds", "webrtc"):
+        raise ValueError("FALL_GO2_TRANSPORT は dds か webrtc にしてください。")
+    return transport
+
+
 class PageSpeaker:
-    """ページの機器から読み上げてもらう声。新しい文に連番を付けて覚え、ページが speechSynthesis で読む。"""
+    """ページで再生する音声を連番付きで配信する。"""
 
     SECONDS_PER_CHAR = 0.18    # 読み上げの速さのおおよそ
 
@@ -105,7 +114,7 @@ class PageSpeaker:
 
     def say(self, name: str) -> None:
         with self._lock:
-            self._items.append({"id": self._next, "text": TEXTS[name], "instance": self.instance})
+            self._items.append({"id": self._next, "text": TEXTS[name], "name": name, "instance": self.instance})
             self._next += 1
 
     def estimate(self, name: str) -> float:
@@ -464,12 +473,16 @@ def check_fall_settings(env: Mapping[str, str], kind: str) -> None:
     if not fall_enabled(env):
         return
     fall_config(env)
-    fall_voices(env, kind)
+    if "go2" in fall_voices(env, kind):
+        go2_speaker_transport(env)
     make_vision(env, lambda: "")
     make_reply_judge(env)
 
 
-def _default_go2_speaker():
+def _default_go2_speaker(env):
+    if go2_speaker_transport(env) == "webrtc":
+        from voice_ltl.go2_webrtc_speaker import Go2WebRTCSpeaker
+        return Go2WebRTCSpeaker(env)
     from voice_ltl.go2_speaker import Go2Speaker, load_sounds
     return Go2Speaker(load_sounds())
 
@@ -487,7 +500,9 @@ def make_fall_check(env: Mapping[str, str], kind: str, track, camera,
     speakers, note = [], ""
     if "go2" in voices:
         try:
-            speakers.append((go2_speaker_factory or _default_go2_speaker)())
+            speakers.append(go2_speaker_factory() if go2_speaker_factory else _default_go2_speaker(env))
+        except ValueError as exc:
+            note = f"{MSG_NO_GO2_SPEAKER} {exc}"
         except Exception:
             log.exception("Go2 のスピーカーを用意できません")
             note = MSG_NO_GO2_SPEAKER
@@ -518,6 +533,7 @@ def add_fall_routes(app, check: FallCheck) -> None:
     import asyncio
 
     from fastapi import HTTPException, Response, WebSocket, WebSocketDisconnect
+    from fastapi.responses import FileResponse
     from pydantic import BaseModel
     from starlette.concurrency import run_in_threadpool
 
@@ -557,6 +573,13 @@ def add_fall_routes(app, check: FallCheck) -> None:
             raise HTTPException(404, "この写真はもうありません")
         kind, data = found
         return Response(data, media_type=kind, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/fall/sound/{name}")
+    def fall_sound(name: str):
+        filename = PAGE_SOUNDS.get(name)
+        if filename is None:
+            raise HTTPException(404, "その声はありません")
+        return FileResponse(SOUNDS_DIR / filename, media_type="audio/wav")
 
     @app.websocket("/ws/fall")
     async def fall_ws(socket: WebSocket):

@@ -1,8 +1,10 @@
 """物（箱・椅子）の共通部品：物の行、凍結した Scene、命題名、文言、/go2/objects の JSON。
 
 座標はすべて odom（x 前、y 左、REP-103）。標準ライブラリだけを使う
-（Jazzy の Gazebo ブリッジもこのモジュールを読み込むが、そこには pitct も flloat もない）。
+（Jazzy の Gazebo ブリッジもこのモジュールを読み込む）。
 受け取った行の検査（R21）は parse_rows / parse の一か所だけで行う。
+命題名・Scene・文言などの言葉の部品は、声のページ（ブランチ backup/main-with-voice-page）のために
+作ったもの。今は偽の Go2・Gazebo の橋渡し・ros_link が、行・JSON・配置（DEFAULT_LAYOUT）・カメラの値を使う。
 """
 
 from __future__ import annotations
@@ -23,7 +25,7 @@ LABEL_JA = {"box": "箱", "chair": "椅子"}
 LABEL_WORDS = {"box": ("箱", "ボックス", "段ボール"), "chair": ("椅子", "いす", "イス", "チェア")}
 ID_RE = re.compile(r"(box|chair)_[1-9][0-9]?")                                  # always fullmatch
 PROP_RE = re.compile(r"(near|around_cw|around)_((?:box|chair)_[1-9][0-9]?)")    # always fullmatch
-KEYWORDS = ("F", "G", "X", "U", "last")                                          # == grammar.KEYWORDS
+KEYWORDS = ("F", "G", "X", "U", "last")                         # LTLf の演算子（声のページの grammar.KEYWORDS）
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 DEFAULT_SIZE = (0.5, 0.5)
@@ -194,12 +196,12 @@ def format_message(objs: Iterable[Obj], stamp: float) -> dict:
 
 
 def snapshot_rows(objs: Iterable[Obj], pose: Pose | None) -> list[dict]:
-    """Session.snapshot() の "objects"：to_row() のすべての鍵に name と where を足す。"""
+    """声のページの Session.snapshot() の "objects"：to_row() のすべての鍵に name と where を足す。"""
     return [{**o.to_row(), "name": o.name, "where": where(o, pose)} for o in objs]
 
 
 def wrap_rad(a: float) -> float:
-    """(−π, π] に折り返す。grid と sim_core もこれを使う。"""
+    """(−π, π] に折り返す。sim_core もこれを使う。"""
     a %= 2 * math.pi
     return a - 2 * math.pi if a > math.pi else a
 
@@ -254,7 +256,7 @@ def word_start(word: str) -> str:
     """word の前に置く正規表現：word がそこで語として始まるときだけ当たる（長さ 0）。
     カタカナで始まる語はカタカナの後ろでは始まらない。ひらがなで始まる語は、ひらがなでない字の後ろか
     助詞の後ろで始まる（このいす は可、かわいすぎる は不可）。漢字で始まる語はどこでも始まる。
-    物の名前（label_in）と、ひらがなの「持つ・押す…」（translator の OBJECT_ACTION_KANA）が使う。"""
+    物の名前（label_in）と、ひらがなの「持つ・押す…」（声のページの translator の OBJECT_ACTION_KANA）が使う。"""
     return {"kata": f"(?<![{_KATAKANA}])",
             "hira": f"(?:(?<![{_HIRAGANA}])|(?<=[{_PARTICLES_BEFORE}]))"}.get(_script(word[0]), "")
 

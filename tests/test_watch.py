@@ -4,34 +4,34 @@ import time
 
 import pytest
 
-from sim.sim_core import SimGo2
-from voice_ltl.llm import FakeLLM
 from voice_ltl.notify import MockNotifier
-from voice_ltl.session import BUSY, DirectSimLink, Session
 from voice_ltl.still_images import StillCamera, placeholder_images
-from voice_ltl.vision import FakeVision, Verdict, VisionError
-from voice_ltl.watch import (MSG_NO_FRAME, MSG_TURN_FAILED, MSG_TURN_TIMEOUT, MSG_VOICE_FIRST,
-                             TURN_FORMULA, TURN_LABEL, Watch, WatchConfig, watch_config, watch_loop)
+from voice_ltl.vision import Verdict, VisionError
+from voice_ltl.watch import (BUSY, MSG_NO_FRAME, MSG_PERSON_FIRST, MSG_TURN_FAILED, MSG_TURN_TIMEOUT,
+                             TURN_DEGREES, Watch, WatchConfig, watch_config, watch_loop)
 
 TURN_S = 2.0   # FakeDriver の旋回にかかる秒数
 
 
 class FakeDriver:
-    """Session の代わり：status() を外から決められ、submit_formula を記録する。"""
+    """追尾のページの WatchMotion の代わり：status() を外から決められ、turn_left を記録する。"""
 
     def __init__(self, clock):
         self.clock = clock
         self._status = "idle"
         self.gen = 0
         self.stops = 0
-        self.formulas = []
+        self.turns = []
+        self.refuse = None    # RuntimeError の文：Go2 の様子で回れない
         self.started = None
 
     def status(self):
         return self._status
 
     def set_status(self, status):
+        """外から決めた空き具合（追尾中など）。旋回ではないので、Rig.run は終わらせない。"""
         self._status = status
+        self.started = None
 
     def generation(self):
         return self.gen
@@ -40,17 +40,19 @@ class FakeDriver:
         return self.stops
 
     def stop(self):
-        """Session.stop と同じく、generation も進めて空きにする。"""
+        """止める操作：止めの回数と generation を進めて空きにする。"""
         self.stops += 1
         self.gen += 1
         self._status = "idle"
 
-    def submit_formula(self, formula, label, expect_gen=None):
-        if self._status in BUSY or (expect_gen is not None and expect_gen != self.gen):
+    def turn_left(self, degrees, expect_gen):
+        if self._status in BUSY or expect_gen != self.gen:
             return None
+        if self.refuse:
+            raise RuntimeError(self.refuse)
         self.gen += 1
-        self.formulas.append((formula, label))
-        self._status = "executing"
+        self.turns.append(degrees)
+        self._status = "busy"
         self.started = self.clock()
         return self.gen
 
@@ -98,7 +100,8 @@ class Rig:
         while self.t < end - 1e-9:
             self.t = round(self.t + dt, 6)
             d = self.driver
-            if finish_turns and d.status() == "executing" and self.t - d.started >= TURN_S - 1e-9:
+            if (finish_turns and d.status() == "busy" and d.started is not None
+                    and self.t - d.started >= TURN_S - 1e-9):
                 d.set_status("done")
             self.watch.step(self.t)
 
@@ -113,7 +116,7 @@ def test_starts_off():
     rig = Rig()
     assert rig.state() == "off"
     rig.run(5)
-    assert rig.judge.calls == [] and rig.driver.formulas == []
+    assert rig.judge.calls == [] and rig.driver.turns == []
 
 
 def test_four_shots_three_turns_then_wait():
@@ -121,7 +124,7 @@ def test_four_shots_three_turns_then_wait():
     assert rig.watch.start(0.0) is None
     rig.run(20)
     assert len(rig.judge.calls) == 4
-    assert rig.driver.formulas == [(TURN_FORMULA, TURN_LABEL)] * 3
+    assert rig.driver.turns == [TURN_DEGREES] * 3
     snap = rig.snap()
     assert snap["state"] == "waiting"
     assert [s["label"] for s in snap["shots"]] == ["1/4", "2/4", "3/4", "4/4"]
@@ -136,7 +139,7 @@ def test_suspect_then_confirm_sends_one_alert():
     rig.watch.start(0.0)
     rig.run(10)
     assert rig.state() == "confirming"
-    assert len(rig.driver.formulas) == 2          # 3 枚目のあとは回らない
+    assert len(rig.driver.turns) == 2          # 3 枚目のあとは回らない
     assert len(rig.judge.calls) == 3
     rig.run(25)
     assert rig.state() == "confirming" and len(rig.judge.calls) == 3
@@ -174,20 +177,30 @@ def test_confirm_threshold(likelihood, alerted):
     assert len(rig.notifier.sent) == (1 if alerted else 0)
 
 
-def test_does_not_turn_while_transcribing():
+def test_does_not_turn_while_the_go2_is_busy():
     rig = Rig([0.0] * 4)
     rig.watch.start(0.0)
     rig.run(0.1)                                  # 1 枚目を撮って判断した
-    assert len(rig.judge.calls) == 1 and rig.driver.formulas == []
-    rig.driver.set_status("transcribing")
+    assert len(rig.judge.calls) == 1 and rig.driver.turns == []
+    rig.driver.set_status("busy")                 # 追尾が始まった
     rig.run(0.1)
-    assert rig.driver.formulas == []
-    assert rig.state() == "waiting" and rig.snap()["message"] == MSG_VOICE_FIRST
+    assert rig.driver.turns == []
+    assert rig.state() == "waiting" and rig.snap()["message"] == MSG_PERSON_FIRST
+
+
+def test_a_go2_that_cannot_turn_is_a_failure_with_the_reason():
+    rig = Rig([0.0] * 4)
+    rig.driver.refuse = "Go2 の状態が届いていません"
+    rig.watch.start(0.0)
+    rig.run(0.2)
+    assert rig.driver.turns == []
+    assert rig.state() == "waiting"
+    assert rig.snap()["message"] == f"{MSG_TURN_FAILED}（Go2 の状態が届いていません）"
 
 
 def test_waits_for_idle_before_scanning():
     rig = Rig([0.0] * 4)
-    rig.driver.set_status("executing")
+    rig.driver.set_status("busy")
     rig.watch.start(0.0)
     rig.run(5, finish_turns=False)
     assert rig.judge.calls == [] and rig.state() == "waiting"
@@ -210,10 +223,10 @@ def test_other_instruction_aborts_scan():
     rig = Rig([0.0] * 4)
     rig.watch.start(0.0)
     rig.run(0.3, finish_turns=False)
-    assert len(rig.driver.formulas) == 1
-    rig.driver.gen += 1                           # 声の指示が後から入った
+    assert len(rig.driver.turns) == 1
+    rig.driver.gen += 1                           # 人の操作（「来て」など）が後から入った
     rig.run(0.1, finish_turns=False)
-    assert rig.state() == "waiting" and rig.snap()["message"] == MSG_VOICE_FIRST
+    assert rig.state() == "waiting" and rig.snap()["message"] == MSG_PERSON_FIRST
 
 
 def test_turn_error_is_a_failure():
@@ -240,7 +253,7 @@ def test_stale_frame_is_never_judged(frozen):
     rig = Rig([0.0] * 4)
     rig.watch.start(0.0)
     rig.run(0.2)                                  # 1 枚目を判断し、0.2 秒に旋回を頼む
-    assert len(rig.judge.calls) == 1 and len(rig.driver.formulas) == 1
+    assert len(rig.judge.calls) == 1 and len(rig.driver.turns) == 1
     rig.camera.frozen = frozen
     rig.run(2.0)                                  # 2.2 秒に旋回が終わる → 2.7 秒より新しい写真だけ使う
     rig.run(3.4)                                  # 5.6 秒：まだ待つ
@@ -257,7 +270,7 @@ def test_vision_error_is_shown_not_silent():
     snap = rig.snap()
     assert snap["state"] == "waiting" and snap["message"] == "AI の答えが読めませんでした"
     assert snap["shots"][0]["error"] == "AI の答えが読めませんでした"
-    assert rig.notifier.sent == [] and rig.driver.formulas == []
+    assert rig.notifier.sent == [] and rig.driver.turns == []
 
 
 def test_unexpected_judge_error_is_shown():
@@ -270,7 +283,7 @@ def test_unexpected_judge_error_is_shown():
 def _rig_in(state):
     if state == "waiting":
         rig = Rig([0.0] * 4)
-        rig.driver.set_status("executing")
+        rig.driver.set_status("busy")
         rig.watch.start(0.0)
         rig.run(1, finish_turns=False)
     elif state == "scanning":
@@ -290,15 +303,15 @@ def _rig_in(state):
 
 
 @pytest.mark.parametrize("state", ["waiting", "scanning", "confirming", "alerted"])
-def test_session_stop_halts_from_every_state(state):
+def test_stop_halts_from_every_state(state):
     rig = _rig_in(state)
     alerts = rig.snap()["alerts"]
-    formulas, sent = len(rig.driver.formulas), len(rig.notifier.sent)
+    turns, sent = len(rig.driver.turns), len(rig.notifier.sent)
     rig.driver.stop()
     rig.run(0.1)
     assert rig.state() == "off"
     rig.run(200)
-    assert len(rig.driver.formulas) == formulas and len(rig.notifier.sent) == sent
+    assert len(rig.driver.turns) == turns and len(rig.notifier.sent) == sent
     assert rig.snap()["alerts"] == alerts
 
 
@@ -367,41 +380,7 @@ def test_watch_loop_stops_the_watch_after_an_error():
     assert calls[:2] == ["step", "stop"]
 
 
-def test_end_to_end_with_fake_go2_still_camera_and_fake_vision(tmp_path):
-    # StillCamera の時刻は本物の時計なので、写真の新しさはここでは確かめない（上のテストで確かめる）
-    link = DirectSimLink(SimGo2())
-    session = Session(link, FakeLLM([]), None, tmp_path, background=False)
-    cam = StillCamera(placeholder_images(), "standing_person")
-    notifier = MockNotifier()
-    watch = Watch(session, cam, FakeVision(cam.current), notifier, WatchConfig(confirm_s=1.0), "偽物")
-
-    def drive(seconds, dt=0.1):
-        end = link.now + seconds
-        while link.now < end - 1e-9:
-            now = round(link.now + dt, 6)
-            link.advance(now)
-            session.tick(now)
-            watch.step(now)
-
-    watch.start(link.now)
-    drive(60)
-    snap = watch.snapshot(link.now)
-    assert snap["state"] == "waiting", snap["message"]
-    assert len(snap["shots"]) == 4 and notifier.sent == []
-    assert session.status() == "done" and session.snapshot()["formula"] == TURN_FORMULA
-
-    cam.select("fallen_person")
-    watch.scan_now(link.now)
-    drive(5)
-    assert watch.snapshot(link.now)["state"] == "alerted"
-    assert len(notifier.sent) == 1 and notifier.sent[0].likelihood == 0.9
-
-    session.stop()
-    drive(0.2)
-    assert watch.snapshot(link.now)["state"] == "off"
-
-
-# ---------------- 止め・声の指示とぶつかるとき ----------------
+# ---------------- 止め・人の操作とぶつかるとき ----------------
 
 def test_stop_while_the_ai_answers_a_confirm_sends_nothing():
     rig = Rig([0.9], WatchConfig(confirm_s=1.0))
@@ -426,22 +405,22 @@ def test_stop_while_the_ai_answers_a_scan_shot_turns_nothing():
     rig.watch.judge = judge
     rig.watch.start(0.0)
     rig.run(1)
-    assert rig.driver.formulas == [] and rig.state() == "off"
+    assert rig.driver.turns == [] and rig.state() == "off"
 
 
-def test_turn_is_refused_when_the_session_moved_on():
-    # Session の stop（generation が進む）が、止めの合図より先に旋回の頼みとぶつかっても受け付けない
+def test_turn_is_refused_when_the_go2_moved_on():
+    # 人の操作（generation が進む）が、旋回の頼みとぶつかっても受け付けない
     rig = Rig([0.0] * 4)
     rig.watch.start(0.0)
     rig.run(0.1)                                  # 1 枚目のあと、次は旋回
     rig.driver.gen += 1
     rig.run(0.1)
-    assert rig.driver.formulas == []
+    assert rig.driver.turns == []
 
 
-def test_start_does_not_swallow_a_session_stop():
+def test_start_does_not_swallow_a_stop():
     rig = Rig([0.0] * 4)
-    rig.driver.set_status("executing")
+    rig.driver.set_status("busy")
     rig.watch.start(0.0)
     rig.run(0.1, finish_turns=False)
     assert rig.state() == "waiting"
@@ -456,7 +435,7 @@ def test_confirm_waits_while_busy_and_rescans_if_the_go2_moved():
     rig.watch.start(0.0)
     rig.run(0.2)
     assert rig.state() == "confirming"
-    rig.driver.set_status("executing")            # 声の指示で Go2 が動いている
+    rig.driver.set_status("busy")                 # 追尾で Go2 が動いている
     rig.driver.gen += 1
     rig.run(2, finish_turns=False)
     assert rig.state() == "confirming" and len(rig.judge.calls) == 1

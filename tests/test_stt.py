@@ -91,6 +91,7 @@ class FakeModel:
                          for t, p, lp in segments]
 
     def transcribe(self, audio, **kwargs):
+        self.kwargs = kwargs
         return iter(self.segments), None
 
 
@@ -98,6 +99,15 @@ def transcribe_with(*segments):
     t = Transcriber()
     t._model = FakeModel(*segments)
     return t(_wav(0.5))
+
+
+def test_decode_arguments_are_fixed():
+    # beam_size は 5 のまま。beam_size=1 と without_timestamps=True も試したが、small で
+    # 「止まって」を「と待って」と書き（5 回のうち 1 回）、止まらなかった（docs/follow_voice.md）
+    t = Transcriber()
+    t._model = model = FakeModel(("止まって", 0.2, -0.6))
+    assert t(_wav(0.5)) == "止まって"
+    assert model.kwargs == {"language": "ja", "vad_filter": False, "beam_size": 5}
 
 
 def test_hallucination_list_is_fixed():

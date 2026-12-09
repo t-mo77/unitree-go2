@@ -15,7 +15,6 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 from rclpy.signals import SignalHandlerOptions
-from std_msgs.msg import String
 from std_msgs.msg import Header
 from sensor_msgs.msg import PointField
 from unitree_go.msg import SportModeState
@@ -25,7 +24,7 @@ from go2_nl_control.executor import Command
 from go2_nl_control.perception import PerceptionConfig
 from go2_nl_control.supervisor import BLOCKED, CLEAR, SENSOR_LOST
 
-from voice_ltl import ros_link
+from voice_ltl import objects, ros_link
 from voice_ltl.ros_link import REQUEST_TOPIC, STATE_TIMEOUT, RosLink
 
 
@@ -403,18 +402,10 @@ def test_posture_and_pose_come_from_sportmodestate(ros):
     assert link.posture() == UNKNOWN
 
 
-def test_objects_come_from_go2_objects_and_go_stale(ros, monkeypatch):
+def test_the_object_list_is_not_read_but_its_topic_name_stays(ros):
+    """/go2/objects was read only by the voice page. The fake Go2 still takes the topic name from here."""
     _, make = ros
     link = make()
-    assert ros_link.OBJECTS_TOPIC in link.node.subscriptions and link.objects() == []
-    monkeypatch.setattr(ros_link.time, "time", lambda: 100.0)
-    msg = {"frame": "odom", "stamp": 1.0, "objects": [
-        {"id": "box_1", "label": "box", "x": 2.5, "y": 1.5, "size": [0.5, 0.5], "seen": 1.0, "visible": True},
-        {"id": "ground_plane", "label": "box", "x": 0, "y": 0}]}
-    link._on_objects(String(data=json.dumps(msg)))
-    link._on_objects(String(data="not json"))
-    link._on_objects(String(data="[" * 100000))     # too deeply nested for json: ignored, not raised
-    link._on_objects(String(data="[1, 2]"))         # JSON, but not a dict
-    assert [r["id"] for r in link.objects()] == ["box_1"]
-    monkeypatch.setattr(ros_link.time, "time", lambda: 102.1)
-    assert link.objects() == []
+    assert ros_link.OBJECTS_TOPIC == objects.OBJECTS_TOPIC == "/go2/objects"
+    assert ros_link.OBJECTS_TOPIC not in link.node.subscriptions and not hasattr(link, "objects")
+    assert (ros_link.OBSTACLES_TOPIC, ros_link.WORLD_TOPIC) == ("/sim/obstacles", "/sim/world")

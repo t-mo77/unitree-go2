@@ -1,6 +1,6 @@
 """ROS 2 の窓口：実機（またはにせ Go2）と同じトピックで指令を送り、状態と点群を受け取る。
 
-RosLink は Session の Link（send / posture / pose / reading）を満たす。
+RosLink は追尾のページ（voice_ltl.follow）と sensor_check が使う Go2 の窓口（send / posture / pose / reading）。
 安全の仕組みは zip の nl_control.py から移した:
 - 二重起動を /tmp/go2_voice_ltl.lock の flock で防ぐ（作った時点でロックを取る）。
 - 他のROS送り手・活動中DDS送り手・起動後に増えた送り手があれば拒否する。
@@ -8,7 +8,6 @@ RosLink は Session の Link（send / posture / pose / reading）を満たす。
   呼び出し側は finally で close(3) を呼ぶ。呼び忘れても、プロセスの終わりに close(3) が走る（atexit）。
 - close は StopMove を送り切るまで、Ctrl+C・SIGTERM・SIGHUP を受け流す。
 - /sportmodestate が 0.5 秒途切れたら、前後とも SENSOR_LOST にする（移動を保留させる）。
-- /go2/objects（物の一覧の JSON）を受け、検査した行を objects() で返す。2 秒途切れたら []。
 
 時刻 now はすべて time.time() で渡す。
 """
@@ -30,7 +29,6 @@ from rclpy.qos import qos_profile_sensor_data
 from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import PointCloud2
 from sensor_msgs_py import point_cloud2
-from std_msgs.msg import String
 from unitree_api.msg import Request
 from unitree_go.msg import SportModeState
 
@@ -40,7 +38,7 @@ from go2_nl_control.perception import PerceptionConfig
 from go2_nl_control.supervisor import CLEAR, SENSOR_LOST
 from go2_nl_control.actions import MOVE, STOP_MOVE
 
-from voice_ltl.objects import OBJECTS_STALE_S, OBJECTS_TOPIC, parse
+from voice_ltl.objects import OBJECTS_TOPIC  # sim/fake_go2.py がここから読む（トピック名はこのモジュールを正とする）
 from voice_ltl.sensing import Reading, Sensing
 from voice_ltl.publisher_guard import PublisherGuard
 
@@ -48,12 +46,10 @@ from voice_ltl.publisher_guard import PublisherGuard
 REQUEST_TOPIC = "/api/sport/request"
 STATE_TOPIC = "/sportmodestate"
 LIDAR_TOPIC = "/utlidar/cloud"
-# 物の一覧 OBJECTS_TOPIC（/go2/objects）は voice_ltl.objects から読み込んで、ここからも出す
-# （にせ Go2 はトピック名をこのモジュールから取る）
-# シミュレーションだけのトピック（にせ Go2・Gazebo の橋渡しが受ける）
+# にせ Go2 が出す物の一覧 OBJECTS_TOPIC（/go2/objects）は voice_ltl.objects から読み込んで、ここからも出す
+# シミュレーションだけのトピック（にせ Go2・Gazebo の橋渡しが受け、出す。ros2 topic pub / echo で使う）
 OBSTACLES_TOPIC = "/sim/obstacles"
 WORLD_TOPIC = "/sim/world"
-OBSTACLE_CMDS = ("front", "back", "clear")
 
 LOCK_FILE = "/tmp/go2_voice_ltl.lock"
 STATE_TIMEOUT = 0.5     # /sportmodestate がこの秒数途切れたら SENSOR_LOST [s]
@@ -101,7 +97,6 @@ class RosLink:
             self.node.create_subscription(SportModeState, STATE_TOPIC, self._on_state, qos_profile_sensor_data)
             if self._subscribe_lidar:
                 self.node.create_subscription(PointCloud2, LIDAR_TOPIC, self._on_cloud, qos_profile_sensor_data)
-            self.node.create_subscription(String, OBJECTS_TOPIC, self._on_objects, qos_profile_sensor_data)
             self._executor = SingleThreadedExecutor()
             self._executor.add_node(self.node)
         except BaseException:
@@ -114,7 +109,6 @@ class RosLink:
         self._error_code: Optional[int] = None
         self._state_time: Optional[float] = None
         self._cloud_time: Optional[float] = None
-        self._objects: Optional[Tuple[float, list]] = None   # (受けた time.time(), 検査した行)
         self._req_id = time.monotonic_ns()
         self._send_lock = threading.Lock()   # Web の「止める」は別のスレッドから send する
         self._closed = False
@@ -137,16 +131,6 @@ class RosLink:
         pts = np.column_stack([points[name] for name in ("x", "y", "z")])
         self._cloud_time = time.time()
         self._sensing.update(pts, self._cloud_time)
-
-    def _on_objects(self, msg: String) -> None:
-        """/go2/objects を受ける。JSON でない・dict でない中身は無視する（前の一覧を残す）。"""
-        try:
-            payload = json.loads(msg.data)
-        except (ValueError, RecursionError):   # 入れ子が深すぎる JSON も、受信を止めずに無視する
-            return
-        if isinstance(payload, dict):
-            # frame や行の検査（R21）は objects.parse の一か所で行う。受けた時刻と一緒に 1 回で入れ替える
-            self._objects = (time.time(), [o.to_row() for o in parse(payload)])
 
     def spin_once(self) -> None:
         """届いている受信をすべて処理する（待たない）。制御ループから毎周期呼ぶ。"""
@@ -213,13 +197,6 @@ class RosLink:
     def error_code(self) -> Optional[int]:
         """最後に受けた /sportmodestate の error_code。まだ届いていなければ None。"""
         return self._error_code
-
-    def objects(self) -> list[dict]:
-        """最後に受けた /go2/objects の検査済みの行。まだ届いていないか、OBJECTS_STALE_S 途切れたら []。"""
-        last = self._objects   # 受信と同時でも、時刻と行は組で読む
-        if last is None or time.time() - last[0] > OBJECTS_STALE_S:
-            return []
-        return list(last[1])
 
     def reading(self, now: float) -> Reading:
         r = (Reading(CLEAR, CLEAR, None, None, authority="go2")
@@ -291,32 +268,3 @@ class RosLink:
                 rclpy.try_shutdown()
             self._lock.close()
 
-
-class SimControl:
-    """シミュレーションの箱を出し入れし（/sim/obstacles）、最後に届いた様子（/sim/world）を覚える。
-
-    node には RosLink.node を渡す。受信は RosLink.spin_once で処理される。
-    """
-
-    def __init__(self, node):
-        self._pub = node.create_publisher(String, OBSTACLES_TOPIC, 10)
-        node.create_subscription(String, WORLD_TOPIC, self._on_world, qos_profile_sensor_data)
-        self._world: Optional[dict] = None
-
-    def obstacle(self, cmd: str) -> None:
-        """cmd = "front"（前に箱を置く）/ "back"（後ろに箱を置く）/ "clear"（全部どける）。"""
-        if cmd not in OBSTACLE_CMDS:
-            raise ValueError(f"cmd は {' / '.join(OBSTACLE_CMDS)} のどれかです: {cmd!r}")
-        self._pub.publish(String(data=json.dumps({"cmd": cmd})))
-
-    def latest_world(self) -> Optional[dict]:
-        """{"boxes": [[x, y, size], ...], "collided": bool}。まだ届いていなければ None。"""
-        return self._world
-
-    def _on_world(self, msg: String) -> None:
-        try:
-            world = json.loads(msg.data)
-        except ValueError:
-            return
-        if isinstance(world, dict):   # list など dict 以外は保存しない
-            self._world = world

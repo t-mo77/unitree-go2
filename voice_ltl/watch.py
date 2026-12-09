@@ -3,11 +3,19 @@
 その場で見回し（撮る → AI に聞く → 左に 90° 回る、を 4 枚分）、倒れていそうな写真があれば
 しばらく待って撮り直し、まだ倒れていれば家族に連絡する（今はモック）。
 
-- 旋回は Session.submit_formula で、声の指示と同じ安全の仕組みを通す。声の指示が来ている・
-  文字起こし中のときは頼まず、見回しの途中で声の指示が入ったら見回しをやめる。
-  Session が止まったら（停止ボタン・「止まって」）見守りも止まる。
+追尾のページ（voice_ltl.follow）が /watch で出す。Go2 は追尾と分け合う（motion。follow.WatchMotion）：
+- 旋回は motion.turn_left で頼む。追尾・立ち上がり・座る・伏せるの間は頼まず、見回しの途中で
+  人の操作（追尾開始・「来て」など）が入ったら旋回をやめて、人の操作を先にする。
+- 止める操作（画面の「止まる」・「止まって」）があったら、見守りも止まる。
 - step() は 1 つのスレッド（watch_loop）からだけ呼ぶ。AI に聞いている数秒の間はロックを放し、
   画面の snapshot を待たせない。
+
+motion が持つもの：
+- stop_count()：止める操作の回数。増えたら見守りを止める
+- status()：BUSY（追尾・姿勢を変えている・旋回中）か、"done"（最後の旋回を終えた）・"error"（終えられなかった）・"idle"
+- generation()：Go2 を動かす操作（旋回・追尾開始・立つ・座る・伏せる）の通し番号。変わったら向きが変わったかもしれない
+- turn_left(degrees, expect_gen)：expect_gen のままで空いていれば旋回を始め、新しい generation を返す。
+  人の操作が先なら None、Go2 の様子で回れなければ RuntimeError
 """
 import logging
 import threading
@@ -18,17 +26,16 @@ from typing import Callable, Mapping
 
 from voice_ltl.env_numbers import env_number, positive_seconds, ratio
 from voice_ltl.notify import Alert, MockNotifier, Notifier
-from voice_ltl.session import BUSY
 from voice_ltl.still_images import StillCamera, load_still_images, placeholder_images
 from voice_ltl.vision import FakeVision, Judge, Verdict, VisionError, make_vision
 
 log = logging.getLogger(__name__)
 
-TURN_FORMULA = "F turned_left"
-TURN_LABEL = "（見守り）左に回る"
+BUSY = ("busy",)        # motion.status() がこれなら、見回しも確かめも始めない
+TURN_DEGREES = 90.0     # 見回しで 1 回に回る角度 [度]
 CONFIRM_LABEL = "確かめ"
 
-MSG_VOICE_FIRST = "声の指示を優先しました"
+MSG_PERSON_FIRST = "人の操作（追尾・立つ・座るなど）を優先しました"
 MSG_NO_FRAME = "カメラから写真が来ません"
 MSG_TURN_FAILED = "旋回できませんでした"
 MSG_TURN_TIMEOUT = "旋回が終わりません"
@@ -36,7 +43,7 @@ MSG_NOBODY_FALLEN = "見回しました：倒れている人は見つかりま�
 MSG_CONFIRM_NO = "確かめたところ、倒れていませんでした"
 MSG_ALERTED = "転倒を確認し、メール通知のモックを記録しました"
 MSG_STOPPED = "見守りを止めました"
-MSG_MOVED_RESCAN = "確かめる前に声の指示で Go2 が動いたので、見回しからやり直します"
+MSG_MOVED_RESCAN = "確かめる前に Go2 が動いたので、見回しからやり直します"
 MSG_FAKE_VISION_REFUSED = "Gazebo と実機では偽の AI は使えません（env.txt の WATCH_VISION=openrouter）"
 
 
@@ -86,11 +93,12 @@ class Watch:
     """状態（snapshot の "state"）：off・waiting・scanning・confirming・alerted。
     scanning と confirming の中の段階（_phase）：capture → judging → turn → turning。"""
 
-    def __init__(self, session, camera, judge: Judge, notifier: Notifier, config: WatchConfig,
+    def __init__(self, motion, camera, judge: Judge, notifier: Notifier, config: WatchConfig,
                  vision_label: str, refuse_start: str | None = None,
-                 wall: Callable[[], float] = time.time):
-        self.session = session
+                 wall: Callable[[], float] = time.time, close_camera: bool = True):
+        self.motion = motion
         self.camera = camera
+        self.close_camera = close_camera   # 追尾のページとカメラを分け合うときは False（閉じるのは追尾）
         self.judge = judge
         self.notifier = notifier
         self.config = config
@@ -101,9 +109,9 @@ class Watch:
         self._state = "off"
         self._phase: str | None = None
         self._message = ""
-        self._stops_seen = session.stop_count()
-        # Session の generation：今の向きが決まったとき（見回しの始め・旋回の終わり）のもの。
-        # これが変わっていたら、止め・声の指示が間に入った（旋回は断られ、確かめはやり直す）
+        self._stops_seen = motion.stop_count()
+        # motion の generation：今の向きが決まったとき（見回しの始め・旋回の始め）のもの。
+        # これが変わっていたら、人の操作が間に入った（旋回は断られ、確かめはやり直す）
         self._gen = 0
         self._next_scan = 0.0
         self._confirm_at = 0.0
@@ -124,7 +132,7 @@ class Watch:
             return self.refuse_start
         with self._lock:
             if self._state == "off":
-                self._stops_seen = self.session.stop_count()   # 止まっている間の止めは数えない
+                self._stops_seen = self.motion.stop_count()   # 止まっている間の止めは数えない
                 self._to_waiting(now, "", next_scan=now)
         return None
 
@@ -144,6 +152,8 @@ class Watch:
 
     def close(self) -> None:
         self.stop()
+        if not self.close_camera:
+            return
         try:
             self.camera.close()
         except Exception:
@@ -152,7 +162,7 @@ class Watch:
     # ---------------- 進める ----------------
     def step(self, now: float) -> None:
         with self._lock:
-            if self._session_stopped():
+            if self._motion_stopped():
                 return
             self._advance(now)
             if self._phase != "judging":
@@ -160,12 +170,12 @@ class Watch:
             kind, data = self._frame
         verdict, error = self._ask(data, kind)    # ロックの外（数秒かかることがある）
         with self._lock:
-            # 返事を待つ間に Session が止まったら・画面で止められたら、答えは使わない
-            if not self._session_stopped() and self._phase == "judging":
+            # 返事を待つ間に止める操作があったら・画面で止められたら、答えは使わない
+            if not self._motion_stopped() and self._phase == "judging":
                 self._judged(now, kind, data, verdict, error)
 
-    def _session_stopped(self) -> bool:
-        count = self.session.stop_count()
+    def _motion_stopped(self) -> bool:
+        count = self.motion.stop_count()
         if count == self._stops_seen:
             return False
         self._stops_seen = count
@@ -181,16 +191,16 @@ class Watch:
         elif self._phase == "turning":
             self._check_turn(now)
         elif self._state == "waiting":
-            if now >= self._next_scan and self.session.status() not in BUSY:
+            if now >= self._next_scan and self.motion.status() not in BUSY:
                 self._state = "scanning"
                 self._shots = []
                 self._index = 0
-                self._gen = self.session.generation()
+                self._gen = self.motion.generation()
                 self._begin_capture(now, settle=False)
         elif self._state == "confirming":
-            if now < self._confirm_at or self.session.status() in BUSY:
+            if now < self._confirm_at or self.motion.status() in BUSY:
                 return
-            if self.session.generation() != self._gen:
+            if self.motion.generation() != self._gen:
                 self._to_waiting(now, MSG_MOVED_RESCAN, next_scan=now)
             else:
                 self._begin_capture(now, settle=False)
@@ -248,19 +258,23 @@ class Watch:
             self._phase = "turn"
 
     def _turn(self, now: float) -> None:
-        gen = self.session.submit_formula(TURN_FORMULA, TURN_LABEL, expect_gen=self._gen)
+        try:
+            gen = self.motion.turn_left(TURN_DEGREES, expect_gen=self._gen)
+        except RuntimeError as exc:   # Go2 の様子で回れない（姿勢がわからない・状態が届かない など）
+            self._to_waiting(now, f"{MSG_TURN_FAILED}（{exc}）")
+            return
         if gen is None:
-            self._to_waiting(now, MSG_VOICE_FIRST)
+            self._to_waiting(now, MSG_PERSON_FIRST)
             return
         self._gen = gen
         self._turn_started = now
         self._phase = "turning"
 
     def _check_turn(self, now: float) -> None:
-        if self.session.generation() != self._gen:
-            self._to_waiting(now, MSG_VOICE_FIRST)
+        if self.motion.generation() != self._gen:
+            self._to_waiting(now, MSG_PERSON_FIRST)
             return
-        status = self.session.status()
+        status = self.motion.status()
         if status == "done":
             self._index += 1
             self._begin_capture(now, settle=True)
@@ -317,26 +331,28 @@ class Watch:
             return (shot.content_type, shot.image) if shot is not None else None
 
 
-def make_watch(config: WatchConfig, env: Mapping[str, str], kind: str, node, session,
-               samples: Path) -> Watch:
+def make_watch(config: WatchConfig, env: Mapping[str, str], kind: str, motion, samples: Path,
+               camera=None) -> Watch:
     """kind（fake・gazebo・robot）に合ったカメラ、WATCH_VISION の AI、連絡のモックで作る。
-    偽の Go2 のカメラは、描いた絵と samples フォルダの写真を写す。設定がおかしければ ValueError。"""
-    from voice_ltl.camera import SimCamera, VideoHubCamera   # ROS 2 が要る
-
+    偽の Go2 のカメラは、描いた絵と samples フォルダの写真を写す（初めは「倒れている人」）。
+    Gazebo と実機は、追尾のページのカメラ（camera）を分け合う。設定がおかしければ ValueError。"""
+    own = kind == "fake" or camera is None
     if kind == "fake":
         camera = StillCamera({**placeholder_images(), **load_still_images(samples)}, "fallen_person")
         name_of = camera.current
     else:
-        camera = SimCamera(node) if kind == "gazebo" else VideoHubCamera()
+        if camera is None:
+            raise ValueError("見守りには Go2 の前のカメラが要ります")
         name_of = lambda: ""   # noqa: E731
     try:
         judge, label = make_vision(env, name_of)
     except ValueError:
-        camera.close()
+        if own:
+            camera.close()
         raise
     # 偽の AI は写真の名前で答えるので、名前の無いカメラ（Gazebo・実機）では使えない
     refuse = MSG_FAKE_VISION_REFUSED if isinstance(judge, FakeVision) and kind != "fake" else None
-    return Watch(session, camera, judge, MockNotifier(), config, label, refuse)
+    return Watch(motion, camera, judge, MockNotifier(), config, label, refuse, close_camera=own)
 
 
 def watch_loop(watch: Watch, stop: threading.Event, period: float = 0.2) -> None:
@@ -351,3 +367,91 @@ def watch_loop(watch: Watch, stop: threading.Event, period: float = 0.2) -> None
             except Exception:
                 log.exception("watch stop failed")
         stop.wait(period)
+
+
+WATCH_WS_PERIOD = 0.5  # /ws/watch が snapshot を送る間隔 [s]
+
+
+def watch_snapshot(watch: Watch, motion) -> dict:
+    """/ws/watch が送るもの：Watch.snapshot() と、Go2 の空き具合（motion.status()）。"""
+    snap = watch.snapshot(time.monotonic())
+    snap["motion_status"] = motion.status()
+    return snap
+
+
+def add_watch_routes(app, watch: Watch, motion) -> None:
+    """追尾のアプリに、見守りの画面と API を足す（アプリの LocalOnly をそのまま通る）。
+
+    - GET /watch                見守りの画面（static/watch.html）
+    - POST /api/watch/start     204。始められないときは 409 と理由（Gazebo・実機で偽の AI）
+    - POST /api/watch/stop | now | ack   204（止める・今すぐ見回す・連絡を見た）
+    - GET /api/watch/shot/N     最後の見回し（か連絡）の写真。無くなっていれば 404
+    - POST /api/watch/camera    {"name": str}：偽のカメラの絵。偽のカメラでなければ 404、無い名前は 400
+    - WS /ws/watch              watch_snapshot() を WATCH_WS_PERIOD ごとに
+    """
+    import asyncio
+
+    from fastapi import HTTPException, Response, WebSocket, WebSocketDisconnect
+    from fastapi.responses import FileResponse
+    from pydantic import BaseModel
+    from starlette.concurrency import run_in_threadpool
+
+    from voice_ltl.web import STATIC
+
+    class CameraIn(BaseModel):
+        name: str
+
+    @app.get("/watch")
+    def watch_page():
+        return FileResponse(STATIC / "watch.html", headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/watch/start", status_code=204)
+    def watch_start():
+        reason = watch.start(time.monotonic())
+        if reason:
+            raise HTTPException(409, reason)
+        return Response(status_code=204)
+
+    @app.post("/api/watch/stop", status_code=204)
+    def watch_stop():
+        watch.stop()
+        return Response(status_code=204)
+
+    @app.post("/api/watch/now", status_code=204)
+    def watch_now():
+        watch.scan_now(time.monotonic())
+        return Response(status_code=204)
+
+    @app.post("/api/watch/ack", status_code=204)
+    def watch_ack():
+        watch.acknowledge(time.monotonic())
+        return Response(status_code=204)
+
+    @app.get("/api/watch/shot/{shot_id}")
+    def watch_shot(shot_id: int):
+        found = watch.shot_image(shot_id)
+        if found is None:
+            raise HTTPException(404, "この写真はもうありません")
+        kind, data = found
+        return Response(data, media_type=kind, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/watch/camera", status_code=204)
+    def watch_camera(req: CameraIn):
+        select = getattr(watch.camera, "select", None)
+        if not callable(select):
+            raise HTTPException(404, "偽のカメラではないので、画像は選べません")
+        try:
+            select(req.name)
+        except KeyError:
+            raise HTTPException(400, f"その画像はありません：{req.name}") from None
+        return Response(status_code=204)
+
+    @app.websocket("/ws/watch")
+    async def watch_ws(websocket: WebSocket):
+        await websocket.accept()  # LocalOnly が Host と Origin を確かめている
+        try:
+            while True:
+                await websocket.send_json(await run_in_threadpool(watch_snapshot, watch, motion))
+                await asyncio.sleep(WATCH_WS_PERIOD)
+        except WebSocketDisconnect:
+            pass

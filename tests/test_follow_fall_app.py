@@ -81,6 +81,17 @@ def test_fall_reply_endpoint():
     assert check.snapshot(1.0)["state"] == "watching"
 
 
+def test_page_speech_audio_is_served_from_the_event_name():
+    check, _ = real_check()
+    c = client(Mock(), check)
+    sound = asking(check).snapshot(1.0)["say"][-1]
+    response = c.get(f"/api/fall/sound/{sound['name']}")
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "audio/wav"
+    assert response.content[:4] == b"RIFF"
+    assert c.get("/api/fall/sound/unknown").status_code == 404
+
+
 def test_fall_ack_camera_shot_and_ws():
     check, cam = real_check()
     c = client(Mock(), check)

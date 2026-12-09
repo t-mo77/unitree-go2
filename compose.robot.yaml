@@ -1,14 +1,20 @@
-# Real Go2 on a Linux PC (design section 10, method A). No fake Go2, no Gazebo here.
+# The UWB tracking page (voice_ltl/follow.py) with a real Go2, in Docker, for a Linux PC wired to
+# the Go2 that has no ROS 2 of its own. No fake Go2, no Gazebo here. Not yet tried on the robot:
+# the checked way is native, `bash scripts/run_local.sh follow` (voice_ltl/local.py).
 #   docker compose -f compose.robot.yaml up
+#   docker compose -f compose.robot.yaml run --rm --no-deps follow python3 -m voice_ltl.robot_check
+#   docker compose -f compose.robot.yaml run --rm --no-deps -e GO2_OBSTACLE_AUTHORITY=pc follow python3 -m voice_ltl.sensor_check
 # network_mode: host lets the container see the LAN port wired to the Go2.
-# SIM=0: the server listens on 127.0.0.1:GO2_UI_PORT (8810) only and the page has no box buttons.
-# GO2_IFACE (the LAN port name, e.g. enp3s0) is read from env.txt.
-# Keep this file in step with compose.yaml by hand: the build, image, volumes, env_file and the
-# app command must stay the same in both (compose.robot.yaml is not generated from it).
+# SIM=0: the page listens on 127.0.0.1:GO2_UI_PORT (8810) only. GO2_OBSTACLE_AUTHORITY=go2 and
+# GO2_LIDAR_PROFILE=go2 as `run_local.sh follow` sets them: the Go2's own obstacle avoidance moves it.
+# GO2_IFACE (the LAN port name, e.g. enp3s0) is read from env.txt; ~/unitree_ros2/setup.sh builds
+# CYCLONEDDS_URI from it.
+# Keep this file in step with compose.yaml by hand: the build, image, volumes and env_file must
+# stay the same in both (compose.robot.yaml is not generated from it).
 # GO2_UI_PORT (the page's port, default 8810) is read from env.txt here, not from the shell or .env.
-# Never run `docker compose config` while env.txt exists: it prints the secrets.
+# Never run `docker compose config` while env.txt exists: it prints every value in it.
 services:
-  app:
+  follow:
     build:
       context: ./docker
       dockerfile: Dockerfile
@@ -19,15 +25,16 @@ services:
       - ./:/work
       # Only compose reads env.txt (env_file, on the host); inside, /work/env.txt is empty
       - /dev/null:/work/env.txt:ro
+      # Whisper models for speech to text (voice_ltl/stt.py, the tracking page's voice commands)
       - hf-cache:/root/.cache/huggingface
-      - codex-home:/root/.codex
     env_file:
       - path: env.txt
         required: false
     environment:
       SIM: "0"
-    command: python3 -m voice_ltl.server
+      GO2_OBSTACLE_AUTHORITY: go2
+      GO2_LIDAR_PROFILE: go2
+    command: python3 -m voice_ltl.follow
 
 volumes:
   hf-cache:
-  codex-home:

@@ -17,7 +17,7 @@
 - logical camera（/gazebo/logical_camera、ros_gz_interfaces/LogicalCameraImage）が見た model を名前で絞り
   （box_<n>・chair_<n> だけ。ground_plane・robot・sim_box_<n> は除く）、世界（= odom）の位置に直して覚え、
   胴が止まっている間（角速度が軸ごとに 0.1 rad/s 以下・速さ 0.05 m/s 以下が 0.3 秒続いた後。bridge_core.StillGate）に
-  撮った LiDAR の点で底面の大きさを測る（画面のボタンで置いた箱の点は除く）。覚えている物を 2 Hz で /go2/objects
+  撮った LiDAR の点で底面の大きさを測る（/sim/obstacles で置いた箱の点は除く）。覚えている物を 2 Hz で /go2/objects
   （std_msgs/String の JSON、voice_ltl/objects.py の形）に出す。時刻（stamp・seen）は実際の時間（time.time()）。
 
 時計は 2 つ。窓口の時間（error_code が変わるまで、Move の 1 秒の期限）はアプリと同じ実際の時間、
@@ -235,7 +235,7 @@ class GazeboBridge(Node):
 
     # ---------- 物（box_1・chair_1） ----------
     def _measure_sizes(self, kept: np.ndarray) -> None:
-        """覚えている物ごとに、近くの LiDAR の点で底面の大きさを測って入れる。画面のボタンで置いた箱の点は
+        """覚えている物ごとに、近くの LiDAR の点で底面の大きさを測って入れる。/sim/obstacles で置いた箱の点は
         先に除く（箱が物のそばにあると、物の大きさが膨らんだまま戻らないので）。"""
         objects = self.memory.objects()
         if not objects or len(kept) == 0:
@@ -254,7 +254,7 @@ class GazeboBridge(Node):
         rows = []
         for model in msg.model:
             label = object_label(model.name)
-            if label is None:      # ground_plane・robot・画面のボタンで置いた sim_box_<n> など
+            if label is None:      # ground_plane・robot・/sim/obstacles で置いた sim_box_<n> など
                 continue
             r = model.pose.position
             x, y, _ = compose(camera_pos, camera_quat, (r.x, r.y, r.z))

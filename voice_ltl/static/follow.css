@@ -51,6 +51,9 @@ body.follow {
   white-space: nowrap;
 }
 .fchip-dark { background: rgba(0, 0, 0, 0.55); border-color: transparent; color: #fff; }
+.flink { text-decoration: none; }
+.flink:hover { background: var(--surface-2); }
+.flink:focus-visible { outline: none; box-shadow: var(--focus); }
 
 .fbtn {
   height: 36px;
@@ -91,6 +94,11 @@ body.follow {
 .fmic-button[aria-pressed="true"] { background: var(--accent); color: var(--on-fill); }
 .fmic[data-state="recording"] .fmic-button { background: var(--stop); color: var(--on-fill); animation: fpulse 1.2s ease-out infinite; }
 .fmic[data-state="thinking"] .fmic-button { background: var(--thinking); color: var(--text-2); }
+/* 音声認識のモデルが使えるまでは、聞き取り中の見た目にしない（準備中は認識中と同じ色、使えないときは赤い文字） */
+.fmic[data-state="idle"][data-model="loading"] .fmic-button[aria-pressed="true"] { background: var(--thinking); color: var(--text-2); }
+.fmic[data-state="idle"][data-model="failed"] .fmic-button[aria-pressed="true"] { background: var(--stop-soft); color: var(--stop-text); }
+.fmic[data-state="idle"][data-model="failed"] .fmic-title { color: var(--stop-text); }
+.fmic-button:disabled { cursor: default; opacity: 0.45; }
 /* 文字の長さでボタンの位置が動かないよう、幅を決めておく */
 .fmic-text { display: flex; flex-direction: column; width: 160px; flex: 0 0 160px; line-height: 1.25; }
 .fmic-title { font-size: 12px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
