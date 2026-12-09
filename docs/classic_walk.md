@@ -24,7 +24,7 @@ Go2 は、いつも Unitree の公式の歩き方 `ClassicWalk` で歩きます�
 | 追尾の間 | 0.5 秒ごとに見て、2010 でなければ `ClassicWalk` を送り直す（5 秒に 1 回まで。そのたびにログに出す） |
 
 - 2 秒待っても 2010 にならないときは、ページに「ClassicWalk に入りませんでした（Go2 のソフトが V1.1.6 より前かもしれません）」と出します。追尾は止めません。
-- 声のページの「立つ」と「立ち上がる」（おすわりから）も、最後に `ClassicWalk` を送ります。並び（`actions.TO_CLASSIC`）は 2 つのページで同じです。
+- 「立つ」の並びは `actions.ACTIONS["stand"]`（StandUp → BalanceStand → `actions.TO_CLASSIC`）です（`nl_control/go2_nl_control/actions.py`）。
 - `parameter` は、`Command` が `{"data": true}` を付けます。`{"data": false}` は送りません。
 
 ## 偽の Go2 と Gazebo
@@ -40,6 +40,6 @@ Go2 は、いつも Unitree の公式の歩き方 `ClassicWalk` で歩きます�
 1. `ClassicWalk` のまま歩いている間も、`error_code` が 2010 のままか。歩いている間に 1015 などを返すと、追尾の間に 5 秒ごとに送り直します。
 2. 歩いている途中に `ClassicWalk` を送り直したとき、Go2 が止まったりよろけたりしないか（偽の Go2 は 1 秒止まります）。
 3. 伏せて立ち直した後も 2010 のままか。このアプリは、立つたびに送り直します。
-4. Go2 本体の障害物よけを通した Move（`GO2_OBSTACLE_AUTHORITY=go2`、既定）でも、`ClassicWalk` のまま歩くか。
+4. Go2 本体の障害物よけを通した Move（`/api/obstacles_avoid/request`。実機の追尾はいつもこれ）でも、`ClassicWalk` のまま歩くか。
 5. 切り替えに 2 秒で足りるか。
-6. 階段の前で止まらないか。`pc` のときはこのアプリの LiDAR の確かめが段を前の物と見て止まります。`go2` のときは Go2 本体の障害物よけしだいです。
+6. 階段の前で止まらないか。実機の追尾では、Go2 本体の障害物よけしだいです（シミュレーションのように PC の LiDAR で判定すると、段を前の物と見てよけます）。

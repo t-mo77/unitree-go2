@@ -6,7 +6,7 @@ import numpy as np
 
 from voice_ltl.local import environment
 
-os.environ.update(environment("robot"))
+os.environ.update(environment("check"))
 import rclpy
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import PointCloud2

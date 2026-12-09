@@ -1,7 +1,10 @@
 """Speech to text with faster-whisper (Japanese).
 
-A press with no speech must give "" (UI-2): Whisper otherwise makes up text such as
-「ご視聴ありがとうございました」, which would end the running plan as a new instruction. So
+Kept for the tracking page's coming voice commands (「来て」「止まって」); nothing imports it yet.
+The voice page that used it is on the branch backup/main-with-voice-page.
+
+A recording with no speech must give "" (UI-2): Whisper otherwise makes up text such as
+「ご視聴ありがとうございました」, which would be taken as a command. So
 segments Whisper itself marks as no speech are dropped, and a result made only of the phrases
 it makes up (HALLUCINATIONS) is empty. Measured with the small model (int8): faint noise gives
 that phrase at no_speech_prob 0.87-0.93 but avg_logprob -0.86 to -0.98, while a clear 「止まって」
