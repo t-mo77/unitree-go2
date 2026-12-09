@@ -1,8 +1,9 @@
-"""Linux PCでDockerを使わず起動する。既定は実機と分離した偽Go2とUWB追尾のページ（follow-fake）。"""
+"""Linux PCでDockerを使わず起動する。既定は実機と分離した偽Go2。"""
 
 import argparse
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -19,12 +20,16 @@ def environment(mode, original=None):
     for key, value in dotenv_values(ROOT / "env.txt").items():
         if value is not None:
             env[key] = value
+    if mode == "watch-photo":
+        fallback = dotenv_values(ROOT / ".env")
+        for key in ("OPENROUTER_API_KEY", "VISION_MODEL"):
+            if not (env.get(key) or "").strip() and fallback.get(key):
+                env[key] = fallback[key]
     env["GO2_NATIVE"] = "1"
-    # 書き起こし（voice_ltl/stt.py。追尾のページの声の操作で使う）は、
     # このPCのCUDA 13とWhisperのCUDA 12依存を混在させず、既定はCPUで動かす。
     env.setdefault("WHISPER_DEVICE", "cpu")
     env["RMW_IMPLEMENTATION"] = "rmw_cyclonedds_cpp"
-    if mode in ("follow-fake", "test"):
+    if mode in ("fake", "follow-fake", "test"):
         # HumbleはROS_LOCALHOST_ONLY=1だとloをXMLに追加するため、明示指定と重複する。
         # localhostへの制限は下のCycloneDDS XMLで行う。
         env.update(SIM="1", SIM_KIND="fake", ROS_DOMAIN_ID="73", ROS_LOCALHOST_ONLY="0",
@@ -53,10 +58,18 @@ def environment(mode, original=None):
             f'<NetworkInterface name={quoteattr(iface)} priority="default" multicast="default"/>'
             '</Interfaces></General></Domain></CycloneDDS>'
         )
-    # 取得済みのWhisperのモデルがあれば、書き起こしで再利用する。
+    # 前回の音声アプリで取得済みのsmallモデルがあれば再利用する。
     cache = ROOT.parent / ".models" / "whisper"
     if cache.is_dir():
         env.setdefault("HF_HUB_CACHE", str(cache))
+    # VS Code同梱のCodexも、通常のターミナルから見つけられるようにする。
+    if not shutil.which("codex", path=env.get("PATH")):
+        candidates = list((Path.home() / ".vscode" / "extensions").glob(
+            "openai.chatgpt-*/bin/linux-x86_64/codex"))
+        candidates = [p for p in candidates if os.access(p, os.X_OK)]
+        if candidates:
+            binary = max(candidates, key=lambda p: p.stat().st_mtime)
+            env["PATH"] = str(binary.parent) + os.pathsep + env.get("PATH", "")
     return env
 
 
@@ -76,9 +89,14 @@ def stop(process):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", nargs="?", default="follow-fake",
-                        choices=("follow", "follow-fake", "check", "sensors", "test"))
+    parser.add_argument("mode", nargs="?", default="fake",
+                        choices=("fake", "robot", "follow", "follow-fake", "check", "sensors",
+                                 "watch-photo", "say-check", "test"))
+    parser.add_argument("--ignore-left-front-reflection", action="store_true",
+                        help="左前の反射を除いて表示する（sensors のみ）")
     args = parser.parse_args()
+    if args.ignore_left_front_reflection and args.mode != "sensors":
+        parser.error("--ignore-left-front-reflection は sensors 専用です")
     processes = []
     try:
         env = environment(args.mode)
@@ -91,9 +109,22 @@ def main():
                     start_new_session=True))
                 print("偽Go2とにせUWBリモコン: localhostのみ・ROSドメイン73。", flush=True)
             command = [sys.executable, "-m", "voice_ltl.follow"]
-        else:  # check・sensors
+        elif args.mode in ("check", "sensors"):
             module = "robot_check" if args.mode == "check" else "sensor_check"
             command = [sys.executable, "-m", f"voice_ltl.{module}"]
+            if args.ignore_left_front_reflection:
+                command.append("--ignore-left-front-reflection")
+        elif args.mode == "watch-photo":
+            command = [sys.executable, "-m", "voice_ltl.watch_check", "--camera"]
+        elif args.mode == "say-check":   # Go2 のスピーカーから「大丈夫ですか？」が鳴るか
+            command = [sys.executable, "-m", "voice_ltl.say_check"]
+        else:
+            if args.mode == "fake":
+                processes.append(subprocess.Popen(
+                    [sys.executable, "-m", "sim.fake_go2"], env=env, cwd=ROOT,
+                    start_new_session=True))
+                print("偽Go2: localhostのみ・ROSドメイン73。実機のドメイン0と分離しています。", flush=True)
+            command = [sys.executable, "-m", "voice_ltl.server"]
         processes.append(subprocess.Popen(command, env=env, cwd=ROOT, start_new_session=True))
         return processes[-1].wait()
     except KeyboardInterrupt:

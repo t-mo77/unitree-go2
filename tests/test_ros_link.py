@@ -298,6 +298,18 @@ def test_explicit_pc_mode_uses_lidar_and_sport_api(ros, monkeypatch):
     assert link.node.pub.msgs[-1].header.identity.api_id == MOVE
 
 
+def test_sport_api_can_run_without_a_lidar_subscription(ros, monkeypatch, capsys):
+    _, make = ros
+    link = make(obstacle_authority="pc", subscribe_lidar=False)
+    monkeypatch.setattr(link, "_spin_for", lambda seconds: None)
+    assert ros_link.LIDAR_TOPIC not in link.node.subscriptions
+    assert REQUEST_TOPIC in link.node.subscriptions
+    link.node.pub.subscribers = 2  # 監視用の自分とシミュレータの購読
+    link._on_state(_state())
+    link.wait_ready()
+    assert ros_link.LIDAR_TOPIC not in capsys.readouterr().out
+
+
 def test_wait_ready_says_go2_not_found_without_a_subscriber_or_state(ros, monkeypatch):
     _, make = ros
     link = make()

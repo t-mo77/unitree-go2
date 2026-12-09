@@ -1,8 +1,7 @@
-# docker compose --profile fake up : the UWB tracking page (follow, http://localhost:8810) and the fake Go2
-# SIM_KIND=gazebo docker compose --profile gazebo up -d : the tracking page and the Go2 in Gazebo Harmonic
-#   (screen: http://localhost:6080/vnc.html); the page waits up to 90 s for Gazebo to start
-# docker compose run --rm --no-deps follow <cmd> : run a command in /work (= this folder)
-#   the gazebo image is ROS 2 Jazzy (Ubuntu 24.04); follow and sim stay on Humble and talk to it over DDS
+# docker compose --profile fake up        : app (Web + brain) and the fake Go2
+# docker compose run --rm --no-deps app <cmd> : run a command in /work (= this folder)
+# docker compose --profile gazebo up gazebo : Go2 in Gazebo Harmonic (screen: http://localhost:6080/vnc.html)
+#   the gazebo image is ROS 2 Jazzy (Ubuntu 24.04); app stays on Humble and talks to it over DDS
 x-go2: &go2
   build:
     context: ./docker
@@ -12,32 +11,46 @@ x-go2: &go2
   volumes:
     - ./:/work
     # Only compose reads env.txt (env_file, on the host). Inside, /work/env.txt is empty, so
-    # nothing in the container can read the file itself.
+    # nothing in the container (an LLM CLI included) can read the token file.
     - /dev/null:/work/env.txt:ro
-    # Whisper models for speech to text (voice_ltl/stt.py, the tracking page's voice commands)
     - hf-cache:/root/.cache/huggingface
+    - codex-home:/root/.codex
   env_file:
     - path: env.txt
       required: false
 
 services:
-  # UWB remote tracking page (voice_ltl/follow.py) with a fake UWB remote when simulating.
-  # It has no profile: `docker compose build` builds go2-voice-ltl:dev through it, and
-  # `--profile fake up` and `--profile gazebo up` start it together with their simulator.
-  follow:
+  app:
     <<: *go2
     ports:
       # the page: http://localhost:8810 (GO2_UI_PORT=<port> docker compose ... to change it)
       - "127.0.0.1:${GO2_UI_PORT:-8810}:8000"
     environment:
       SIM: "1"
-      # the port the browser uses: the page accepts only that Host and Origin (voice_ltl/web.py)
-      GO2_UI_PORT: "${GO2_UI_PORT:-8810}"
-      # what the page drives: fake (the fake Go2) or gazebo
-      # (SIM_KIND=gazebo docker compose --profile gazebo up -d)
+      GO2_UI_PORT: "${GO2_UI_PORT:-8810}"  # only for the page address in the log
+      # what the page says it drives: fake (the fake Go2) or gazebo
+      # (SIM_KIND=gazebo docker compose --profile gazebo up)
       SIM_KIND: "${SIM_KIND:-fake}"
       # seconds to wait for the Go2 at start-up; empty: 90 with SIM_KIND=gazebo, else 5
       GO2_WAIT_READY_S: "${GO2_WAIT_READY_S:-}"
+    command: python3 -m voice_ltl.server
+
+  # UWB remote tracking page (voice_ltl/follow.py) with a fake UWB remote, in place of app.
+  # It drives the same Go2, so stop app first: docker compose stop app
+  #   docker compose --profile fake --profile follow up sim follow           (fake Go2)
+  #   SIM_KIND=gazebo docker compose --profile follow up -d follow           (Gazebo already up)
+  follow:
+    <<: *go2
+    profiles: ["follow"]
+    ports:
+      - "127.0.0.1:${GO2_UI_PORT:-8810}:8000"
+    environment:
+      SIM: "1"
+      GO2_UI_PORT: "${GO2_UI_PORT:-8810}"
+      SIM_KIND: "${SIM_KIND:-fake}"
+      GO2_WAIT_READY_S: "${GO2_WAIT_READY_S:-}"
+      FOLLOW_SIDE: "${FOLLOW_SIDE:-}"
+      FOLLOW_LEAD: "${FOLLOW_LEAD:-}"
     command: python3 -m voice_ltl.follow
 
   sim:
@@ -47,7 +60,7 @@ services:
 
   gazebo:
     # not built on the shared image: ROS 2 Jazzy + Gazebo Harmonic (arm64 has no Gazebo Classic)
-    # no env_file: the simulator needs nothing from env.txt
+    # no env_file and no login volumes: the simulator needs no LLM login
     profiles: ["gazebo"]
     build:
       context: ./docker
@@ -68,7 +81,7 @@ services:
       GO2_SIM_CAMERA: "${GO2_SIM_CAMERA:-0}"
     volumes:
       - ./:/work
-      - /dev/null:/work/env.txt:ro   # the simulator never needs env.txt
+      - /dev/null:/work/env.txt:ro   # the simulator never needs the token file
     ports:
       - "127.0.0.1:6080:6080"
     # Go2 + unitree_guide controller + our bridge (gazebo/gazebo_bridge.py); LiDAR only, no rviz2
@@ -76,3 +89,4 @@ services:
 
 volumes:
   hf-cache:
+  codex-home:

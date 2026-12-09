@@ -66,11 +66,12 @@ def _raise_keyboard_interrupt(signum, frame):
 
 class RosLink:
     def __init__(self, perception: PerceptionConfig, node_name: str = "go2_voice_ltl",
-                 *, obstacle_authority: Optional[str] = None):
+                 *, obstacle_authority: Optional[str] = None, subscribe_lidar: bool = True):
         self.obstacle_authority = (os.environ.get("GO2_OBSTACLE_AUTHORITY", "pc")
                                    if obstacle_authority is None else obstacle_authority)
         if self.obstacle_authority not in ("pc", "go2"):
             raise ValueError("GO2_OBSTACLE_AUTHORITYはpcかgo2で指定してください。")
+        self._subscribe_lidar = subscribe_lidar and self.obstacle_authority == "pc"
         self._avoidance = None
         # 同じプログラムの二重起動を防ぐ。2つ目が送り手として見えないよう、ROS 2 より先に取る
         self._lock = open(LOCK_FILE, "w")
@@ -94,7 +95,7 @@ class RosLink:
                 Request, REQUEST_TOPIC, self._publisher_guard.on_request, qos_profile_sensor_data)
                 if self.obstacle_authority == "pc" else None)
             self.node.create_subscription(SportModeState, STATE_TOPIC, self._on_state, qos_profile_sensor_data)
-            if self.obstacle_authority == "pc":
+            if self._subscribe_lidar:
                 self.node.create_subscription(PointCloud2, LIDAR_TOPIC, self._on_cloud, qos_profile_sensor_data)
             self._executor = SingleThreadedExecutor()
             self._executor.add_node(self.node)
@@ -232,7 +233,7 @@ class RosLink:
         if self.other_senders():
             raise RuntimeError(f"{REQUEST_TOPIC} に指令を送っている別のプログラムがあります。"
                                "そちらを終了してから起動してください")
-        if self.obstacle_authority == "pc" and (self._cloud_time is None or time.time() - self._cloud_time > 1.0):
+        if self._subscribe_lidar and (self._cloud_time is None or time.time() - self._cloud_time > 1.0):
             print(f"注意: {LIDAR_TOPIC} が届いていません。届くまで移動は保留されます", flush=True)
 
     # ---------- 終了 ----------

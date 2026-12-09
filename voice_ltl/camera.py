@@ -4,22 +4,22 @@
   /gazebo/front_camera/image（sensor_msgs/Image）を受け、PNG にする。偽の Go2 には画像が無い。
 - 実機（VideoHubCamera）：Go2 の動画サービス videohub に GetImageSample（API 1001）を頼み、
   返ってきた JPEG（Response.binary）をそのまま使う。unitree_sdk2 の VideoClient と同じ窓口。
-  **まだ実機で試していない。** ページが画像を見ている間（最後の要求から DEMAND_S 秒）だけ頼む。
+  実機で映ることを確かめた。ページが画像を見ている間（最後の要求から DEMAND_S 秒）だけ頼む。
 
 どちらも latest() で (受けた時刻 time.monotonic(), Content-Type, バイト列) か None を返す。
 """
 
 import logging
-import struct
 import threading
 import time
-import zlib
 
 import numpy as np
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image
+
+from voice_ltl.still_images import png_bytes
 
 SIM_IMAGE_TOPIC = "/gazebo/front_camera/image"
 VIDEO_REQUEST_TOPIC = "/api/videohub/request"
@@ -32,23 +32,6 @@ REPLY_TIMEOUT_S = 1.0
 log = logging.getLogger(__name__)
 
 _CHANNELS = {"rgb8": 3, "bgr8": 3, "rgba8": 4, "bgra8": 4, "mono8": 1}
-
-
-def png_bytes(pixels: np.ndarray) -> bytes:
-    """H×W×3（RGB）か H×W（グレー）の uint8 の配列を PNG にする（標準ライブラリだけ）。"""
-    pixels = np.ascontiguousarray(pixels, dtype=np.uint8)
-    height, width = pixels.shape[:2]
-    color = 2 if pixels.ndim == 3 else 0
-    rows = pixels.reshape(height, -1)
-    raw = np.hstack([np.zeros((height, 1), dtype=np.uint8), rows]).tobytes()   # 各行に filter 0
-
-    def chunk(kind, data):
-        return (struct.pack(">I", len(data)) + kind + data
-                + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
-
-    return (b"\x89PNG\r\n\x1a\n"
-            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, color, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(raw, 1)) + chunk(b"IEND", b""))
 
 
 def image_pixels(msg) -> np.ndarray:

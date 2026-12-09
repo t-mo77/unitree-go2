@@ -13,7 +13,8 @@ from typing import Optional, Tuple
 
 import numpy as np
 
-from go2_nl_control.perception import ObstacleMonitor, PerceptionConfig, remove_ground
+from go2_nl_control.perception import (ObstacleMonitor, PerceptionConfig, remove_ground,
+                                      remove_left_front_reflection)
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,8 @@ def obstacle_points(points_lidar: np.ndarray, perception: PerceptionConfig,
     body = ObstacleMonitor(perception)._to_body(pts)
     if perception.remove_ground:
         body = remove_ground(body)
+    if perception.ignore_left_front_reflection:
+        body = remove_left_front_reflection(body)
     keep = ((body[:, 2] >= perception.z_min) & (body[:, 2] <= perception.z_max)
             & ~((np.abs(body[:, 0]) < cfg.self_x) & (np.abs(body[:, 1]) < cfg.self_y)))
     xy = body[keep, :2]

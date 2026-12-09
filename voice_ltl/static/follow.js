@@ -1,58 +1,47 @@
 const startButton = document.getElementById("follow-start");
 const stopButton = document.getElementById("follow-stop");
 const statusText = document.getElementById("follow-status");
-const standButton = document.getElementById("follow-stand");
 let currentSocket = null;
 let simulating = false;
 let standing = false;
 let stopping = false;
-// 声の操作の部品（follow_voice.js の FollowVoice）。声は足すもの：読めなかったときや、使う部品の
-// どれかが関数でないとき（古い follow_voice.js をキャッシュから読んだなど）は声の操作だけを止め、
-// 追尾のボタンはそのまま使う（ここで例外を出すと、ボタンが 1 つも動かず、設定も位置も読まない）。
-const VOICE_PARTS_USED = ["StartGate", "VoiceStatus", "VoiceSegmenter", "VoiceQueue", "sendVoice"];
-const voiceParts = VOICE_PARTS_USED.every((name) => typeof window.FollowVoice?.[name] === "function")
-  ? window.FollowVoice : null;
-// 開始ボタンが押せるかと、最後に押せなかった時刻か止めた時刻（follow_voice.js の StartGate）。
-// 「来て」は、言い始めてから答えが来るまでずっと開始ボタンが押せて、止めてもいないときだけ始める。
-// 部品が無いときは、何も覚えない門（声の操作は動かさない）。
-const startGate = voiceParts ? new voiceParts.StartGate() : { update() {}, stopped() {} };
 
 function updateButtons() {
   startButton.disabled = standing || stopping || currentSocket !== null;
-  standButton.disabled = startButton.disabled;
   stopButton.disabled = stopping;
-  startGate.update(!startButton.disabled);
 }
 
 async function loadConfig() {
   try {
     const config = await (await fetch("/api/config")).json();
-    document.getElementById("follow-mode").textContent =
-      config.sim ? "UWB 追尾・シミュレーション" : "UWB 追尾・障害物判定は Go2 本体";
+    document.getElementById("follow-mode").textContent = config.sim ? "シミュレーション" : "実機";
     simulating = config.sim;
-    document.getElementById("obstacle-label").textContent = simulating ? "障害物（点群）" : "LiDAR 点群（参考）";
     document.getElementById("sim-hint").hidden = !simulating;
     map.classList.toggle("sim-drag", simulating);
     if (config.camera) startCamera(config.sim);
-    if (!config.voice) voiceArea.hidden = true;
-    else if (!voiceParts) showVoiceStatus(VOICE_NO_PARTS, "error");   // マイクは使わない
-    else {
-      startListening();   // 待たない（マイクの許可を待つ間も位置を出す）
-      watchVoiceModel();
+    if (config.voice) {
+      document.getElementById("talk").hidden = false;
+      resumeListening();
     }
   } catch {
-    document.getElementById("follow-mode").textContent = "追尾のやり方: 読み取れません";
-    showMicStatus("声の操作の設定を読み取れません", "error");
+    document.getElementById("follow-mode").textContent = "接続なし";
   }
 }
 
-standButton.addEventListener("click", async () => {
+// 追尾開始：伏せ・おすわりなら立たせてから、追尾を始める
+startButton.addEventListener("click", async () => {
   standing = true;
   updateButtons();
-  statusText.textContent = "Go2 を立たせています…";
+  statusText.textContent = "立ち上がっています…";
   try {
-    const result = await (await fetch("/api/stand", { method: "POST" })).json();
-    if (!stopping) statusText.textContent = result.message;
+    const response = await fetch("/api/stand", { method: "POST" });
+    const result = await response.json();
+    if (stopping) return;
+    statusText.textContent = result.message;
+    if (response.ok) {
+      standing = false;
+      startFollow();
+    }
   } catch {
     if (!stopping) statusText.textContent = "立ち上がりを確認できませんでした";
   } finally {
@@ -61,9 +50,8 @@ standButton.addEventListener("click", async () => {
   }
 });
 
-// 開始ボタンと「来て」（声の操作）の中身
-function startFollowing() {
-  statusText.textContent = "Go2 の姿勢とセンサーを確認しています…";
+function startFollow() {
+  statusText.textContent = "確認中…";
   const socket = new WebSocket(`ws://${location.host}/ws/follow`);
   currentSocket = socket;
   updateButtons();
@@ -95,17 +83,15 @@ function startFollowing() {
   });
 }
 
-// 停止ボタンと「止まって」（声の操作）の中身
-async function stopFollowing() {
-  startGate.stopped();
+stopButton.addEventListener("click", async () => {
   const socket = currentSocket;
   currentSocket = null;
   stopping = true;
   updateButtons();
   socket?.close();
-  statusText.textContent = "歩行・旋回の停止を確認しています…";
+  statusText.textContent = "止まって伏せています…";
   try {
-    const response = await fetch("/api/stop", { method: "POST" });
+    const response = await fetch("/api/rest", { method: "POST" });
     const result = await response.json();
     statusText.textContent = result.message;
   } catch {
@@ -114,213 +100,235 @@ async function stopFollowing() {
     stopping = false;
     updateButtons();
   }
-}
-
-startButton.addEventListener("click", () => startFollowing());
-stopButton.addEventListener("click", () => stopFollowing());
-
-window.addEventListener("pagehide", () => {
-  startGate.stopped();
-  currentSocket?.close();
 });
 
-// 声の操作（「来て」「止まって」）：ページを開いたらすぐマイクを聞く（スイッチは無い）。声の区切りの
-// 切り出しと WAV は follow_voice.js（FollowVoice）、文字にして言葉を決めるのは PC（POST /api/voice）。
-// 「止まって」は PC がその場で止め、ページも停止ボタンと同じことをする。「来て」は開始ボタンが
-// 押せるときだけ、開始ボタンと同じことをする（言い始めてから答えが来るまでに止めたか、開始ボタンが
-// 押せない間があったら始めない）。声の失敗はこの欄に出すだけで、追尾のボタンはそのまま使える。
-// 答えからすることを決めるのも follow_voice.js（sendVoice）で、ここはボタンと欄をつなぐだけ。
-const voiceArea = document.getElementById("voice-area");
-const voiceStatus = document.getElementById("voice-status");
-const voiceHeard = document.getElementById("voice-heard");
-const VOICE_LISTENING = "聞いています";
-const VOICE_PRESS = "画面のどこかを押すと声の操作が始まります";
-const VOICE_NO_PARTS = "声の操作を使えません（声の部品を読み込めませんでした。ページを読み込み直してください）";
-let voiceResumeArmed = false;
+window.addEventListener("pagehide", () => currentSocket?.close());
 
-function showVoiceStatus(text, state) {
-  voiceStatus.textContent = text;
-  voiceStatus.dataset.state = state;
+// ---------------- 声で操作する（話すだけで聞き取る） ----------------
+// マイクの音の大きさで話し始めと終わりを見つけ、その区間を WAV にして /api/voice へ送る。
+// サーバーが書き起こし、止める言葉なら追尾を止めて座らせ、始める言葉なら立たせる。追尾はこのページが始める。
+// 話し始めの音が欠けないよう、見つける前の PRE_ROLL_S 秒も含める。送るのは 1 つずつ、話した順。
+const VAD = {
+  rate: 16000,          // 送る音のサンプリング周波数 [Hz]
+  preRollS: 0.35,       // 話し始めより前に含める長さ [s]
+  startMs: 80,          // 大きな音がこれだけ続いたら話し始め
+  endMs: 800,           // 小さな音がこれだけ続いたら話し終わり（ゆっくり・間をあけて話す人に合わせる）
+  minS: 0.3,            // これより短い区間は送らない
+  maxS: 5.0,            // 区間の長さの上限（指示は短いので、長い会話は切る）
+  ratio: 3.0,           // まわりの音（noise）の何倍で声とみなすか
+  floor: 0.01,          // 声とみなす大きさの下限（RMS）
+};
+const talk = document.getElementById("talk");
+const talkButton = document.getElementById("talk-button");
+const talkTitle = document.getElementById("talk-title");
+const voice = {
+  context: null, stream: null, node: null, on: false,
+  noise: 0.005, loud: 0, quiet: 0, speaking: false,
+  pre: [], preLength: 0, segment: [], segmentLength: 0,
+  queue: [], busy: false,
+};
+
+function setTalk(state, title) {
+  talk.dataset.state = state;
+  talkTitle.textContent = title;
 }
 
-// 声の欄（follow_voice.js の VoiceStatus：マイクの様子と PC のモデルが使えるかを合わせて出し、
-// 「いまは始められません」をしばらく重ねる）
-const voiceBoard = voiceParts ? new voiceParts.VoiceStatus(showVoiceStatus) : null;
-
-// マイクと音の処理の様子を声の欄に出す
-function showMicStatus(text, state) {
-  if (voiceBoard) voiceBoard.mic(text, state);
-  else showVoiceStatus(text, state);
-}
-
-function microphoneProblem(error) {
-  switch (error?.name) {
-    case "NotAllowedError":
-    case "SecurityError":
-      return "マイクの使用が許可されていません（アドレスバーの印からマイクを許可し、ページを読み込み直してください）";
-    case "NotFoundError":
-    case "OverconstrainedError":
-      return "マイクが見つかりません";
-    case "NotReadableError":
-    case "AbortError":
-      return "マイクを読み取れません（ほかのアプリが使っているかもしれません）";
-    default:
-      return `マイクを開けません（${error?.name || error}）`;
-  }
-}
-
-// Chrome はページを 1 回押すまで音の処理を止めることがある（自動再生の決まり）。最初に押されたとき
-// （捕まえる側で受ける）に再開する。タッチの画面では指を離したときが「押した」になるので pointerup も見る。
-function resumeOnFirstPress(context) {
-  if (voiceResumeArmed) return;
-  voiceResumeArmed = true;
-  const events = ["pointerdown", "pointerup", "keydown"];
-  const resume = () => context.resume().catch(() => {});
-  const resumed = () => {
-    if (context.state !== "running") return;
-    for (const name of events) window.removeEventListener(name, resume, true);
-    context.removeEventListener("statechange", resumed);
-    voiceResumeArmed = false;
-  };
-  for (const name of events) window.addEventListener(name, resume, true);
-  context.addEventListener("statechange", resumed);
+function idleTitle() {
+  return voice.on ? "聞き取り中" : "マイク オフ";
 }
 
 async function startListening() {
-  if (!navigator.mediaDevices?.getUserMedia || !window.AudioWorkletNode) {
-    showMicStatus("マイクが使えません：このブラウザでは録音できません（http://localhost で開いてください）", "error");
+  if (voice.on) return;
+  if (!navigator.mediaDevices || !window.AudioWorkletNode) {
+    setTalk("idle", "マイク非対応");
     return;
   }
-  showMicStatus("マイクの許可を待っています…", "waiting");
-  let stream;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-    });
-  } catch (error) {
-    showMicStatus(`マイクが使えません：${microphoneProblem(error)}`, "error");
-    return;
-  }
-  let context = null;
-  try {
-    context = new AudioContext();
-    await context.audioWorklet.addModule("/static/follow_voice_worklet.js");
-    const capture = new AudioWorkletNode(context, "follow-voice-capture",
-                                         { numberOfInputs: 1, numberOfOutputs: 0 });
-    const rate = context.sampleRate;
-    const segmenter = new voiceParts.VoiceSegmenter({
-      sampleRate: rate,
-      onSegment: (samples) => {
-        const endedAt = performance.now();
-        queueVoice({ samples, rate, endedAt, startedAt: endedAt - samples.length / rate * 1000 });
-      },
-    });
-    capture.port.onmessage = (event) => segmenter.push(event.data);
-    context.createMediaStreamSource(stream).connect(capture);
-    const showState = () => {
-      if (context.state === "running") {
-        showMicStatus(VOICE_LISTENING, "listening");
-      } else if (context.state === "suspended") {
-        showMicStatus(VOICE_PRESS, "waiting");
-        resumeOnFirstPress(context);
-      } else {
-        showMicStatus("マイクが使えません：音の処理が止まりました", "error");
-      }
-    };
-    context.addEventListener("statechange", showState);
-    showState();
-    stream.getAudioTracks()[0]?.addEventListener("ended", () => {
-      showMicStatus("マイクが使えません：マイクが外されました", "error");
-    });
-  } catch (error) {
-    for (const track of stream.getTracks()) track.stop();
-    context?.close().catch(() => {});
-    showMicStatus(`マイクが使えません：音の処理を始められません（${error?.message || error}）`, "error");
+    voice.stream ??= await navigator.mediaDevices.getUserMedia(
+      { audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    if (!voice.context) {
+      voice.context = new AudioContext();
+      await voice.context.audioWorklet.addModule("/static/voice-worklet.js");
+      voice.node = new AudioWorkletNode(voice.context, "capture");
+      voice.node.port.onmessage = (e) => onAudio(e.data);
+      voice.context.createMediaStreamSource(voice.stream).connect(voice.node);
+    }
+    await voice.context.resume();
+    if (voice.context.state !== "running") {
+      setTalk("idle", "クリックで開始");
+      return;
+    }
+    voice.on = true;
+    try { localStorage.setItem("follow-listen", "on"); } catch {}
+    talkButton.setAttribute("aria-pressed", "true");
+    setTalk("idle", idleTitle());
+  } catch {
+    setTalk("idle", "マイク未許可");
   }
 }
 
-// PC の音声認識のモデルが使えるか（GET /api/voice/state）を見て、声の欄に出す（読み込み中・使えない）。
-// 使えるまでは 2 秒ごと、使えるようになってからも 10 秒ごとに見る（追尾のページを起動し直すと、
-// 新しい PC はモデルを読み直す。開いたままのページを緑の「聞いています」のままにしない）。
-// 声の答えでモデルがまだ・もう使えないと分かったときも（showVoiceModel）、すぐ声の欄を戻す。
-const VOICE_MODEL_EVERY_MS = 2000;
-const VOICE_MODEL_READY_EVERY_MS = 10000;
-let voiceModelTimer = null;   // 次に見るタイマー（見ている間は null）
+function stopListening() {
+  voice.on = false;
+  voice.speaking = false;
+  voice.segment = [];
+  voice.segmentLength = 0;
+  voice.context?.suspend();
+  try { localStorage.setItem("follow-listen", "off"); } catch {}
+  talkButton.setAttribute("aria-pressed", "false");
+  if (!voice.busy) setTalk("idle", idleTitle());
+}
 
-async function watchVoiceModel() {
-  voiceModelTimer = null;
-  let ready = false;
+function onAudio(samples) {
+  if (!voice.on) return;
+  const rate = voice.context.sampleRate;
+  const ms = samples.length / rate * 1000;
+  let sum = 0;
+  for (const v of samples) sum += v * v;
+  const rms = Math.sqrt(sum / samples.length);
+  const threshold = Math.max(VAD.floor, voice.noise * VAD.ratio);
+  if (rms > threshold) {
+    voice.loud += ms;
+    voice.quiet = 0;
+  } else {
+    voice.quiet += ms;
+    voice.loud = 0;
+    if (!voice.speaking) voice.noise += 0.05 * (rms - voice.noise);   // まわりの音の大きさに慣れる
+  }
+
+  if (voice.speaking) {
+    voice.segment.push(samples);
+    voice.segmentLength += samples.length;
+    if (voice.quiet >= VAD.endMs || voice.segmentLength >= VAD.maxS * rate) {
+      voice.speaking = false;
+      const seconds = voice.segmentLength / rate;
+      if (seconds >= VAD.minS + VAD.preRollS) enqueue(wavBlob(voice.segment, rate));
+      voice.segment = [];
+      voice.segmentLength = 0;
+      if (!voice.busy) setTalk("idle", idleTitle());
+    }
+    return;
+  }
+  voice.pre.push(samples);
+  voice.preLength += samples.length;
+  while (voice.preLength - voice.pre[0].length >= VAD.preRollS * rate) {
+    voice.preLength -= voice.pre.shift().length;
+  }
+  if (voice.loud >= VAD.startMs) {
+    voice.speaking = true;
+    voice.segment = voice.pre;
+    voice.segmentLength = voice.preLength;
+    voice.pre = [];
+    voice.preLength = 0;
+    if (!voice.busy) setTalk("recording", "聞いています");
+  }
+}
+
+// 区間の音を 16 kHz・16 bit・モノラルの WAV にする（区間ごとの平均で間引く）
+function wavBlob(chunks, rate) {
+  const length = chunks.reduce((n, c) => n + c.length, 0);
+  const all = new Float32Array(length);
+  let offset = 0;
+  for (const c of chunks) { all.set(c, offset); offset += c.length; }
+  const step = rate / VAD.rate;
+  const count = Math.floor(length / step);
+  const view = new DataView(new ArrayBuffer(44 + count * 2));
+  const text = (at, s) => { for (let i = 0; i < s.length; i++) view.setUint8(at + i, s.charCodeAt(i)); };
+  text(0, "RIFF"); view.setUint32(4, 36 + count * 2, true); text(8, "WAVE");
+  text(12, "fmt "); view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, VAD.rate, true); view.setUint32(28, VAD.rate * 2, true);
+  view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  text(36, "data"); view.setUint32(40, count * 2, true);
+  for (let i = 0; i < count; i++) {
+    const from = Math.floor(i * step), to = Math.max(from + 1, Math.floor((i + 1) * step));
+    let v = 0;
+    for (let k = from; k < to; k++) v += all[k];
+    v = Math.max(-1, Math.min(1, v / (to - from)));
+    view.setInt16(44 + i * 2, v < 0 ? v * 0x8000 : v * 0x7fff, true);
+  }
+  return new Blob([view], { type: "audio/wav" });
+}
+
+function enqueue(blob) {
+  voice.queue.push(blob);
+  if (!voice.busy) sendNext();
+}
+
+async function sendNext() {
+  const blob = voice.queue.shift();
+  if (!blob) {
+    voice.busy = false;
+    setTalk(voice.speaking ? "recording" : "idle", voice.speaking ? "聞いています" : idleTitle());
+    return;
+  }
+  voice.busy = true;
+  setTalk("thinking", "認識中");
   try {
-    const response = await fetch("/api/voice/state", { signal: AbortSignal.timeout(1500) });
-    if (response.ok) {
-      const { state } = await response.json();
-      voiceBoard.model(state);
-      ready = state === "ready";
+    const response = await fetch("/api/voice", { method: "POST", body: blob });
+    const result = await response.json();
+    if (result.intent) {
+      talk.querySelector("#talk-sub").textContent = `「${result.text}」`;
+      statusText.textContent = result.message;
+      if (response.ok && result.intent === "come" && currentSocket === null && !stopping) startFollow();
+    } else if (result.text) {
+      talk.querySelector("#talk-sub").textContent = `「${result.text}」（指示なし）`;
     }
   } catch {
-    // 届かなければ、次にもう一度見る
+    talk.querySelector("#talk-sub").textContent = "送信できません";
+  } finally {
+    updateButtons();
+    sendNext();
   }
-  voiceModelTimer = setTimeout(watchVoiceModel, ready ? VOICE_MODEL_READY_EVERY_MS : VOICE_MODEL_EVERY_MS);
 }
 
-// 声の答えから、モデルがまだ・もう使えないと分かった（"loading"・"failed"）。すぐ声の欄を戻し、
-// 次は 10 秒を待たずに 2 秒後に見る（見ている最中なら、見終わったときに決める）
-function showVoiceModel(state) {
-  voiceBoard.model(state);
-  if (voiceModelTimer === null) return;
-  clearTimeout(voiceModelTimer);
-  voiceModelTimer = setTimeout(watchVoiceModel, VOICE_MODEL_EVERY_MS);
-}
+talkButton.addEventListener("click", () => (voice.on ? stopListening() : startListening()));
 
-// 送るのは 1 つずつ。送っている間に来た区切りは、順に待たせて送る（新しい 3 つまで。それより来たら、
-// 待っている中のいちばん古いものを捨てる。いまの言葉を優先する）
-let voiceQueue = null;
-
-// sendVoice（follow_voice.js）に渡す、このページのボタンと欄
-const voicePage = {
-  gate: startGate,
-  post: (body) => fetch("/api/voice", { method: "POST", headers: { "Content-Type": "audio/wav" }, body }),
-  startFollowing,
-  stopFollowing,
-  showHeard: (text) => { voiceHeard.textContent = text; },
-  showBusy: () => voiceBoard?.busy(),
-  showModel: showVoiceModel,
-};
-
-function queueVoice(segment) {
-  voiceQueue ??= new voiceParts.VoiceQueue((s) => voiceParts.sendVoice(voicePage, s), 3);
-  voiceQueue.push(segment);
+// 前回聞き取っていたなら、また始める。ブラウザが音を止めていれば、最初のクリックで始める。
+function resumeListening() {
+  let wanted = false;
+  try { wanted = localStorage.getItem("follow-listen") !== "off"; } catch {}
+  if (!wanted || talk.hidden) return;
+  startListening();
+  const once = () => { if (!voice.on) startListening(); };
+  window.addEventListener("pointerdown", once, { once: true });
+  window.addEventListener("keydown", once, { once: true });
 }
 
 const map = document.getElementById("follow-map");
+const uwbRelative = document.getElementById("uwb-relative");
 const go2Position = document.getElementById("go2-position");
 const uwbPosition = document.getElementById("uwb-position");
-const uwbRelative = document.getElementById("uwb-relative");
-const uwbChannel = document.getElementById("uwb-channel");
+const xy = ([x, y]) => `${x.toFixed(2)}, ${y.toFixed(2)}`;
 const degrees = (radians) => Math.round(radians * 180 / Math.PI);
-const xy = ([x, y]) => `x ${x.toFixed(2)} m, y ${y.toFixed(2)} m`;
 
 // 最後に描いた地図の座標変換（シミュレーションでクリック位置をオドメトリ座標に直す）
 let view = null;
 
-function drawPositions(go2, target, simTag = null, obstacles = null, heading = null) {
-  const w = map.clientWidth, h = map.clientHeight;
-  if (!w || !h) return;
+function prepareCanvas(canvas) {
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if (!w || !h) return null;
   const ratio = window.devicePixelRatio || 1;
   const width = Math.round(w * ratio), height = Math.round(h * ratio);
-  if (map.width !== width || map.height !== height) {
-    map.width = width;
-    map.height = height;
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
   }
-  const ctx = map.getContext("2d");
-  const css = getComputedStyle(map);
+  const ctx = canvas.getContext("2d");
+  const css = getComputedStyle(canvas);
   const color = (name) => css.getPropertyValue(name).trim();
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
   ctx.clearRect(0, 0, w, h);
   ctx.font = `12px ${color("--font")}`;
+  return { ctx, color, w, h };
+}
+
+function drawPositions(go2, target, simTag, heading, goal) {
+  const canvas = prepareCanvas(map);
+  if (!canvas) return;
+  const { ctx, color, w, h } = canvas;
   if (!go2) {
+    view = null;
     ctx.fillStyle = color("--muted");
-    ctx.fillText("Go2 の位置が届いていません", 16, 26);
+    ctx.fillText("Go2 の位置を待っています", 16, 26);
     return;
   }
 
@@ -348,20 +356,7 @@ function drawPositions(go2, target, simTag = null, obstacles = null, heading = n
   const origin = point(gx, gy);
   const tag = point(tx, ty);
 
-  // 点群の障害物：Go2 に近いほど目立つ色
-  if (obstacles?.points?.length) {
-    const near = color("--stop"), mid = color("--warn"), far = color("--edge");
-    const size = Math.max(3, Math.min(8, 0.1 * scale));
-    for (const [x, y] of obstacles.points) {
-      const [px, py] = point(x, y);
-      if (px < -size || py < -size || px > w + size || py > h + size) continue;
-      const d = Math.hypot(x - gx, y - gy);
-      ctx.fillStyle = d < 0.9 ? near : d < 1.5 ? mid : far;
-      ctx.fillRect(px - size / 2, py - size / 2, size, size);
-    }
-  }
-
-  // 追尾中に進もうとしている向き（障害物をよけるときはリモコンの方向からそれる）
+  // 追尾中に進もうとしている向き
   if (heading != null) {
     const len = Math.max(36, scale);
     const [ox, oy] = origin;
@@ -393,6 +388,20 @@ function drawPositions(go2, target, simTag = null, obstacles = null, heading = n
     ctx.lineTo(...tag);
     ctx.stroke();
     ctx.setLineDash([]);
+  }
+
+  // 追尾中に並ぼうとしている人の横の位置
+  if (goal) {
+    const [qx, qy] = point(...goal);
+    ctx.strokeStyle = color("--ok");
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(qx - 7, qy - 7);
+    ctx.lineTo(qx + 7, qy + 7);
+    ctx.moveTo(qx + 7, qy - 7);
+    ctx.lineTo(qx - 7, qy + 7);
+    ctx.stroke();
+    ctx.lineWidth = 1;
   }
 
   ctx.save();
@@ -436,51 +445,100 @@ function drawPositions(go2, target, simTag = null, obstacles = null, heading = n
   ctx.fillText(`${ruler} m`, 16, h - 22);
 }
 
-const obstacleRow = document.getElementById("obstacle-row");
-const obstacleInfo = document.getElementById("obstacle-info");
+const lidarMap = document.getElementById("lidar-map");
+const lidarRange = document.getElementById("lidar-range");
+const lidarStatus = document.getElementById("lidar-status");
+const lidarCount = document.getElementById("lidar-count");
+const lidarNearest = document.getElementById("lidar-nearest");
+const lidarClearance = document.getElementById("lidar-clearance");
+let latestObstacles = null;
 const direction = (radians) => {
   const angle = degrees(radians);
   return Math.abs(angle) <= 10 ? "正面" : `${angle > 0 ? "左" : "右"} ${Math.abs(angle)}°`;
 };
 
-function renderObstacles(data, disconnected) {
-  const shown = !disconnected && "obstacles" in data;
-  obstacleRow.hidden = !shown;
-  document.getElementById("cloud-hint").hidden = !shown;
-  if (!shown) return;
-  const o = data.obstacles;
-  obstacleInfo.style.color = "";
-  if (!o) {
-    obstacleInfo.textContent = "点群が届いていません";
-    obstacleInfo.style.color = "var(--warn)";
-    return;
+function drawLidar(obstacles) {
+  const canvas = prepareCanvas(lidarMap);
+  if (!canvas) return;
+  const { ctx, color, w, h } = canvas;
+  const range = Number(lidarRange.value);
+  const radius = Math.max(1, Math.min(w - 56, h - 52) / 2);
+  const cx = w / 2, cy = h / 2;
+  const scale = radius / range;
+  const ringStep = range / 2;
+
+  ctx.strokeStyle = color("--line-strong");
+  ctx.beginPath();
+  ctx.moveTo(cx - radius, cy);
+  ctx.lineTo(cx + radius, cy);
+  ctx.moveTo(cx, cy - radius);
+  ctx.lineTo(cx, cy + radius);
+  ctx.stroke();
+  ctx.setLineDash([3, 4]);
+  for (const meters of [ringStep, range]) {
+    ctx.beginPath();
+    ctx.arc(cx, cy, meters * scale, 0, 2 * Math.PI);
+    ctx.stroke();
   }
-  const free = o.front_free;
-  const front = free == null ? "前方に障害物なし"
-    : free < 0.3 ? `前方 ${free.toFixed(2)} m に障害物あり`
-    : `前方 ${free.toFixed(2)} m 先に障害物`;
-  const nearest = o.nearest == null ? "周りに障害物なし"
-    : `いちばん近い障害物 ${o.nearest.toFixed(2)} m（${direction(o.nearest_bearing)}）`;
-  obstacleInfo.textContent = `${front}・${nearest}`;
-  if (free != null && free < 0.3) obstacleInfo.style.color = "var(--stop-text)";
-  else if (free != null && free < 1.0) obstacleInfo.style.color = "var(--warn)";
+  ctx.setLineDash([]);
+
+  let count = 0;
+  const near = color("--stop"), far = color("--accent-text");
+  for (const [forward, left] of obstacles?.points ?? []) {
+    const distance = Math.hypot(forward, left);
+    if (distance > range) continue;
+    ctx.fillStyle = distance < 0.9 ? near : far;
+    ctx.fillRect(cx - left * scale - 1.5, cy - forward * scale - 1.5, 3, 3);
+    count++;
+  }
+  lidarCount.textContent = obstacles ? count.toLocaleString("ja-JP") : "—";
+
+  ctx.fillStyle = color("--muted");
+  ctx.textAlign = "center";
+  ctx.fillText("前", cx, cy - radius - 9);
+  ctx.fillText("後", cx, cy + radius + 18);
+  ctx.fillText("左", cx - radius - 14, cy + 4);
+  ctx.fillText("右", cx + radius + 14, cy + 4);
+  ctx.fillText(`${ringStep} m`, cx + ringStep * scale / Math.SQRT2, cy - ringStep * scale / Math.SQRT2 - 6);
+  ctx.fillStyle = color("--robot");
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - 10);
+  ctx.lineTo(cx - 7, cy + 7);
+  ctx.lineTo(cx + 7, cy + 7);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillText("Go2", cx, cy + 21);
+  ctx.textAlign = "start";
 }
 
+function renderLidar(obstacles, disconnected) {
+  latestObstacles = disconnected ? null : obstacles;
+  const cloud = latestObstacles;
+  const status = disconnected ? "通信断" : cloud
+    ? (cloud.points.length ? "障害物点群を受信中" : "受信中・障害物点なし")
+    : "点群を受信していません";
+  if (lidarStatus.textContent !== status) lidarStatus.textContent = status;
+  lidarNearest.textContent = cloud?.nearest == null ? "—"
+    : `${cloud.nearest.toFixed(2)} m ${direction(cloud.nearest_bearing)}`;
+  lidarClearance.textContent = !cloud ? "—" : cloud.front_free == null
+    ? "検知点なし" : `${cloud.front_free.toFixed(2)} m`;
+  drawLidar(cloud);
+}
+
+lidarRange.addEventListener("change", () => drawLidar(latestObstacles));
+
 function renderPositions(data, disconnected = false) {
-  const { go2 = null, uwb = null, sim_tag: simTag = null, obstacles = null, heading = null } = data;
-  renderObstacles(data, disconnected);
+  const { go2 = null, uwb = null, sim_tag: simTag = null, obstacles = null, heading = null, goal = null } = data;
+  renderLidar(obstacles, disconnected);
   const target = uwb?.position ?? null;
-  go2Position.textContent = go2 ? `${xy(go2)}、向き ${degrees(go2[2])}°` : "未受信";
-  uwbPosition.textContent = disconnected ? "サーバーとの通信が途切れました"
-    : target ? xy(target)
-    : uwb?.error ? `UWB エラー（${uwb.error}）`
-    : uwb?.distance != null ? "Go2 の位置待ち" : "測位データなし";
+  go2Position.textContent = go2 ? `${xy(go2)} m ・ ${degrees(go2[2])}°` : "未受信";
+  uwbPosition.textContent = target ? `${xy(target)} m` : "—";
   const angle = uwb?.bearing != null ? degrees(uwb.bearing) : 0;
-  uwbRelative.textContent = uwb?.distance != null
-    ? `${uwb.distance.toFixed(2)} m、${angle === 0 ? "正面" : `${angle > 0 ? "左" : "右"} ${Math.abs(angle)}°`}`
-    : "—";
-  uwbChannel.textContent = uwb?.channel ?? "—";
-  drawPositions(go2, target, simTag, obstacles, heading);
+  uwbRelative.textContent = disconnected ? "通信断"
+    : uwb?.distance != null
+      ? `${uwb.distance.toFixed(1)} m ${Math.abs(angle) <= 5 ? "正面" : `${angle > 0 ? "左" : "右"} ${Math.abs(angle)}°`}`
+    : uwb?.error ? `エラー ${uwb.error}` : "測位なし";
+  drawPositions(go2, target, simTag, heading, goal);
 }
 
 // シミュレーション：地図のクリック・ドラッグでにせ UWB リモコンを動かす（送るのは 10 Hz まで）
@@ -542,8 +600,8 @@ function showCameraMessage(text) {
 function startCamera(sim) {
   document.getElementById("camera-card").hidden = false;
   const missing = sim
-    ? "映像がありません。Gazebo を GO2_SIM_CAMERA=1 で起動するとカメラが付きます（偽の Go2 には映像がありません）。"
-    : "映像がありません。Go2 の動画サービスから画像が届いていません。";
+    ? "映像なし（Gazebo を GO2_SIM_CAMERA=1 で起動）"
+    : "映像なし";
   async function update() {
     if (document.hidden) {
       setTimeout(update, 1000);
@@ -561,10 +619,10 @@ function startCamera(sim) {
         if (cameraUrl) URL.revokeObjectURL(cameraUrl);
         cameraUrl = url;
       } else {
-        showCameraMessage(`映像を読み込めません（${response.status}）`);
+        showCameraMessage(`映像エラー（${response.status}）`);
       }
     } catch {
-      showCameraMessage("サーバーとの通信が途切れました");
+      showCameraMessage("通信断");
     } finally {
       setTimeout(update, 200);
     }

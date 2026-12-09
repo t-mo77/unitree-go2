@@ -193,3 +193,6 @@ button { font: inherit; color: inherit; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* 追尾ページ：聞き取りがオフのときの話すボタン */
+.talk-button[aria-pressed="false"] { background: var(--muted); box-shadow: none; }

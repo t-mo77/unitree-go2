@@ -5,6 +5,7 @@ import pytest
 
 from go2_nl_control.perception import PerceptionConfig
 from voice_ltl.avoid import AvoidConfig, choose_heading, free_length, obstacle_points
+from voice_ltl.perception_config import perception_config
 
 
 def square(cx, cy, size=0.45, step=0.05):
@@ -58,3 +59,17 @@ def test_obstacle_points_keep_obstacle_heights_and_drop_own_body():
                       [np.nan, 0, 0]])
     pts = obstacle_points(lidar, cfg)
     assert pts.shape == (1, 2) and pts[0] == pytest.approx([1.3, 0.0])
+
+
+def test_follow_map_excludes_left_front_reflection_at_its_measured_height():
+    env = {"GO2_LIDAR_PROFILE": "go2"}
+    base = perception_config(env)
+    cfg = perception_config(env, ignore_left_front_reflection=True)
+    assert not perception_config({}, ignore_left_front_reflection=True).ignore_left_front_reflection
+    body = np.array([[.31, .27, -.19], [.35, .27, 0.0], [.45, 0, 0], [-.31, -.27, -.19]])
+    c, s = math.cos(cfg.lidar_pitch), math.sin(cfg.lidar_pitch)
+    rotation = np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
+    lidar = (body - [cfg.lidar_x, 0, cfg.lidar_z]) @ rotation
+
+    assert len(obstacle_points(lidar, base)) == 4
+    np.testing.assert_allclose(obstacle_points(lidar, cfg), [[-.30, -.25], [.35, .25], [.45, 0]])
