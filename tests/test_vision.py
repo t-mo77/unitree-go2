@@ -5,8 +5,8 @@ import logging
 
 import pytest
 
-from tests.test_llm import _Resp
-from voice_ltl.llm import LLMError
+from tests.test_openrouter import _Resp
+from voice_ltl.openrouter import OpenRouterError
 from voice_ltl.vision import (DEFAULT_MODEL, VERDICT_SCHEMA, FakeVision, OpenRouterVision, Verdict,
                               VisionError, make_vision, openrouter_vision)
 
@@ -102,7 +102,7 @@ def test_other_http_error_names_the_code():
 
 
 def test_connection_error_keeps_its_message():
-    judge = OpenRouterVision("k", "m", post=fake_post({}, raises=LLMError("OpenRouter につながりません")))
+    judge = OpenRouterVision("k", "m", post=fake_post({}, raises=OpenRouterError("connection", "OpenRouter につながりません")))
     with pytest.raises(VisionError, match="OpenRouter につながりません"):
         judge(IMAGE, "image/jpeg")
 

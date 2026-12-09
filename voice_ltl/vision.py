@@ -4,22 +4,18 @@
 API キーも出さない（相手の返事にそれが混じっていても伏せる）。
 """
 import base64
-import json
 import logging
-import re
 from dataclasses import dataclass
 from typing import Callable, Mapping
 
-from voice_ltl.llm import (MSG_REDACTED, OPENROUTER_URL, _FENCE, LLMError, _matches_schema, _post,
-                           _redacted_head)
+from voice_ltl.openrouter import (MSG_BAD_KEY, MSG_UNREADABLE, OPENROUTER_URL, OpenRouterError, ask_json,
+                                  post_http)
 
 log = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "google/gemini-3-flash-preview"
 FAKE_LABEL = "偽物（画像の名前で判断）"
 DESCRIPTION_MAX = 200
-MSG_UNREADABLE = "AI の答えが読めませんでした"
-MSG_BAD_KEY = "OpenRouter の API キーが使えません（env.txt の OPENROUTER_API_KEY）"
 
 VERDICT_SCHEMA = {
     "type": "object",
@@ -32,21 +28,19 @@ VERDICT_SCHEMA = {
     "additionalProperties": False,
 }
 
-PROMPT = """あなたは、一人暮らしの高齢者の家で見守りをするロボット犬の目です。
-写真は、床から 30 cm ほどの高さにあるロボットの前のカメラで撮ったものです。
-写っている人が「床に倒れていて、自分で起き上がれなさそうか」を判断してください。
+PROMPT = """あなたは、高齢者を家や外出先で見守るロボット犬の目です。
+写真は、床や地面から 30 cm ほどの高さにあるロボットの前のカメラで撮ったものです。
+写っている人が「床や地面に倒れていて、自分で起き上がれなさそうか」を判断してください。
 
 次の JSON だけを返してください。
 - person_visible：人が写っていれば true、いなければ false。
 - fallen_likelihood：床に倒れている見込み（0 から 1）。答えへの自信ではなく、倒れている見込みの高さ。
-  - 床に横たわって動けなさそう、うつ伏せ・横向きで床に伸びている、家具のそばで崩れ落ちている：高く（0.7 以上）。
+  - 床や地面に横たわって動けなさそう、うつ伏せ・横向きで伸びている、家具や壁のそばで崩れ落ちている：高く（0.7 以上）。
   - ベッドやソファで寝ている、床に座っている、ストレッチや体操をしている、立っている・歩いている：低く（0.2 以下）。
   - 写りが悪い・体の一部しか見えないなど、迷うとき：中くらい（0.4〜0.6）。
   - 人が写っていなければ 0。
-- description：家族に送る日本語 1〜2 文。どこで（台所の床、廊下など）、どんな姿勢か。人がいなければ「人は写っていません」。
+- description：家族に送る日本語 1〜2 文。どこで（台所の床、歩道など）、どんな姿勢か。人がいなければ「人は写っていません」。
 """
-
-_DATA_URL = re.compile(r"data:[^\"'\s,;]*;base64,[A-Za-z0-9+/=]+")
 
 
 @dataclass(frozen=True)
@@ -63,9 +57,7 @@ class VisionError(Exception):
 Judge = Callable[[bytes, str], Verdict]   # (画像のバイト列, Content-Type) -> Verdict
 
 
-def _verdict(value) -> Verdict:
-    if not isinstance(value, dict) or not _matches_schema(value, VERDICT_SCHEMA):
-        raise VisionError(MSG_UNREADABLE)
+def _verdict(value: dict) -> Verdict:
     likelihood = float(value["fallen_likelihood"])
     if not 0.0 <= likelihood <= 1.0:
         raise VisionError(MSG_UNREADABLE)
@@ -76,7 +68,7 @@ def _verdict(value) -> Verdict:
 class OpenRouterVision:
     """OpenRouter の画像対応モデルに 1 枚ずつ聞く。"""
 
-    def __init__(self, api_key: str, model: str, timeout_s: float = 30.0, post=_post,
+    def __init__(self, api_key: str, model: str, timeout_s: float = 30.0, post=post_http,
                  url: str = OPENROUTER_URL):
         self.api_key = api_key
         self.model = model
@@ -84,48 +76,17 @@ class OpenRouterVision:
         self.post = post
         self.url = url
 
-    def _safe_head(self, text: str | None) -> str:
-        """ログ用：相手の返事の先頭。画像の data URL と API キーは伏せる。"""
-        text = _DATA_URL.sub("data:…", text or "")
-        if self.api_key:
-            text = text.replace(self.api_key, MSG_REDACTED)
-        return _redacted_head(text)
-
     def __call__(self, image: bytes, content_type: str) -> Verdict:
         url = f"data:{content_type};base64,{base64.b64encode(image).decode()}"
-        body = {
-            "model": self.model,
-            "temperature": 0,
-            "messages": [{"role": "user", "content": [
-                {"type": "text", "text": PROMPT},
-                {"type": "image_url", "image_url": {"url": url}},
-            ]}],
-            "response_format": {"type": "json_schema", "json_schema": {
-                "name": "fall_verdict", "strict": True, "schema": VERDICT_SCHEMA}},
-            "provider": {"require_parameters": True},
-        }
-        headers = {"Authorization": f"Bearer {self.api_key}", "X-Title": "go2-voice-ltl"}
+        content = [{"type": "text", "text": PROMPT}, {"type": "image_url", "image_url": {"url": url}}]
         try:
-            resp = self.post(self.url, headers, body, self.timeout_s)
-        except LLMError as exc:          # つながらない・時間切れ
-            raise VisionError(str(exc)) from None
-        if resp.status_code in (401, 403):
-            raise VisionError(MSG_BAD_KEY)
-        if resp.status_code != 200:
-            log.warning("OpenRouter（画像）HTTP %s: %s", resp.status_code, self._safe_head(resp.text))
-            raise VisionError(f"画像の判断に失敗しました（HTTP {resp.status_code}）")
-        try:
-            content = resp.json()["choices"][0]["message"]["content"]
-            m = _FENCE.match(content)
-            value = json.loads(m.group(1) if m else content)
-        except (TypeError, ValueError, KeyError, IndexError):
-            log.warning("OpenRouter（画像）の返事: %s", self._safe_head(resp.text))
-            raise VisionError(MSG_UNREADABLE) from None
-        try:
-            return _verdict(value)
-        except VisionError:
-            log.warning("OpenRouter（画像）の返事の形が違います: %s", self._safe_head(resp.text))
-            raise
+            value = ask_json(self.api_key, self.model, content, VERDICT_SCHEMA, "fall_verdict",
+                             self.timeout_s, post=self.post, url=self.url)
+        except OpenRouterError as exc:
+            if exc.kind == "http":
+                raise VisionError(f"画像の判断に失敗しました（HTTP {exc.status}）") from None
+            raise VisionError(str(exc)) from None   # 鍵・読めない・つながらない は、その文のまま
+        return _verdict(value)
 
 
 class FakeVision:

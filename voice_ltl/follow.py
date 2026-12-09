@@ -39,7 +39,10 @@ from go2_nl_control.executor import STOP, Command
 from sim.human import WALK_SPEED
 from voice_ltl.camera import SimCamera, VideoHubCamera
 from voice_ltl.avoid import AvoidConfig, choose_heading, follow_cloud_points, free_length
+from voice_ltl.follow_fall import (add_fall_routes, check_fall_settings, fall_enabled, fall_loop, make_fall_check,
+                                  reply_message)
 from voice_ltl.follow_settings_store import FollowSettingsStore, follow_settings_path
+from voice_ltl.still_images import StillCamera, load_still_images, placeholder_images
 from voice_ltl.perception_config import perception_config
 from voice_ltl.ros_link import LIDAR_TOPIC, STATE_TIMEOUT, STATE_TOPIC, RosLink
 from voice_ltl.server import (MAX_AUDIO_BYTES, STATIC, LocalOnly, listen_address, sim_mode, ui_port,
@@ -1308,7 +1311,9 @@ class SimTools:
         return self.tag.place(x, y)
 
 
-def create_follow_app(track, page_port, positions, sim=None, camera=None, transcribe=None, *, settings_store=None):
+def create_follow_app(track, page_port, positions, sim=None, camera=None, transcribe=None, fall=None, *,
+                      settings_store=None):
+    """fall：倒れの確かめ（follow_fall.FallCheck）。あれば、その API と、返事を待つ間の声の扱いを足す。"""
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(LocalOnly, page_port=page_port)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -1329,7 +1334,7 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, transc
     @app.get("/api/config")
     def config():
         flags = {"control": "own", "sim": sim is not None, "camera": camera is not None,
-                 "voice": transcribe is not None}
+                 "voice": transcribe is not None, "fall": fall is not None}
         if sim_human:
             flags["sim_human"] = True
         return flags
@@ -1404,12 +1409,19 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, transc
         """
         if transcribe is None:
             return JSONResponse({"message": "音声認識が使えません"}, status_code=503)
+        # 「大丈夫ですか？」の返事を受ける間に届いた声は、書き起こしの間に時間切れになっても返事として扱う
+        reply = fall is not None and await run_in_threadpool(fall.listening)
         body = bytearray()
         async for chunk in request.stream():
             body += chunk
             if len(body) > MAX_AUDIO_BYTES:
                 raise HTTPException(413, f"音声が大きすぎます（{MAX_AUDIO_BYTES // 2**20} MB まで）")
         text = await run_in_threadpool(transcribe, bytes(body))
+        if reply or (fall is not None and await run_in_threadpool(fall.listening)):
+            # 返事を受ける間は、聞こえた言葉をすべて返事として扱う。
+            # 倒れた人の「待って、助けて」で追尾が止まり、見守りが消えないように（止めるのは画面のボタン）。
+            verdict = await run_in_threadpool(fall.hear, text)
+            return {"text": text, "intent": None, "message": reply_message(verdict)}
         intent = voice_intent(text)
         result = {"text": text, "intent": intent}
         try:
@@ -1554,6 +1566,8 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, transc
         except (WebSocketDisconnect, OSError, RuntimeError):
             pass
 
+    if fall is not None:
+        add_fall_routes(app, fall)
     return app
 
 
@@ -1564,6 +1578,42 @@ def _preload(transcriber):
         log.exception("音声認識のモデルを読み込めません")
 
 
+WATCH_SAMPLES = Path(__file__).resolve().parents[1] / "watch_samples"   # 利用者の写真（git に入らない）
+
+
+def follow_kind(env, simulating):
+    """実機は robot。シミュレーションは SIM_KIND（fake・gazebo。空なら fake）。違えば ValueError。"""
+    if not simulating:
+        return "robot"
+    raw = env.get("SIM_KIND") or ""
+    kind = raw.strip().lower() or "fake"
+    if kind not in ("fake", "gazebo"):
+        raise ValueError(f"SIM_KIND は fake か gazebo にしてください（今: {raw!r}）")
+    return kind
+
+
+def follow_camera(kind, node, still=True):
+    """偽の Go2 には画像が無いので、倒れの確かめが有効（still）なら、選べる絵を返すカメラにする。
+    初めは「立っている人」（追尾を試すだけの人に、いきなり声かけが始まらないように）。"""
+    if kind == "fake" and still:
+        return StillCamera({**placeholder_images(), **load_still_images(WATCH_SAMPLES)}, "standing_person")
+    return SimCamera(node) if kind in ("fake", "gazebo") else VideoHubCamera()
+
+
+def start_fall_check(kind, track, camera):
+    """倒れの確かめを作って裏で動かす。(確かめ か None, 止める Event)。作れなければ追尾だけで動く。"""
+    stop = threading.Event()
+    try:
+        fall = make_fall_check(os.environ, kind, track, camera)
+    except Exception as exc:
+        log.error("倒れの確かめは使えません（%s: %s）。追尾だけで動きます", type(exc).__name__, exc)
+        return None, stop
+    if fall is not None:
+        threading.Thread(target=fall_loop, args=(fall, stop), name="go2-follow-fall", daemon=True).start()
+        log.info("倒れの確かめ：AI は %s", fall.vision_label)
+    return fall, stop
+
+
 def main():
     logging.basicConfig(level=logging.INFO)
     try:
@@ -1571,7 +1621,9 @@ def main():
         page_port = ui_port(os.environ)
         wait_s = wait_ready_seconds(os.environ)
         simulating = sim_mode(os.environ)
-        gazebo_human = simulating and os.environ.get("SIM_KIND") == "gazebo"
+        kind = follow_kind(os.environ, simulating)
+        check_fall_settings(os.environ, kind)
+        gazebo_human = kind == "gazebo"
         perception = perception_config()
         map_perception = perception_config(ignore_left_front_reflection=not simulating)
         store = FollowSettingsStore(follow_settings_path(os.environ, simulating, Path(__file__).resolve().parents[1]))
@@ -1594,12 +1646,18 @@ def main():
                                       lidar_defaults=lidar_defaults, gazebo_human=gazebo_human)) as positions,
               closing(SpinningLink(link)) as spinning):
             with (closing(WalkToUwb(spinning, positions, cfg=walk, side=side, gazebo_follow=gazebo_human)) as track,
-                  closing(SimCamera(positions.node) if simulating else VideoHubCamera()) as camera):
+                  closing(follow_camera(kind, positions.node, still=fall_enabled(os.environ))) as camera):
                 sim = SimTools(positions.fake.tag, positions.fake if gazebo_human else None) if simulating else None
-                log.info("UWB 追尾のページ: http://localhost:%d", page_port)
-                uvicorn.run(create_follow_app(track, page_port, positions, sim, camera, transcriber,
-                                               settings_store=store),
-                            host=host, port=port, timeout_graceful_shutdown=2)
+                fall, fall_stop = start_fall_check(kind, track, camera)
+                try:
+                    log.info("UWB 追尾のページ: http://localhost:%d", page_port)
+                    uvicorn.run(create_follow_app(track, page_port, positions, sim, camera, transcriber, fall,
+                                                  settings_store=store),
+                                host=host, port=port, timeout_graceful_shutdown=2)
+                finally:
+                    fall_stop.set()
+                    if fall is not None:
+                        fall.close()
     except RuntimeError as exc:
         raise SystemExit(str(exc)) from None
     except KeyboardInterrupt:
