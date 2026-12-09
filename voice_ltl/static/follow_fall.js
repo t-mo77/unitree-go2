@@ -29,6 +29,7 @@
   `;
   const $ = {};
   let spokenUpTo = null;     // 開いたときに残っていた古い声は読まない
+  let lastInstance = null;   // 読み上げの番号を出しているサーバー（立ち上げ直すと変わる）
   let shownShot = null;
   let shownAlerts = "";
   let shownNames = "";
@@ -96,11 +97,20 @@
                 el("div", "ffall-meta", "連絡（モック）"), $.alerts, $.ack, $.cameraRow, $.note);
   }
 
-  function speak(items) {
-    if (spokenUpTo === null) {
-      spokenUpTo = items.reduce((m, it) => Math.max(m, it.id), 0);
+  function speak(items, state) {
+    if (state === "off") {            // 止めたら黙る（言いかけもやめる）
+      if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+      spokenUpTo = items.reduce((m, it) => Math.max(m, it.id), spokenUpTo || 0);
       return;
     }
+    const instance = items.length ? items[items.length - 1].instance : lastInstance;
+    if (spokenUpTo === null) {
+      spokenUpTo = items.reduce((m, it) => Math.max(m, it.id), 0);
+      lastInstance = instance;
+      return;
+    }
+    if (instance && lastInstance && instance !== lastInstance) spokenUpTo = 0;   // サーバーの立ち上げ直し
+    lastInstance = instance;
     for (const it of items) {
       if (it.id <= spokenUpTo) continue;
       spokenUpTo = it.id;
@@ -145,7 +155,7 @@
       }
       if (document.activeElement !== $.camera) $.camera.value = s.camera.current;
     }
-    speak(s.say || []);
+    speak(s.say || [], s.state);
   }
 
   function connect() {

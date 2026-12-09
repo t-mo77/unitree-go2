@@ -118,3 +118,31 @@ def test_config_says_fall_and_page_loads_the_script():
 def test_fall_api_needs_the_page_origin():
     check, _ = real_check()
     assert client(Mock(), check, origin=None).post("/api/fall/ack").status_code == 403
+
+
+def test_voice_heard_while_listening_counts_even_if_the_window_closed_during_transcription():
+    track = Mock()
+    fall = Mock()
+    state = SimpleNamespace(transcribed=False)
+
+    def transcribe(audio):
+        state.transcribed = True                        # 書き起こしの間に、返事を待つ時間が終わる
+        return "待って、助けて"
+    fall.listening.side_effect = lambda: not state.transcribed
+    fall.hear.return_value = ReplyVerdict("help", "x", "words")
+    c = client(track, fall, transcribe=transcribe)
+    assert c.post("/api/voice", content=b"audio").json()["intent"] is None
+    fall.hear.assert_called_once()
+    track.stop.assert_not_called()
+
+
+def test_follow_camera_and_kind():
+    node = Mock()
+    cam = follow.follow_camera("fake", node, still=True)
+    assert isinstance(cam, StillCamera) and cam.current() == "standing_person"
+    assert not isinstance(follow.follow_camera("fake", node, still=False), StillCamera)
+    assert follow.follow_kind({"SIM_KIND": " Gazebo "}, True) == "gazebo"
+    assert follow.follow_kind({}, False) == "robot"
+    import pytest
+    with pytest.raises(ValueError):
+        follow.follow_kind({"SIM_KIND": "gazeb0"}, True)

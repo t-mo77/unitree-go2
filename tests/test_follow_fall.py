@@ -336,3 +336,137 @@ def test_own_voice_is_not_a_reply(text):
 def test_real_ok_replies_are_not_taken_for_own_voice(text):
     rig = asking_rig(replies=[ReplyVerdict("ok", "大丈夫と言っている", "ai")])
     assert rig.check.hear(text).kind == "ok" and rig.state() == "watching"
+
+
+# ---------------- 最終確認で見つかった穴 ----------------
+
+class SlowJudge:
+    """答えるあいだに時計を進める AI（画像）。"""
+
+    def __init__(self, rig, script, seconds):
+        self.rig, self.inner, self.seconds = rig, ScriptedJudge(script), seconds
+
+    def __call__(self, image, kind):
+        self.rig.t += self.seconds
+        return self.inner(image, kind)
+
+
+def test_reply_window_counts_from_after_the_ai_and_the_question():
+    rig = Rig(script=[0.9, 0.9])
+    rig.check.judge = SlowJudge(rig, [0.9, 0.9], 10.0)     # 画像の AI に 10 秒かかる
+    rig.stop_here()
+    rig.run(3.2)
+    assert rig.state() == "asking"
+    assert rig.snap()["reply_left"] >= 15.0                # AI の 10 秒で削られない
+    rig.run(14)
+    assert rig.state() == "asking"
+
+
+def test_reply_window_waits_for_the_question_to_be_spoken():
+    spk = RecordingSpeaker()
+    spk.estimate = lambda name: 6.0                        # 言い終えるまで 6 秒
+    rig = asking_rig(speakers=[spk])
+    assert rig.snap()["reply_left"] == pytest.approx(21.0, abs=0.5)
+
+
+def test_help_during_the_photo_after_silence_still_alerts():
+    rig = Rig(script=[0.9, 0.3], replies=[])
+    rig.stop_here()
+    rig.run(3.2)
+    rig.run(15.2)                                          # 時間切れ → 撮り直し中
+    assert rig.check.listening()
+    rig.check.hear("助けて")
+    assert rig.state() == "alerted" and len(rig.notifier.sent) == 1
+
+
+def test_help_shortly_after_a_silent_not_fallen_check_still_alerts():
+    rig = Rig(script=[0.9, 0.3])
+    rig.stop_here()
+    rig.run(19)
+    assert rig.state() == "watching"                       # 返事なし・倒れていない
+    assert rig.check.listening()                           # 少しの間は遅れた返事を受ける
+    rig.check.hear("助けて")
+    assert rig.state() == "alerted"
+    rig2 = Rig(script=[0.9, 0.3])
+    rig2.stop_here()
+    rig2.run(19 + 10)
+    assert not rig2.check.listening()
+
+
+def test_slow_reply_ai_answer_still_counts_after_the_window_moves_on():
+    rig = Rig(script=[0.9, 0.3])
+    rig.stop_here()
+    rig.run(3.2)
+
+    def slow_reply(text):
+        rig.run(16)                                        # 判断の間に時間切れ・撮り直しへ
+        return ReplyVerdict("help", "足が痛い", "ai")
+    rig.check.reply_judge = slow_reply
+    rig.check.hear("足が痛いです")
+    assert rig.state() == "alerted"
+
+
+def test_echo_and_reply_in_one_segment():
+    rig = asking_rig(replies=[ReplyVerdict("ok", "大丈夫と言っている", "ai")])
+    rig.check.hear("大丈夫ですか？聞こえたら、返事をしてください。大丈夫です")
+    assert rig.reply.calls == ["大丈夫です"] and rig.state() == "watching"
+    rig2 = asking_rig()
+    rig2.check.hear("大丈夫ですか？聞こえたら、返事をしてください。助けて")
+    assert rig2.state() == "alerted"
+
+
+def test_person_walks_during_the_ai_answer():
+    rig = Rig()
+
+    def judge(image, kind):
+        rig.track.person.walking = True                    # 答えを待つ間に立ち上がって歩き出した
+        return ScriptedJudge([0.9])(image, kind)
+    rig.check.judge = judge
+    rig.stop_here()
+    rig.run(3.5)
+    assert rig.state() == "watching" and rig.speaker.said == []
+
+
+def test_stop_cancels_the_speakers():
+    spk = RecordingSpeaker()
+    spk.cancelled = 0
+    spk.cancel = lambda: setattr(spk, "cancelled", spk.cancelled + 1)
+    rig = asking_rig(speakers=[spk])
+    rig.track.owner = None
+    rig.run(0.2)
+    assert spk.cancelled >= 1
+
+
+def test_do_not_ask_again_and_again_while_resting():
+    rig = Rig(script=[0.9] + [0.5] * 20, replies=[ReplyVerdict("ok", "大丈夫と言っている", "ai")])
+    rig.stop_here()
+    rig.run(3.2)
+    rig.check.hear("大丈夫です")
+    rig.run(120)                                           # 休んでいる。見込み 0.5 が続く
+    assert rig.speaker.said == ["are_you_ok"]
+
+
+def test_ask_again_when_clearly_fallen_after_a_while():
+    rig = Rig(script=[0.9] + [0.9] * 20, replies=[ReplyVerdict("ok", "大丈夫と言っている", "ai")])
+    rig.stop_here()
+    rig.run(3.2)
+    rig.check.hear("大丈夫です")
+    rig.run(50)
+    assert rig.speaker.said == ["are_you_ok"]              # すぐには聞き直さない
+    rig.run(40)
+    assert rig.speaker.said.count("are_you_ok") == 2        # しばらくして、はっきり倒れていそうなら聞き直す
+
+
+def test_confirm_photo_failure_after_silence_alerts():
+    rig = Rig(script=[0.9, VisionError("AI の答えが読めませんでした")])
+    rig.stop_here()
+    rig.run(19)
+    assert rig.state() == "alerted"
+    assert "写真では確かめられませんでした" in rig.notifier.sent[0].description
+
+
+def test_page_speaker_items_carry_the_instance():
+    a, b = PageSpeaker(), PageSpeaker()
+    a.say("are_you_ok")
+    b.say("are_you_ok")
+    assert a.recent()[0]["instance"] != b.recent()[0]["instance"]

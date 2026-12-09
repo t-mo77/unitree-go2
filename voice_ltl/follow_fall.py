@@ -12,15 +12,17 @@ AI に聞く。倒れていそうなら「大丈夫ですか？」と声を出�
 - 声のページ（llm.py・session.py・server.py）には頼らない（PR #10 で消える予定のため）。
 """
 import logging
+import math
 import threading
 import time
+import uuid
 from collections import deque
 from dataclasses import dataclass
 from typing import Callable, Mapping
 
 from voice_ltl.env_numbers import env_number, positive_seconds, ratio
 from voice_ltl.notify import Alert, MockNotifier, Notifier
-from voice_ltl.reply_judge import ReplyVerdict, judge_reply, make_reply_judge, normalize
+from voice_ltl.reply_judge import ReplyVerdict, judge_reply, make_reply_judge, normalize, urgent_help
 from voice_ltl.still_images import StillCamera
 from voice_ltl.vision import FakeVision, Judge, Verdict, VisionError, make_vision
 
@@ -35,18 +37,27 @@ MSG_ASKING = "倒れているかもしれません。声をかけて、返事を
 MSG_SILENT_NOT_FALLEN = "返事はありませんでしたが、倒れていないようです"
 MSG_FAKE_VISION_REFUSED = "Gazebo と実機では偽の AI は使えません（env.txt の WATCH_VISION=openrouter）"
 MSG_NO_GO2_SPEAKER = "Go2 のスピーカーが使えません。"
+MSG_ECHO = "Go2 の声を拾ったようです（返事として扱いません）"
 REASON_NO_REPLY = "返事がありません"
-
+REASON_NO_PHOTO = "返事がありません（写真では確かめられませんでした）"
+LATE_REPLY_S = 8.0     # 返事が無く「倒れていない」とした後も、この秒数は遅れて届いた返事を受ける
+ASK_AGAIN_S = 60.0     # 「大丈夫」などで済んだあと、同じ止まりの間に聞き直すまでの秒数
 
 # Go2 やページが話した声を、追従のページのマイク（いつも聞いている）が拾うことがある。
-# それを返事にすると、問いかけの「大丈夫」で連絡が消えるので、問いかけ・知らせの言い回しを含む文は除く。
-_OWN_PHRASES = tuple(normalize(p) for p in ("聞こえたら", "返事をして", "ご家族に連絡"))
-_OWN_QUESTION = normalize("大丈夫ですか")
+# それを返事にすると、問いかけの「大丈夫」で連絡が消えるので、問いかけ・知らせの言い回しは取り除き、
+# 残った部分だけを返事として判断する（「…返事をしてください。助けて」の「助けて」は残る）。
+_OWN_TEXTS = sorted({normalize(t) for t in (
+    "大丈夫ですか？ 聞こえたら、返事をしてください。", "聞こえたら、返事をしてください", "大丈夫ですか",
+    "聞こえたら", "返事をしてください", "返事をして", "ご家族に連絡しました", "ご家族に連絡")},
+    key=len, reverse=True)
 
 
-def own_voice(text: str) -> bool:
+def strip_own_voice(text: str) -> str:
+    """問いかけ・知らせの言い回しを取り除いた残り（normalize した文）。空なら Go2 の声だけ。"""
     t = normalize(text)
-    return any(p in t for p in _OWN_PHRASES) or t.endswith(_OWN_QUESTION)
+    for own in _OWN_TEXTS:
+        t = t.replace(own, "")
+    return t
 
 
 @dataclass(frozen=True)
@@ -84,15 +95,24 @@ def fall_voices(env: Mapping[str, str], kind: str) -> list[str]:
 class PageSpeaker:
     """ページの機器から読み上げてもらう声。新しい文に連番を付けて覚え、ページが speechSynthesis で読む。"""
 
+    SECONDS_PER_CHAR = 0.18    # 読み上げの速さのおおよそ
+
     def __init__(self):
         self._lock = threading.Lock()
         self._items: deque = deque(maxlen=10)
         self._next = 1
+        self.instance = uuid.uuid4().hex[:8]   # 立ち上げ直しで連番が 1 に戻ったことを、ページが知るため
 
     def say(self, name: str) -> None:
         with self._lock:
-            self._items.append({"id": self._next, "text": TEXTS[name]})
+            self._items.append({"id": self._next, "text": TEXTS[name], "instance": self.instance})
             self._next += 1
+
+    def estimate(self, name: str) -> float:
+        return len(TEXTS[name]) * self.SECONDS_PER_CHAR
+
+    def cancel(self) -> None:
+        """ページは state が off になると読み上げをやめる（ここでは何もしない）。"""
 
     def recent(self) -> list[dict]:
         with self._lock:
@@ -146,6 +166,10 @@ class FallCheck:
         self._oldest = 0.0
         self._deadline = 0.0
         self._reply_until = 0.0
+        self._ask_id = 0                 # 声かけごとに増やす。その声かけへの返事かを見分ける
+        self._late_until = 0.0           # 返事が無く済んだあとも、遅れた返事を受ける締め切り（clock）
+        self._cleared_at: float | None = None   # この止まりで「大丈夫」と分かった時刻（聞き直しを控える）
+        self._frame: tuple[str, bytes] | None = None
         self._heard: list[dict] = []
         self._shot: _Shot | None = None
         self._kept: dict[int, _Shot] = {}
@@ -155,29 +179,42 @@ class FallCheck:
 
     # ---------------- 外から ----------------
     def listening(self) -> bool:
+        """返事として受ける間か（声かけ・撮り直しの間と、そのあと少しの間）。"""
         with self._lock:
-            return self._state == "asking"
+            return not self.refuse and self._accepting(self.clock())
+
+    def _accepting(self, now: float) -> bool:
+        return (self._state in ("asking", "confirming")
+                or (self._state == "watching" and now < self._late_until))
 
     def hear(self, text: str) -> ReplyVerdict | None:
-        """返事を待っている間に聞こえた文。待っていなければ None。"""
+        """返事を受ける間に聞こえた文。受けていなければ None。"""
         with self._lock:
-            if self._state != "asking" or self.refuse:
+            if self.refuse or not self._accepting(self.clock()):
                 return None
-            round_ = self._round
-        if own_voice(text):
-            return ReplyVerdict("unclear", "Go2 の声を拾ったようです（返事として扱いません）", "echo")
-        verdict = judge_reply(text, self.reply_judge)      # ロックの外（AI に聞くと 1〜2 秒）
+            ask_id = self._ask_id
+        if urgent_help(text):
+            verdict = judge_reply(text, self.reply_judge)
+        else:
+            rest = strip_own_voice(text)
+            if not rest:
+                return ReplyVerdict("unclear", MSG_ECHO, "echo")
+            verdict = judge_reply(rest, self.reply_judge)  # ロックの外（AI に聞くと 1〜2 秒）
         with self._lock:
-            if self._state != "asking" or self._round != round_ or not self._following():
+            # 判断の間に時間切れ・撮り直しに進んでいても、同じ声かけへの返事なら当てる
+            if self._ask_id != ask_id or not self._following() or self._state in ("off", "alerted"):
                 return None
             self._heard.append({"text": text, "kind": verdict.kind, "reason": verdict.reason, "by": verdict.by})
             now = self.clock()
             if verdict.kind == "help":
                 self._alert(f"「{text}」と言っています")
-            elif verdict.kind == "ok":
+            elif verdict.kind == "ok" and self._state in ("asking", "confirming"):
                 self._to_watching(now, f"「{text}」と返事がありました（{verdict.reason}）", checked=True)
+                self._cleared_at = now
+            elif verdict.kind == "ok":
+                self._message = f"「{text}」と返事がありました（{verdict.reason}）"
             else:
-                self._message = f"「{text}」は返事として分かりませんでした（{verdict.reason}）。聞き続けています"
+                self._message = f"「{text}」は返事として分かりませんでした（{verdict.reason}）"
         return verdict
 
     def acknowledge(self, now: float) -> None:
@@ -234,7 +271,11 @@ class FallCheck:
             if not self._following():
                 self._to_off()
                 return
-            self._judged(now, kind, data, verdict, error)
+            after = self.clock()                            # AI に聞いた分だけ時間がたっている
+            if self.track.person.walking:                   # 答えを待つ間に歩き出した
+                self._to_watching(after, MSG_WALKED)
+                return
+            self._judged(after, kind, data, verdict, error)
 
     def _following(self) -> bool:
         return self.track.owner is not None
@@ -244,6 +285,7 @@ class FallCheck:
         if not self.track.waiting or self.track.person.walking:
             self._waiting_since = None      # 歩いている間は数えない（止まってから、また settle_s 待つ）
             self._last_check = None
+            self._cleared_at = None         # 歩き出したら、次の止まりはまた最初から
             return
         if self._waiting_since is None:
             self._waiting_since = now
@@ -270,7 +312,10 @@ class FallCheck:
             self._frame = (frame[1], frame[2])
             self._judging = True
         elif now > self._deadline:
-            self._to_watching(now, MSG_NO_FRAME, checked=True)
+            if self._state == "confirming":      # 返事が無く、写真でも確かめられない：知らせる側に倒す
+                self._alert(REASON_NO_PHOTO)
+            else:
+                self._to_watching(now, MSG_NO_FRAME, checked=True)
 
     def _ask(self, data: bytes, kind: str) -> tuple[Verdict | None, str | None]:
         try:
@@ -285,26 +330,45 @@ class FallCheck:
         shot = _Shot(self._next_id, self.wall(), kind, data, verdict, error)
         self._next_id += 1
         confirming = self._state == "confirming"
-        if not confirming:
+        if confirming and verdict is None:
+            self._message = error or MSG_NO_FRAME
+            self._alert(REASON_NO_PHOTO)              # 返事が無く、写真でも確かめられない：知らせる側に倒す
+        elif confirming and verdict.fallen_likelihood >= self.config.min_confidence:
             self._shot = shot
-        if verdict is None:
-            self._to_watching(now, error or MSG_NO_FRAME, checked=True)
+            self._alert(REASON_NO_REPLY)
         elif confirming:
-            if verdict.fallen_likelihood >= self.config.min_confidence:
-                self._shot = shot
-                self._alert(REASON_NO_REPLY)
-            else:
-                self._to_watching(now, MSG_SILENT_NOT_FALLEN, checked=True)
-        elif verdict.fallen_likelihood >= self.config.suspect:
-            self._state = "asking"
-            self._round += 1
-            self._reply_until = now + self.config.reply_s
-            self._heard = []
-            self._message = MSG_ASKING
-            self._say("are_you_ok")
+            self._to_watching(now, MSG_SILENT_NOT_FALLEN, checked=True)
+            self._cleared_at = now
+            self._late_until = now + LATE_REPLY_S
+        elif verdict is None:
+            self._shot = shot
+            self._to_watching(now, error or MSG_NO_FRAME, checked=True)
+        elif verdict.fallen_likelihood >= self._ask_bar(now):
+            self._shot = shot
+            self._start_asking(now)
         else:
+            self._shot = shot
             self._to_watching(now, f"倒れている様子はありません（見込み {verdict.fallen_likelihood:.2f}）",
                               checked=True)
+
+    def _ask_bar(self, now: float) -> float:
+        """声をかける見込みの下限。この止まりで一度済んでいれば、しばらく聞かず、そのあとは高めにする。"""
+        if self._cleared_at is None:
+            return self.config.suspect
+        if now - self._cleared_at < ASK_AGAIN_S:
+            return math.inf
+        return self.config.min_confidence
+
+    def _start_asking(self, now: float) -> None:
+        self._state = "asking"
+        self._round += 1
+        self._ask_id += 1
+        self._late_until = 0.0
+        self._heard = []
+        self._message = MSG_ASKING
+        speaking = max((s.estimate("are_you_ok") for s in self.speakers if hasattr(s, "estimate")), default=0.0)
+        self._reply_until = now + speaking + self.config.reply_s   # 言い終えてから数える
+        self._say("are_you_ok")
 
     def _alert(self, reason: str) -> None:
         shot = self._shot
@@ -346,7 +410,16 @@ class FallCheck:
         self._judging = False
         self._waiting_since = None
         self._last_check = None
+        self._cleared_at = None
+        self._late_until = 0.0
         self._message = ""
+        for speaker in self.speakers:          # 話している途中の声をやめる（止めたら黙る）
+            cancel = getattr(speaker, "cancel", None)
+            if callable(cancel):
+                try:
+                    cancel()
+                except Exception:
+                    log.exception("cancelling a speaker failed")
 
     # ---------------- 画面へ ----------------
     def snapshot(self, now: float) -> dict:
@@ -361,7 +434,7 @@ class FallCheck:
                 "state": "off" if self.refuse else self._state,
                 "message": " ".join(n for n in notes if n),
                 "vision": self.vision_label,
-                "listening": self._state == "asking",
+                "listening": not self.refuse and self._accepting(now),
                 "reply_left": max(0.0, self._reply_until - now) if self._state == "asking" else None,
                 "shot": self._shot.row() if self._shot else None,
                 "heard": [dict(h) for h in self._heard],
@@ -378,9 +451,13 @@ class FallCheck:
             return None
 
 
+def fall_enabled(env: Mapping[str, str]) -> bool:
+    return (env.get("FALL_CHECK") or "1").strip() != "0"
+
+
 def check_fall_settings(env: Mapping[str, str], kind: str) -> None:
     """起動の最初に、倒れの確かめの設定を確かめる（おかしければ ValueError。ほかの設定と同じ扱い）。"""
-    if (env.get("FALL_CHECK") or "1").strip() == "0":
+    if not fall_enabled(env):
         return
     fall_config(env)
     fall_voices(env, kind)
@@ -396,7 +473,7 @@ def _default_go2_speaker():
 def make_fall_check(env: Mapping[str, str], kind: str, track, camera,
                     go2_speaker_factory: Callable[[], object] | None = None) -> FallCheck | None:
     """FALL_CHECK=0 なら None。設定がおかしければ ValueError。kind は fake・gazebo・robot。"""
-    if (env.get("FALL_CHECK") or "1").strip() == "0":
+    if not fall_enabled(env):
         return None
     config = fall_config(env)
     voices = fall_voices(env, kind)

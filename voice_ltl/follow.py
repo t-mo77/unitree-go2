@@ -35,7 +35,7 @@ from go2_nl_control.actions import (ACTIONS, CLASSIC, CLASSIC_WAIT_S, CLASSIC_WA
 from go2_nl_control.executor import STOP, Command
 from voice_ltl.camera import SimCamera, VideoHubCamera
 from voice_ltl.avoid import free_length, obstacle_points
-from voice_ltl.follow_fall import (add_fall_routes, check_fall_settings, fall_loop, make_fall_check,
+from voice_ltl.follow_fall import (add_fall_routes, check_fall_settings, fall_enabled, fall_loop, make_fall_check,
                                   reply_message)
 from voice_ltl.still_images import StillCamera, load_still_images, placeholder_images
 from voice_ltl.perception_config import perception_config
@@ -923,14 +923,16 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, transc
         """
         if transcribe is None:
             return JSONResponse({"message": "音声認識が使えません"}, status_code=503)
+        # 「大丈夫ですか？」の返事を受ける間に届いた声は、書き起こしの間に時間切れになっても返事として扱う
+        reply = fall is not None and await run_in_threadpool(fall.listening)
         body = bytearray()
         async for chunk in request.stream():
             body += chunk
             if len(body) > MAX_AUDIO_BYTES:
                 raise HTTPException(413, f"音声が大きすぎます（{MAX_AUDIO_BYTES // 2**20} MB まで）")
         text = await run_in_threadpool(transcribe, bytes(body))
-        if fall is not None and fall.listening():
-            # 「大丈夫ですか？」の返事を待つ間は、聞こえた言葉をすべて返事として扱う。
+        if reply or (fall is not None and await run_in_threadpool(fall.listening)):
+            # 返事を受ける間は、聞こえた言葉をすべて返事として扱う。
             # 倒れた人の「待って、助けて」で追尾が止まり、見守りが消えないように（止めるのは画面のボタン）。
             verdict = await run_in_threadpool(fall.hear, text)
             return {"text": text, "intent": None, "message": reply_message(verdict)}
@@ -1064,17 +1066,22 @@ WATCH_SAMPLES = Path(__file__).resolve().parents[1] / "watch_samples"   # 利用
 
 
 def follow_kind(env, simulating):
-    """実機は robot。シミュレーションは SIM_KIND（空なら fake）。"""
+    """実機は robot。シミュレーションは SIM_KIND（fake・gazebo。空なら fake）。違えば ValueError。"""
     if not simulating:
         return "robot"
-    return (env.get("SIM_KIND") or "").strip().lower() or "fake"
+    raw = env.get("SIM_KIND") or ""
+    kind = raw.strip().lower() or "fake"
+    if kind not in ("fake", "gazebo"):
+        raise ValueError(f"SIM_KIND は fake か gazebo にしてください（今: {raw!r}）")
+    return kind
 
 
-def follow_camera(kind, node):
-    """偽の Go2 には画像が無いので、倒れの確かめを試せるよう、選べる絵を返すカメラにする。"""
-    if kind == "fake":
-        return StillCamera({**placeholder_images(), **load_still_images(WATCH_SAMPLES)}, "fallen_person")
-    return SimCamera(node) if kind == "gazebo" else VideoHubCamera()
+def follow_camera(kind, node, still=True):
+    """偽の Go2 には画像が無いので、倒れの確かめが有効（still）なら、選べる絵を返すカメラにする。
+    初めは「立っている人」（追尾を試すだけの人に、いきなり声かけが始まらないように）。"""
+    if kind == "fake" and still:
+        return StillCamera({**placeholder_images(), **load_still_images(WATCH_SAMPLES)}, "standing_person")
+    return SimCamera(node) if kind in ("fake", "gazebo") else VideoHubCamera()
 
 
 def start_fall_check(kind, track, camera):
@@ -1119,7 +1126,7 @@ def main():
         with (closing(FollowPositions(simulate_uwb=simulating, perception=map_perception)) as positions,
               closing(SpinningLink(link)) as spinning):
             with (closing(WalkToUwb(spinning, positions, side=side)) as track,
-                  closing(follow_camera(kind, positions.node)) as camera):
+                  closing(follow_camera(kind, positions.node, still=fall_enabled(os.environ))) as camera):
                 sim = SimTools(positions.fake.tag) if simulating else None
                 fall, fall_stop = start_fall_check(kind, track, camera)
                 try:

@@ -86,3 +86,54 @@ def test_committed_sounds_are_valid():
     sounds = load_sounds()
     assert set(sounds) == set(SOUND_NAMES)
     assert all(0.5 < check_wav(w) < 8.0 for w in sounds.values())
+
+
+def test_cancel_stops_sending_and_closes_the_megaphone():
+    sent = []
+    spk = None
+
+    def publish(rid, api, p):
+        sent.append(api)
+        if api == MEGAPHONE_DATA:
+            spk.cancel()                                   # 1 ブロック送ったところで止める
+    spk = Go2Speaker({"are_you_ok": tone(2.0)}, publish=publish, sleep=lambda s: None)
+    spk.say("are_you_ok")
+    assert spk.wait(5)
+    assert sent == [MEGAPHONE_START, MEGAPHONE_DATA, MEGAPHONE_STOP]
+
+
+def test_publish_error_still_closes_the_megaphone():
+    sent = []
+
+    def publish(rid, api, p):
+        sent.append(api)
+        if api == MEGAPHONE_DATA:
+            raise RuntimeError("no dds")
+    spk = Go2Speaker({"are_you_ok": tone(0.2)}, publish=publish, sleep=lambda s: None)
+    spk.say("are_you_ok")
+    spk.wait(5)
+    assert sent[-1] == MEGAPHONE_STOP and "RuntimeError" in spk.last_error
+
+
+def test_new_say_replaces_the_one_being_spoken():
+    import threading
+    gate = threading.Event()
+    sent = []
+
+    def sleep(seconds):
+        if seconds > 1.5:          # 鳴り終わりを待つところで止めておく
+            gate.wait(3)
+    spk = Go2Speaker({"are_you_ok": tone(2.0), "notified": tone(1.0)},
+                     publish=lambda rid, api, p: sent.append(api), sleep=sleep)
+    spk._first = False
+    spk.say("are_you_ok")
+    spk.say("notified")            # 言いかけをやめて、新しい声を出す
+    gate.set()
+    assert spk.wait(5)
+    assert sent.count(MEGAPHONE_START) == 2 and sent[-1] == MEGAPHONE_STOP
+
+
+def test_estimate_covers_waits_and_the_voice():
+    spk = Go2Speaker({"are_you_ok": tone(2.0)}, publish=lambda *a: None, sleep=lambda s: None)
+    assert spk.estimate("are_you_ok") >= 2.0 + 1.0
+    assert spk.estimate("missing") == 0.0
