@@ -426,6 +426,12 @@ class SideConfig:
     velocity_s: float = 2.0       # 人の速さは、この間に中央値の位置が動いた量から求める [s]
     walk_speed: float = 0.15      # これより速く動いていれば歩いているとみなす [m/s]
     walk_confirm_s: float = 1.0   # 歩いている状態がこれだけ続いたら、その向きを人の向きにする [s]
+    # 歩き出しの早い判定。上の判定は揺れに強いが、歩き出しから 2〜3 秒遅れる。止まっていた位置から、
+    # 直近の短い間の中央値が離れたら、先に歩き出したとみなす（離れ続けなければ取り消す）。
+    start_window_s: float = 0.5   # 早い判定に使う、直近の測定の中央値の時間 [s]
+    start_distance: float = 0.35  # 直近の中央値が、止まっていた位置からこれだけ離れたら歩き出しとみなす
+                                  # [m]（リモコンが 1 m 先のときの値。遠いと距離に比例して大きくする。0 で使わない）
+    start_confirm_s: float = 0.2  # 離れた状態がこれだけ続いたら歩き出しとみなす [s]
     heading_rate: float = math.radians(45)  # 人の向きを変える速さの上限 [rad/s]（急に向きを変えない）
     hold_radius: float = 0.4      # 人が止まっている間、位置の揺れがこれより小さければ目標を動かさない [m]
     face_person_deadband: float = math.radians(15)  # 待つとき、人の方向とのずれがこれより小さければ向き直さない
@@ -434,7 +440,12 @@ class SideConfig:
     heading_confirm_s: float = 0.0            # 歩行中の方向転換を確認してから反映するまで [s]
     heading_change_angle: float = math.radians(30)  # 確認待ちの対象になる向きの変化
     # Go2 の動き。高齢者のそばなので、穏やかに動く（後ろからついていく WalkConfig より控えめ）。
-    max_speed: float = 0.6        # 横に並ぶとき・回り込むときの前進の上限 [m/s]（高齢者の歩く速さより少し速く）
+    max_speed: float = 1.2        # 並走の前進の上限 [m/s]（元気な高齢者の 1.0 m/s より少し速く。
+                                  # 人の速さ + speed_margin がこれより遅ければ、そちらが上限）
+    speed_margin: float = 0.3     # 並走の前進の速さは、人の速さ + これまで（max_speed は超えない）[m/s]。
+                                  # 人が止まっていればこれが上限になる（想像以上に速く動かない）
+    approach_max_speed: float = 1.5  # 回り込み（横の位置から離れていて、急いで向かうとき）の前進の上限 [m/s]
+    wait_ahead: float = 1.5       # 人が止まったとき、横の位置よりこれだけ前に行き過ぎていても、そこで待つ [m]
     acc: float = 0.4              # 前進・横歩きの加速度の上限 [m/s^2]（減速は制限しない）
     max_turn: float = 0.6         # 旋回の速さの上限 [rad/s]
 
@@ -476,7 +487,9 @@ FOLLOW_FIELDS = (
         ("max_turn", "最大旋回速度", "rad/s", 0.05, None),
     )),
     ("横に並んで追尾", "side", (
-        ("max_speed", "最大前進速度", "m/s", 0.05, None),
+        ("max_speed", "並走の最大前進速度（人の速さ＋上乗せでもこれを超えない）", "m/s", 0.05, None),
+        ("approach_max_speed", "回り込み（横の位置へ急ぐとき）の最大前進速度", "m/s", 0.05, None),
+        ("speed_margin", "並走で人の速さに上乗せできる前進の速さ", "m/s", 0.05, None),
         ("max_lateral", "最大横歩き速度", "m/s", 0.05, None),
         ("diagonal_limit", "前進と横歩きを同時にする角度の上限", "°", 0, 90),
         ("acc", "前進・横歩きの加速度上限", "m/s²", 0.05, 0.8),
@@ -490,6 +503,7 @@ FOLLOW_FIELDS = (
         ("near", "並走に切り替える目標までの距離", "m", 0.2, 3),
         ("far", "並走から回り込みに戻る距離", "m", 0.3, 5),
         ("hold", "人が止まったときに横で待つ距離", "m", 0.05, 2),
+        ("wait_ahead", "人が止まったとき、前に行き過ぎても待つ距離", "m", 0, 5),
         ("gain", "並走中に目標とのずれを詰める強さ", "1/s", 0.1, 2),
         ("face_person_deadband", "待機中に人へ向き直さない角度", "°", 0, 60),
     )),
@@ -498,6 +512,9 @@ FOLLOW_FIELDS = (
         ("velocity_s", "人の速度を推定する時間幅", "秒", 0.3, 5),
         ("walk_speed", "歩き出したと判断する速さ", "m/s", 0.05, 1),
         ("walk_confirm_s", "歩き出しを確認する時間", "秒", 0, 5),
+        ("start_distance", "すぐ歩き出しと判断する移動量（1 m 先での値、0で使わない）", "m", 0, 2),
+        ("start_window_s", "すぐ判断するときに測位をならす時間", "秒", 0.1, 2),
+        ("start_confirm_s", "すぐ判断するまでに離れ続ける時間", "秒", 0, 2),
         ("hold_radius", "停止中に無視する位置の揺れ", "m", 0, 2),
         ("heading_rate", "推定した進行方向を変える速さの上限", "°/s", 5, 180),
         ("heading_tau", "推定した進行方向をならす時間", "秒", 0.1, 5),
@@ -563,7 +580,12 @@ def load_follow_defaults(store, side, perception, *, gazebo=False):
         try:
             if not isinstance(saved["follow"], dict):
                 raise ValueError("追尾設定の形式が正しくありません")
-            walk, side = follow_configs(saved["follow"])
+            # 後から増えた項目は、保存したファイルになければ起動時の初期値を使う。
+            values = dict(saved["follow"])
+            for group, defaults in follow_settings(walk, side).items():
+                if group != "mode" and isinstance(values.get(group), dict):
+                    values[group] = {**defaults, **values[group]}
+            walk, side = follow_configs(values)
         except ValueError as exc:
             log.warning("保存した追尾設定を使えません: %s", exc)
     if "lidar" in saved:
@@ -601,10 +623,17 @@ class PersonTracker:
         self.walking = False
         self.moving_since = None
         self.heading_candidate = None  # (確認を始めた時刻, 測った進行方向)
+        self.far_since = None    # 直近の中央値が止まっていた位置から離れ始めた時刻
+        self.start = None        # 早い判定で歩き出したとみなした (時刻, 止まっていた位置)
+        self.still_since = None  # 止まっている（歩いていない）とみなし始めた時刻
+        self.anchor = None       # 早い判定で比べる、止まっていた位置
+        self.distance = None     # 最後の測定での、Go2 からリモコンまでの距離 [m]
         self.time = None
 
-    def update(self, now, position):
+    def update(self, now, position, distance=None):
+        """distance は Go2 からリモコンまでの距離 [m]（早い判定の移動量を、遠いほど大きくする）。"""
         cfg = self.cfg
+        self.distance = distance
         self.raw.append((now, position[0], position[1]))
         while now - self.raw[0][0] > cfg.median_s:
             self.raw.popleft()
@@ -627,19 +656,89 @@ class PersonTracker:
             self.moving_since = now if self.moving_since is None else self.moving_since
         else:
             self.moving_since = None
-        self.walking = self.moving_since is not None and now - self.moving_since >= cfg.walk_confirm_s
-        if self.walking:
+        confirmed = self.moving_since is not None and now - self.moving_since >= cfg.walk_confirm_s
+        self._check_start(now, confirmed)
+        self.walking = confirmed or self.start is not None
+        if confirmed:
             self._update_heading(now)
+        elif self.walking:
+            # 早い判定の間は、長い間の速さはまだ小さく向きが定まらない。止まっていた位置から離れた向きを使う。
+            fx, fy = self._recent_position(now)
+            sx, sy = self.start[1]
+            self._update_heading(now, math.atan2(fy - sy, fx - sx))
         else:
             self.heading_candidate = None
-        if (self.walking or self.place is None
-                or math.hypot(x - self.place[0], y - self.place[1]) > cfg.hold_radius):
+        if self.walking:
+            # 中央値は median_s 秒の真ん中、つまり median_s / 2 秒前の位置。歩いている間は、その間に進んだ分を
+            # 足して今の位置にする（速く歩く人ほど遅れが大きく、横の少し前に並べなくなる）。
+            # ただし、直近 start_window_s 秒の中央値（とその間の遅れの分）より先へは出さない。人が止まると
+            # 速さの推定はしばらく残るが、直近の中央値はすぐ止まるので、止まった所を大きく行き過ぎない。
+            self.place = self._ahead(now, x, y)
+        elif (self.place is None or self.still_since is None   # 止まった最初の測定では、足した分を戻す
+              or math.hypot(x - self.place[0], y - self.place[1]) > cfg.hold_radius):
             self.place = self.position
+        if self.walking:
+            self.still_since = None
+        elif self.still_since is None:
+            self.still_since = now
         self.time = now
 
-    def _update_heading(self, now):
+    def _ahead(self, now, x, y):
+        """歩いている人の今の位置：長い間の中央値 (x, y) から、その遅れの分だけ進む向きに進める。"""
         cfg = self.cfg
-        target = math.atan2(self.velocity[1], self.velocity[0])
+        speed = math.hypot(*self.velocity)
+        if speed <= 0.0:
+            return x, y
+        ux, uy = self.velocity[0] / speed, self.velocity[1] / speed
+        fx, fy = self._recent_position(now)
+        recent = (fx - x) * ux + (fy - y) * uy + speed * cfg.start_window_s / 2
+        shift = max(0.0, min(speed * cfg.median_s / 2, recent))
+        return x + ux * shift, y + uy * shift
+
+    def _recent_position(self, now):
+        """直近 start_window_s 秒の測定の中央値。"""
+        recent = [r for r in self.raw if now - r[0] <= self.cfg.start_window_s]
+        return float(np.median([r[1] for r in recent])), float(np.median([r[2] for r in recent]))
+
+    def _check_start(self, now, confirmed):
+        """早い判定で歩き出したか（self.start）を更新する。"""
+        cfg = self.cfg
+        if confirmed:
+            self.start = self.far_since = None
+            return
+        if self.start is not None:
+            # 長い間の速さでも動きが見えれば、確かめ終わるまで続ける。velocity_s たっても見えなければ、
+            # 揺れか、一歩だけ動いたとして取り消す。
+            if self.moving_since is None and now - self.start[0] >= cfg.velocity_s:
+                self.start = None
+            return
+        # 止まってから median_s たつまでは、長い間の中央値（place）が人に追いついていないので使わない
+        # （立ち止まった直後に、まだ歩いていると取り違えない）。
+        if (cfg.start_distance <= 0 or self.place is None or self.still_since is None
+                or now - self.still_since < cfg.median_s):
+            self.far_since = self.anchor = None
+            return
+        # 比べる基準は、直近の中央値がそばにあったときの長い間の中央値（place は揺れで最大 hold_radius
+        # ずれたまま止まるので使わない）。直近の中央値が離れ始めたら、基準は歩き出す前の位置のまま残す。
+        # UWB は方向の揺れが大きく、遠いほど位置が大きく揺れる。移動量は 1 m 先の値で、距離に比例させる。
+        threshold = cfg.start_distance * max(1.0, self.distance or 1.0)
+        fx, fy = self._recent_position(now)
+        x, y = self.position
+        if self.anchor is None or math.hypot(fx - x, fy - y) < threshold / 2:
+            self.anchor = self.position
+        anchor = self.anchor
+        if math.hypot(fx - anchor[0], fy - anchor[1]) < threshold:
+            self.far_since = None
+            return
+        self.far_since = now if self.far_since is None else self.far_since
+        if now - self.far_since >= cfg.start_confirm_s:
+            self.start, self.far_since, self.anchor = (now, anchor), None, None
+
+    def _update_heading(self, now, target=None):
+        """人の向きを target（省略時は推定した速度の向き）へ近づける。"""
+        cfg = self.cfg
+        if target is None:
+            target = math.atan2(self.velocity[1], self.velocity[0])
         if self.heading is None:
             self.heading = target
             return
@@ -1206,7 +1305,7 @@ class WalkToUwb:
         x, y, yaw = pose
         person = (x + distance * math.cos(yaw + bearing), y + distance * math.sin(yaw + bearing))
         if update_person:
-            self.person.update(time.monotonic(), person)
+            self.person.update(time.monotonic(), person, distance)
         px, py = self.person.place
         # 人がまだ動いていなければ、追尾を始めたときの Go2 から人へ向かう向きを人の向きとみなす
         # （毎回求め直すと、Go2 が動くたびに目標が人のまわりを回ってしまう）。
@@ -1242,16 +1341,20 @@ class WalkToUwb:
         if not self.beside:
             gap_bearing = math.atan2(-s * ex + c * ey, c * ex + s * ey)
             # 横の位置の手前（near の半分）で並ぶ動きに切り替わるので、そこまでは止まらずに歩く。
-            approach = replace(self.cfg, stop_distance=sc.near / 2, resume_margin=0.0, max_speed=sc.max_speed,
-                               max_turn=sc.max_turn)
+            # 回り込み：早く並走に入れるよう、急いで横の位置へ行く。人が歩いていれば、その速さ（Go2 の向きの成分）を
+            # 足して、並走のときより速く動いてよい（上限は approach_max_speed だけ）。
+            approach = replace(self.cfg, stop_distance=sc.near / 2, resume_margin=0.0,
+                               max_speed=sc.approach_max_speed, max_turn=sc.max_turn)
             self.walking = True
             forward, turn = self._steer(gap, gap_bearing, approach, goal=f"人の{where}横")
+            if forward > 0:
+                forward = min(sc.approach_max_speed, forward + self.person.speed_along(yaw))
             return self._keep_off_person((forward, 0.0, turn), distance, bearing), gap
 
         speed = self.person.speed_along(facing)
         wx = speed * math.cos(facing) + sc.gain * ex
         wy = speed * math.sin(facing) + sc.gain * ey
-        forward = max(0.0, min(sc.max_speed, c * wx + s * wy))
+        forward = max(0.0, min(self._speed_limit(), c * wx + s * wy))
         lateral = _clamp(-s * wx + c * wy, sc.max_lateral)
         turn_error = math.atan2(math.sin(facing - yaw), math.cos(facing - yaw))
         turn = 0.0 if abs(turn_error) < self.cfg.face_deadband else _clamp(
@@ -1260,10 +1363,17 @@ class WalkToUwb:
         self.walking = True
         # 人が止まり、横に着いたら、人の方を向いて待つ（前のカメラに人を映す）。
         # 人が歩き出すか、横の位置から離れたら、また人と同じ向きで並んで歩く。
+        # 止まったと分かるまでに 2 秒ほどかかり、その間に横の位置より前へ行き過ぎることがある。Go2 は後ろへ
+        # 下がらないので、横のずれが小さく、前への行き過ぎが wait_ahead までなら、その場で待つ。
+        ahead = -(ex * math.cos(facing) + ey * math.sin(facing))
+        side_gap = abs(-ex * math.sin(facing) + ey * math.cos(facing))
+
+        def arrived(limit):
+            return gap < limit or (0.0 < ahead <= sc.wait_ahead and side_gap < limit)
         if self.waiting:
-            self.waiting = not self.person.walking and gap < 2 * sc.hold
+            self.waiting = not self.person.walking and arrived(2 * sc.hold)
         else:
-            self.waiting = not self.person.walking and gap < sc.hold
+            self.waiting = not self.person.walking and arrived(sc.hold)
         if self.waiting:
             # 測った方向は揺れるので、ならした人の位置の方を向く。少しのずれでは向き直さない。
             to_person = math.atan2(py - y, px - x)
@@ -1286,6 +1396,12 @@ class WalkToUwb:
             # 人に近づかないための速度補正で斜め角度を超えたら、平行移動は見送る。
             forward = lateral = 0.0
         return (forward, lateral, turn), None
+
+    def _speed_limit(self):
+        """並走の前進の上限：人の速さ + speed_margin（max_speed は超えない）[m/s]。"""
+        sc = self.side_cfg
+        speed = math.hypot(*self.person.velocity) if self.person.walking else 0.0
+        return min(sc.max_speed, speed + sc.speed_margin)
 
     def _keep_off_person(self, velocity, distance, bearing):
         """人に min_person より近いときは、人へ近づく向きの動きを除く。"""
