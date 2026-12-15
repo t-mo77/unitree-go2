@@ -6,6 +6,7 @@ UWB の測距と方位を購読し、進む方向と速度を計算して Go2 �
 """
 
 import asyncio
+import json
 import logging
 import math
 import os
@@ -14,7 +15,7 @@ import threading
 import time
 import unicodedata
 from collections import deque
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
@@ -40,6 +41,7 @@ from go2_nl_control.supervisor import CLEAR, SENSOR_LOST, Step
 from sim.human import WALK_SPEED
 from voice_ltl.camera import SimCamera, VideoHubCamera
 from voice_ltl.avoid import AvoidConfig, choose_heading, follow_cloud_points, free_length
+from voice_ltl.person_vision import FollowVision, YoloPersonDetector, angle_difference
 from voice_ltl.follow_fall import (add_fall_routes, check_fall_settings, fall_enabled, fall_loop, make_fall_check,
                                   reply_message)
 from voice_ltl.follow_settings_store import FollowSettingsStore, follow_settings_path
@@ -630,7 +632,7 @@ class PersonTracker:
         self.distance = None     # 最後の測定での、Go2 からリモコンまでの距離 [m]
         self.time = None
 
-    def update(self, now, position, distance=None):
+    def update(self, now, position, distance=None, *, visual_velocity=None):
         """distance は Go2 からリモコンまでの距離 [m]（早い判定の移動量を、遠いほど大きくする）。"""
         cfg = self.cfg
         self.distance = distance
@@ -651,6 +653,18 @@ class PersonTracker:
             span = now - t0
             if span >= 0.8 * cfg.velocity_s:
                 self.velocity = ((x - x0) / span, (y - y0) / span)
+
+        if visual_velocity == (0.0, 0.0):
+            self.velocity = visual_velocity
+            self.walking = False
+            self.moving_since = self.start = self.far_since = self.anchor = self.heading_candidate = None
+            if self.still_since is None or self.place is None:
+                self.place = self.position
+                self.still_since = now
+            self.time = now
+            return
+        if visual_velocity is not None:
+            self.velocity = visual_velocity
 
         if math.hypot(*self.velocity) >= cfg.walk_speed:
             self.moving_since = now if self.moving_since is None else self.moving_since
@@ -811,7 +825,7 @@ def stand_steps(posture, code, classic_walk=True):
 class WalkToUwb:
     """このプログラムが UWB の位置へ Go2 を歩かせる。"""
 
-    def __init__(self, link, positions, cfg=WalkConfig(), side=SideConfig(), *, gazebo_follow=False):
+    def __init__(self, link, positions, cfg=WalkConfig(), side=SideConfig(), *, gazebo_follow=False, vision=None):
         self.link = link
         self.positions = positions
         self.side_cfg = side
@@ -824,6 +838,7 @@ class WalkToUwb:
         self.moved_from = None  # 回った量を数え始めたときの Go2 の位置
         self.cfg = cfg
         self.gazebo_follow = gazebo_follow
+        self.vision = vision
         self.default_follow_configs = (cfg, side)
         self.heading = None  # 地図用：いま進もうとしている向き（オドメトリ座標の角度）
         self.goal = None     # 地図用：並ぼうとしている人の横の位置（オドメトリ座標）
@@ -888,6 +903,8 @@ class WalkToUwb:
             self.progress_distance = math.inf
             self.moved_from = None
             self.person.reset()
+            if self.vision is not None:
+                self.vision.reset()
             self.beside = False
             self.facing_guess = None
             self.waiting = False
@@ -1150,6 +1167,12 @@ class WalkToUwb:
             measured = self.positions.measurement_during_gap(pose)
         settings = self.positions.lidar_settings
         use_lidar = settings is not None and settings.enabled
+        visual = None
+        if self.vision is not None:
+            if measured is not None and pose is not None and not bridging:
+                visual = self.vision.observe(pose, *measured, stopped=self.waiting or not self.walking)
+            else:
+                self.vision.reset()
         if measured is None:
             self.heading = None
             self.avoid_side = 0
@@ -1160,10 +1183,17 @@ class WalkToUwb:
             distance, bearing = measured
             beside = self.side_cfg.side and pose is not None and (not bridging or self.person.place is not None)
             if beside:
-                target, progress = self._steer_beside(distance, bearing, pose, update_person=not bridging)
+                target, progress = self._steer_beside(distance, bearing, pose, update_person=not bridging, visual=visual)
                 stopping_gap = self.side_cfg.near / 2
             else:
-                forward, turn = self._steer(distance, bearing)
+                if visual is not None and visual.velocity == (0.0, 0.0) and not self.walking:
+                    off = angle_difference(visual.direction, pose[2])
+                    forward = 0.0
+                    turn = 0.0 if abs(off) < self.cfg.face_deadband else _clamp(self.cfg.turn_gain * off, self.cfg.max_turn)
+                    self.heading = visual.direction
+                    self.message = "カメラで確認した相手の方を向いて待っています"
+                else:
+                    forward, turn = self._steer(distance, bearing)
                 target, progress = (forward, 0.0, turn), distance
                 stopping_gap = self.cfg.stop_distance
             if use_lidar and any(target):
@@ -1188,6 +1218,8 @@ class WalkToUwb:
         velocity = (vx, vy, _ramp_up(previous[2], turn, self.cfg.turn_acc * dt))
         if measured is not None:
             self._count_turn(progress, pose, abs(turn) * dt)
+        if (vx, vy) == (0.0, 0.0) and previous[:2] != (0.0, 0.0):
+            log.info("追尾の前進・横移動を停止: %s（旋回指令 %.2f rad/s）", self.message, velocity[2])
         self.velocity = velocity
         if any(self.velocity):
             parameters = {axis: round(value, 3) for axis, value in zip("xyz", self.velocity)}
@@ -1212,8 +1244,12 @@ class WalkToUwb:
         heading, free, self.avoid_side = choose_heading(points, direct, travel, self.avoid_side,
                                                         FOLLOW_AVOID, forward_only=True)
         if heading is not None and heading != direct:
-            speed = min(math.hypot(x, y), self.side_cfg.max_lateral)
+            speed = math.hypot(x, y)
             x, y = max(0.0, speed * math.cos(heading)), speed * math.sin(heading)
+            # 横歩きの上限に合わせ、回避方向を保ったまま必要な分だけ落とす。
+            if abs(y) > self.side_cfg.max_lateral:
+                scale = self.side_cfg.max_lateral / abs(y)
+                x, y = x * scale, y * scale
             if self.side_cfg.side:
                 x, y, _ = self._keep_off_person((x, y, turn), distance, bearing)
             free = free_length(points, math.atan2(y, x), FOLLOW_AVOID) if (x or y) else 0.0
@@ -1290,10 +1326,12 @@ class WalkToUwb:
         pose = self.link.pose()
         if pose is not None:
             self.heading = pose[2] + bearing
-        self.message = f"{goal}への追尾指令を送っています（残り {distance:.1f} m）"
+        self.message = (f"{goal}へ向き直しています（方位差 {abs(math.degrees(bearing)):.0f}°）"
+                        if not forward and turn else
+                        f"{goal}への追尾指令を送っています（残り {distance:.1f} m）")
         return forward, turn
 
-    def _steer_beside(self, distance, bearing, pose, *, update_person=True):
+    def _steer_beside(self, distance, bearing, pose, *, update_person=True, visual=None):
         """人（リモコン）の横に並ぶ速度 (前進, 横, 旋回) と、横の位置までの距離（並んでいれば None）。
 
         人の位置と進む向きをオドメトリ座標で推定し、その横 offset [m] の位置を目標にする。
@@ -1305,7 +1343,8 @@ class WalkToUwb:
         x, y, yaw = pose
         person = (x + distance * math.cos(yaw + bearing), y + distance * math.sin(yaw + bearing))
         if update_person:
-            self.person.update(time.monotonic(), person, distance)
+            self.person.update(time.monotonic(), person, distance,
+                               visual_velocity=visual.velocity if visual is not None else None)
         px, py = self.person.place
         # 人がまだ動いていなければ、追尾を始めたときの Go2 から人へ向かう向きを人の向きとみなす
         # （毎回求め直すと、Go2 が動くたびに目標が人のまわりを回ってしまう）。
@@ -1346,9 +1385,13 @@ class WalkToUwb:
             approach = replace(self.cfg, stop_distance=sc.near / 2, resume_margin=0.0,
                                max_speed=sc.approach_max_speed, max_turn=sc.max_turn)
             self.walking = True
-            forward, turn = self._steer(gap, gap_bearing, approach, goal=f"人の{where}横")
-            if forward > 0:
+            # 歩き続ける人に対しては、小さな方位の変化で前進を打ち切らず、横を向くまで徐々に絞る。
+            steering_cfg = replace(approach, turn_only=math.pi / 2) if self.person.walking else approach
+            forward, turn = self._steer(gap, gap_bearing, steering_cfg, goal=f"人の{where}横")
+            if forward > 0 and self.person.walking:
                 forward = min(sc.approach_max_speed, forward + self.person.speed_along(yaw))
+                if abs(gap_bearing) > approach.turn_only:
+                    forward *= (math.pi / 2 - abs(gap_bearing)) / (math.pi / 2 - approach.turn_only)
             return self._keep_off_person((forward, 0.0, turn), distance, bearing), gap
 
         speed = self.person.speed_along(facing)
@@ -1376,15 +1419,18 @@ class WalkToUwb:
             self.waiting = not self.person.walking and arrived(sc.hold)
         if self.waiting:
             # 測った方向は揺れるので、ならした人の位置の方を向く。少しのずれでは向き直さない。
-            to_person = math.atan2(py - y, px - x)
-            off = math.atan2(math.sin(to_person - yaw), math.cos(to_person - yaw))
+            to_person = visual.direction if visual is not None else math.atan2(py - y, px - x)
+            off = angle_difference(to_person, yaw)
             self.heading = to_person
             turn = 0.0 if abs(off) < sc.face_person_deadband else _clamp(
                 self.cfg.turn_gain * off, sc.max_turn)
             self.walking = turn != 0.0
-            self.message = (f"人の{where}横で止まり、人の方を向いています。カメラの映像で確認してください"
-                            if turn else
-                            f"人の{where}横で、人の方を向いて待っています（リモコンまで {distance:.1f} m）")
+            if visual is not None:
+                self.message = f"人の{where}横で、カメラで確認した相手の方を向いて待っています"
+            else:
+                self.message = (f"人の{where}横で止まり、人の方を向いています。カメラの映像で確認してください"
+                                if turn else
+                                f"人の{where}横で、人の方を向いて待っています（リモコンまで {distance:.1f} m）")
             return (0.0, 0.0, turn), None
         self.message = f"人の{where}横を歩いています（リモコンまで {distance:.1f} m）"
         limit_diagonal = sc.diagonal_limit < math.pi / 2
@@ -1571,7 +1617,7 @@ class SimTools:
 
 
 def create_follow_app(track, page_port, positions, sim=None, camera=None, transcribe=None, fall=None,
-                      watch=None, *, settings_store=None):
+                      watch=None, *, settings_store=None, vision=None):
     """transcribe：声を文字にする VoiceListener（ただの関数なら VoiceListener に包む）。None なら声の操作なし。
     fall：倒れの確かめ（follow_fall.FallCheck）。あれば、その API と、返事を待つ間の声の扱いを足す。
     watch：家の中の見守り（watch.Watch）。あれば /watch の画面と API を足す。"""
@@ -1655,12 +1701,18 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, transc
         return settings
 
     @app.get("/api/camera")
-    def camera_image():
-        frame = camera.latest() if camera is not None else None
+    def camera_image(detections: bool = False):
+        headers = {"Cache-Control": "no-store"}
+        frame = None
+        if detections and vision is not None:
+            frame, overlay = vision.camera_overlay()
+            headers["X-Video-Detections"] = json.dumps(overlay, separators=(",", ":"))
+        if frame is None and camera is not None:
+            frame = camera.latest()
         if frame is None:
-            return HttpResponse(status_code=204, headers={"Cache-Control": "no-store"})
+            return HttpResponse(status_code=204, headers=headers)
         _, kind, data = frame
-        return HttpResponse(content=data, media_type=kind, headers={"Cache-Control": "no-store"})
+        return HttpResponse(content=data, media_type=kind, headers=headers)
 
     if voice is not None:
         @app.get("/api/voice/state")
@@ -1921,6 +1973,22 @@ def follow_camera(kind, node, still=True):
     return SimCamera(node) if kind in ("fake", "gazebo") else VideoHubCamera()
 
 
+def follow_vision(kind, camera):
+    if kind == "fake":
+        return None
+    model = Path(os.environ.get("FOLLOW_YOLO_MODEL") or Path(__file__).resolve().parents[1] / "out/yolov8n.onnx")
+    if not model.is_file():
+        log.info("人物検出のモデルがないため UWB だけで追尾します: %s", model)
+        return None
+    try:
+        vision = FollowVision(camera, YoloPersonDetector(model))
+    except Exception:
+        log.exception("人物検出を起動できません。UWB の追尾を続けます")
+        return None
+    log.info("近距離の追尾で人物検出を使います: %s", model)
+    return vision
+
+
 def start_fall_check(kind, track, camera):
     """倒れの確かめを作って裏で動かす。(確かめ か None, 止める Event)。作れなければ追尾だけで動く。"""
     stop = threading.Event()
@@ -1982,8 +2050,13 @@ def main():
         with (closing(FollowPositions(simulate_uwb=simulating, perception=map_perception,
                                       lidar_defaults=lidar_defaults, gazebo_human=gazebo_human)) as positions,
               closing(SpinningLink(link)) as spinning):
-            with (closing(WalkToUwb(spinning, positions, cfg=walk, side=side, gazebo_follow=gazebo_human)) as track,
-                  closing(follow_camera(kind, positions.node, still=fall_enabled(os.environ))) as camera):
+            with (closing(follow_camera(kind, positions.node, still=fall_enabled(os.environ))) as camera,
+                  ExitStack() as resources):
+                vision = follow_vision(kind, camera)
+                if vision is not None:
+                    resources.enter_context(closing(vision))
+                track = resources.enter_context(closing(WalkToUwb(spinning, positions, cfg=walk, side=side,
+                                                                  gazebo_follow=gazebo_human, vision=vision)))
                 sim = SimTools(positions.fake.tag, positions.fake if gazebo_human else None) if simulating else None
                 fall, fall_stop = start_fall_check(kind, track, camera)
                 watch = None
@@ -1993,7 +2066,7 @@ def main():
                     if watch is not None:
                         log.info("見守り: http://localhost:%d/watch（AI: %s）", page_port, watch.vision_label)
                     uvicorn.run(create_follow_app(track, page_port, positions, sim, camera, voice, fall,
-                                                  watch, settings_store=store),
+                                                  watch, settings_store=store, vision=vision),
                                 host=host, port=port, timeout_graceful_shutdown=2)
                 finally:
                     fall_stop.set()

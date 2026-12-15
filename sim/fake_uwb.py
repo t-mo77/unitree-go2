@@ -6,7 +6,7 @@
 - /sim/uwb（std_msgs/String、{"x": 2.0, "y": 0.5}）でリモコンを動かす。
   位置がまだ決まっていなければ、最初に届いた Go2 の位置の 2 m 前に置く。
 - Gazebo の追尾では、/sim/human/pose で受けた人の位置をリモコンの位置にする。
-- 実機の測位の揺れを真似て、距離と方向に小さな雑音を足す（UwbTag の noise_*）。
+- 実機の測位の揺れを真似て、距離と方向に雑音を足す。Gazebo では誤差が数サンプル続くようにする。
 
 follow.py はシミュレーションのとき、このノードを同じプロセスの中で動かす。単独でも動く:
   python3 -m sim.fake_uwb
@@ -36,6 +36,9 @@ STATE_TOPIC = "/sportmodestate"
 UWB_HZ = 10.0
 START_AHEAD = 2.0   # 最初に置く位置：Go2 の前 [m]
 HUMAN_FRESH_S = 0.7
+GAZEBO_NOISE_DISTANCE = 0.10  # 距離誤差の標準偏差 [m]
+GAZEBO_NOISE_BEARING = math.radians(10)  # 方位誤差の標準偏差 [rad]
+GAZEBO_NOISE_CORRELATION = 0.9  # 10 Hz で約 1 秒かけて誤差が入れ替わる
 
 Pose = Tuple[float, float, float]
 
@@ -44,12 +47,17 @@ class UwbTag:
     """リモコンの位置と、Go2 から見た距離・方向の計算（ROS に依存しない）。"""
 
     def __init__(self, noise_distance: float = 0.03, noise_bearing: float = math.radians(2.0),
-                 rng: Optional[random.Random] = None):
+                 rng: Optional[random.Random] = None, *, noise_correlation: float = 0.0):
         self.position: Optional[Tuple[float, float]] = None
         self.noise_distance = noise_distance
         self.noise_bearing = noise_bearing
         self.rng = rng or random.Random()
         self._lock = threading.Lock()
+        if not 0.0 <= noise_correlation < 1.0:
+            raise ValueError("noise_correlation must be in [0, 1)")
+        self._correlation = noise_correlation
+        self._innovation_scale = math.sqrt(1.0 - noise_correlation ** 2)
+        self._errors = None
 
     def place(self, x: float, y: float) -> Tuple[float, float]:
         x, y = float(x), float(y)
@@ -69,19 +77,29 @@ class UwbTag:
         """Go2 の位置 pose から見た (距離 [m], 方向 [rad]、左が正)。位置が未定なら None。"""
         with self._lock:
             position = self.position
-        if position is None:
-            return None
+            if position is None:
+                return None
+            distance_error = self.rng.gauss(0.0, self.noise_distance)
+            bearing_error = self.rng.gauss(0.0, self.noise_bearing)
+            if self._errors is not None and self._correlation:
+                prev_distance, prev_bearing = self._errors
+                distance_error = self._correlation * prev_distance + self._innovation_scale * distance_error
+                bearing_error = self._correlation * prev_bearing + self._innovation_scale * bearing_error
+            self._errors = (distance_error, bearing_error)
         x, y, yaw = pose
         dx, dy = position[0] - x, position[1] - y
-        distance = math.hypot(dx, dy) + self.rng.gauss(0.0, self.noise_distance)
-        bearing = math.atan2(dy, dx) - yaw + self.rng.gauss(0.0, self.noise_bearing)
+        distance = math.hypot(dx, dy) + distance_error
+        bearing = math.atan2(dy, dx) - yaw + bearing_error
         return max(0.0, distance), math.atan2(math.sin(bearing), math.cos(bearing))
 
 
 class FakeUwb(Node):
     def __init__(self, tag: Optional[UwbTag] = None, *, gazebo_human=False):
         super().__init__("fake_uwb")
-        self.tag = tag or UwbTag()
+        if tag is None:
+            tag = (UwbTag(GAZEBO_NOISE_DISTANCE, GAZEBO_NOISE_BEARING, noise_correlation=GAZEBO_NOISE_CORRELATION)
+                   if gazebo_human else UwbTag())
+        self.tag = tag
         self.pose: Optional[Pose] = None
         self._human_pub = None
         self._human_time = None

@@ -1038,9 +1038,35 @@ async function updatePositions() {
 // 前のカメラ：最新の 1 枚を 5 回/秒まで取りに行く（タブが隠れている間は休む）
 const cameraView = document.getElementById("camera-view");
 const cameraEmpty = document.getElementById("camera-empty");
+const cameraDetections = document.getElementById("camera-detections");
+const cameraDetectionStatus = document.getElementById("camera-detection-status");
 let cameraUrl = null;
 
+function renderCameraDetections(data) {
+  cameraDetections.replaceChildren();
+  cameraDetections.toggleAttribute("hidden", !data?.boxes.length);
+  cameraDetectionStatus.hidden = !data;
+  if (!data) return;
+  const labels = {
+    idle: "近距離で人物検出", pending: "映像を確認中", no_match: data.boxes.length ? "追尾相手を特定できず" : "人物未検出",
+    checking: "追尾相手：動きを確認中", still: "追尾相手：停止", moving: "追尾相手：移動中",
+  };
+  cameraDetectionStatus.textContent = `YOLO：${labels[data.state]}`;
+  const { naturalWidth: width, naturalHeight: height } = cameraView;
+  cameraDetections.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  data.boxes.forEach(([x0, y0, x1, y1], index) => {
+    const box = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    box.setAttribute("x", x0 * width);
+    box.setAttribute("y", y0 * height);
+    box.setAttribute("width", (x1 - x0) * width);
+    box.setAttribute("height", (y1 - y0) * height);
+    if (index === data.selected) box.classList.add("is-target");
+    cameraDetections.append(box);
+  });
+}
+
 function showCameraMessage(text) {
+  renderCameraDetections(null);
   cameraView.hidden = true;
   cameraEmpty.hidden = false;
   cameraEmpty.textContent = text;
@@ -1057,16 +1083,21 @@ function startCamera(sim) {
       return;
     }
     try {
-      const response = await fetch("/api/camera", { signal: AbortSignal.timeout(2000) });
+      const response = await fetch("/api/camera?detections=true", { signal: AbortSignal.timeout(2000) });
       if (response.status === 204) {
         showCameraMessage(missing);
       } else if (response.ok) {
+        const detectionHeader = response.headers.get("X-Video-Detections");
+        const data = detectionHeader ? JSON.parse(detectionHeader) : null;
         const url = URL.createObjectURL(await response.blob());
-        cameraView.src = url;
-        cameraView.hidden = false;
-        cameraEmpty.hidden = true;
         if (cameraUrl) URL.revokeObjectURL(cameraUrl);
         cameraUrl = url;
+        cameraDetections.setAttribute("hidden", "");
+        cameraView.src = url;
+        await cameraView.decode();
+        renderCameraDetections(data);
+        cameraView.hidden = false;
+        cameraEmpty.hidden = true;
       } else {
         showCameraMessage(`映像エラー（${response.status}）`);
       }

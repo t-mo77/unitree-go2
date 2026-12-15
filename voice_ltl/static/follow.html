@@ -162,8 +162,12 @@
     </section>
     <section id="camera-card" class="fpane fpane-camera" aria-label="Go2 の前のカメラ" hidden>
       <img id="camera-view" class="fcamera" alt="Go2 の前のカメラの映像" hidden>
+      <svg id="camera-detections" class="fcamera-detections" aria-hidden="true" hidden></svg>
       <p id="camera-empty" class="fcamera-empty">映像を待っています</p>
-      <div class="foverlay ftop"><span class="fchip fchip-dark">カメラ</span></div>
+      <div class="foverlay ftop">
+        <span class="fchip fchip-dark">カメラ</span>
+        <span id="camera-detection-status" class="fchip fchip-dark" hidden></span>
+      </div>
     </section>
     <section id="fall-card" class="fpane fpane-fall" aria-labelledby="fall-title" hidden></section>
   </main>
