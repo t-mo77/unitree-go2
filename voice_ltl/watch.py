@@ -56,6 +56,13 @@ MSG_TURN_TIMEOUT = "旋回が終わりません"
 MSG_NOBODY_FALLEN = "見回しました：倒れている人は見つかりませんでした"
 MSG_CONFIRM_NO = "確かめたところ、倒れていませんでした"
 MSG_ALERTED = "転倒を確認し、メール通知のモックを記録しました"
+MSG_ACK = "連絡を見て、様子を確認しました"
+# 追従中の倒れ（follow_fall.FallCheck）を、見守りのお知らせとして受ける
+# （設計書 docs/superpowers/specs/2026-12-16-follow-fall-to-watch-design.md）
+SOURCE_FOLLOW = "follow"
+FOLLOW_LABEL = "追従中"
+MSG_FOLLOW_ALERTED = "追従中の転倒を確認し、メール通知のモックを記録しました"
+MSG_ACK_ON_FOLLOW_PAGE = "追従のページで様子を確認しました"
 MSG_STOPPED = "見守りを止めました"
 MSG_MOVED_RESCAN = "確かめる前に Go2 が動いたので、見回しからやり直します"
 MSG_FAKE_VISION_REFUSED = "Gazebo と実機では偽の AI は使えません（env.txt の WATCH_VISION=openrouter）"
@@ -142,6 +149,12 @@ class Watch:
         self._history: deque[dict] = deque(maxlen=HISTORY_MAX)
         self._history_rev = 0
         self._next_event = 1
+        # 追従中の倒れのお知らせ：確認したら戻る状態（"off"・"waiting"。家の見回しのお知らせで
+        # alerted に入ったときは None）と、確認待ちの追従のお知らせがあるか
+        self._resume: str | None = None
+        self._follow_pending = False
+        # 追従のお知らせを /watch で確認したとき、ロックの外で呼ぶ（追従側も確認済みにする）
+        self.on_follow_ack: Callable[[], None] | None = None
 
     # ---------------- 画面から ----------------
     def start(self, now: float) -> str | None:
@@ -158,17 +171,73 @@ class Watch:
     def stop(self) -> None:
         with self._lock:
             self._to_off(MSG_STOPPED)
+            self._resume = None
+            self._follow_pending = False
 
     def scan_now(self, now: float) -> None:
         with self._lock:
             if self._state == "waiting":
                 self._next_scan = now
 
-    def acknowledge(self, now: float) -> None:
+    def acknowledge(self, now: float, relay: bool = True) -> None:
+        """/watch の「様子を確認しました」。追従のお知らせがあれば、追従側にも伝える（relay=False なら伝えない）。"""
         with self._lock:
-            if self._state == "alerted":
-                self._to_waiting(now, "")
-                self._record(EV_ACK, "連絡を見て、様子を確認しました")
+            if self._state != "alerted":
+                return
+            follow = self._follow_pending
+            self._leave_alert(now, MSG_ACK)
+        if follow and relay and self.on_follow_ack is not None:
+            try:
+                self.on_follow_ack()
+            except Exception:
+                log.exception("telling the follow check about the ack failed")
+
+    def acknowledge_follow(self, now: float) -> None:
+        """追従のページで確認した。追従のお知らせだけを確認済みにする（家の見回しのお知らせは残す）。"""
+        with self._lock:
+            if self._state != "alerted" or not self._follow_pending:
+                return
+            if self._resume is None:          # 家の見回しのお知らせも出ている
+                self._follow_pending = False
+                return
+            self._leave_alert(now, MSG_ACK_ON_FOLLOW_PAGE)
+
+    def report_follow_fall(self, alert: Alert, why: str, heard: str | None = None) -> None:
+        """追従中の倒れの確かめが連絡すると決めた（why：no_reply・no_photo・help、heard：聞こえた言葉）。
+        /watch を赤いお知らせにし、写真を残し、記録に足し、連絡（モック）を 1 回送る。
+        追従側のロックの中から呼ばれるので、ここから追従側を呼ばない。"""
+        with self._lock:
+            verdict = Verdict(True, alert.likelihood, alert.description)
+            shot = _Shot(self._next_id, FOLLOW_LABEL, alert.at, alert.content_type, alert.image, verdict, None)
+            self._next_id += 1
+            self._kept[shot.id] = shot
+            self._alerts.append({"at": shot.at, "description": alert.description,
+                                 "likelihood": alert.likelihood, "shot_id": shot.id,
+                                 "source": SOURCE_FOLLOW, "why": why, "heard": heard})
+            if self._state != "alerted":
+                self._resume = "off" if self._state == "off" else "waiting"
+            self._state = "alerted"
+            self._phase = None
+            self._message = MSG_FOLLOW_ALERTED
+            self._follow_pending = True
+            try:
+                self.notifier.send(alert)
+            except Exception as exc:
+                log.exception("notify failed")
+                self._message = f"家族への連絡に失敗しました（{type(exc).__name__}）"
+            self._record(EV_ALERT, self._message, [shot], source=SOURCE_FOLLOW, why=why, heard=heard)
+
+    def _leave_alert(self, now: float, message: str) -> None:
+        """お知らせを確認した：入る前が止まっていた（その間に止める操作があった）なら off、ほかは waiting。"""
+        if self._resume == "off":
+            self._state = "off"
+            self._phase = None
+            self._message = ""
+        else:
+            self._to_waiting(now, "")
+        self._resume = None
+        self._follow_pending = False
+        self._record(EV_ACK, message)
 
     def close(self) -> None:
         self.stop()
@@ -199,7 +268,9 @@ class Watch:
         if count == self._stops_seen:
             return False
         self._stops_seen = count
-        if self._state != "off":
+        if self._state == "alerted" and self._follow_pending:
+            self._resume = "off"       # 追従のお知らせは家族が確認するまで出す。確認のあとは止まったまま
+        elif self._state != "off":
             self._to_off(MSG_STOPPED)
         return True
 
@@ -343,10 +414,11 @@ class Watch:
         while len(self._store) > SHOTS_KEPT:
             self._store.popitem(last=False)
 
-    def _record(self, kind: str, message: str, shots: list[_Shot] = ()) -> None:
-        """記録に出来事を足す。画面は snapshot の history_rev が変わったら /api/watch/history を引く。"""
+    def _record(self, kind: str, message: str, shots: list[_Shot] = (), **extra) -> None:
+        """記録に出来事を足す（extra は追従のお知らせの source・why・heard など）。
+        画面は snapshot の history_rev が変わったら /api/watch/history を引く。"""
         self._history.append({"id": self._next_event, "at": self.wall(), "kind": kind,
-                              "message": message, "shots": [s.row() for s in shots]})
+                              "message": message, "shots": [s.row() for s in shots], **extra})
         self._next_event += 1
         self._history_rev += 1
 

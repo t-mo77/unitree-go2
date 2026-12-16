@@ -4,11 +4,12 @@ import time
 
 import pytest
 
-from voice_ltl.notify import MockNotifier
+from voice_ltl.notify import Alert, MockNotifier
 from voice_ltl.still_images import StillCamera, placeholder_images
 from voice_ltl.vision import Verdict, VisionError
-from voice_ltl.watch import (BUSY, MSG_NO_FRAME, MSG_PERSON_FIRST, MSG_TURN_FAILED, MSG_TURN_TIMEOUT,
-                             SHOTS_KEPT, TURN_DEGREES, Watch, WatchConfig, watch_config, watch_loop)
+from voice_ltl.watch import (BUSY, FOLLOW_LABEL, MSG_ACK_ON_FOLLOW_PAGE, MSG_FOLLOW_ALERTED, MSG_NO_FRAME,
+                             MSG_PERSON_FIRST, MSG_TURN_FAILED, MSG_TURN_TIMEOUT, SHOTS_KEPT, TURN_DEGREES, Watch,
+                             WatchConfig, watch_config, watch_loop)
 
 TURN_S = 2.0   # FakeDriver の旋回にかかる秒数
 
@@ -554,3 +555,96 @@ def test_live_frame_comes_from_the_camera():
             raise OSError("no camera")
     w = Watch(rig.driver, Broken(), rig.judge, rig.notifier, WatchConfig(), "偽物")
     assert w.live_frame() is None
+
+
+# ---------------- 追従中の倒れを、見守りのお知らせとして受ける ----------------
+
+class BrokenNotifier:
+    def send(self, alert):
+        raise RuntimeError("smtp down")
+
+
+def follow_alert(t=1000.0):
+    return Alert(t, "床に横になっている人", 0.8, b"img-follow", "image/jpeg")
+
+
+def test_follow_fall_turns_the_watch_red_and_notifies_once():
+    rig = Rig()
+    rig.watch.report_follow_fall(follow_alert(), "no_reply")
+    snap = rig.snap()
+    assert snap["state"] == "alerted" and snap["message"] == MSG_FOLLOW_ALERTED
+    a = snap["alerts"][-1]
+    assert (a["source"], a["why"], a["heard"], a["likelihood"]) == ("follow", "no_reply", None, 0.8)
+    assert rig.watch.shot_image(a["shot_id"]) == ("image/jpeg", b"img-follow")
+    assert len(rig.notifier.sent) == 1
+    ev = rig.watch.history()["events"][-1]
+    assert ev["kind"] == "alert" and ev["source"] == "follow" and ev["shots"][0]["label"] == FOLLOW_LABEL
+
+
+def test_follow_alert_ack_goes_back_to_off_when_the_watch_was_off():
+    rig = Rig()
+    calls = []
+    rig.watch.on_follow_ack = lambda: calls.append(1)
+    rig.watch.report_follow_fall(follow_alert(), "help", "助けて")
+    rig.watch.acknowledge(rig.t)
+    assert rig.state() == "off" and calls == [1]
+    assert [e["kind"] for e in rig.watch.history()["events"]] == ["alert", "ack"]
+
+
+def test_follow_alert_ack_goes_back_to_waiting_when_watching():
+    rig = Rig()
+    rig.watch.start(0.0)
+    rig.run(10)
+    rig.watch.report_follow_fall(follow_alert(), "no_reply")
+    rig.watch.acknowledge(rig.t)
+    assert rig.state() == "waiting" and rig.snap()["next_scan_in"] > 0
+
+
+def test_a_stop_does_not_clear_a_follow_alert_and_ack_then_stays_off():
+    rig = Rig()
+    rig.watch.start(0.0)
+    rig.run(10)
+    rig.watch.report_follow_fall(follow_alert(), "no_reply")
+    rig.driver.stop()
+    rig.run(1)
+    assert rig.state() == "alerted"
+    rig.watch.acknowledge(rig.t)
+    assert rig.state() == "off"
+
+
+def test_failed_notify_is_shown_on_a_follow_alert():
+    rig = Rig()
+    rig.watch.notifier = BrokenNotifier()
+    rig.watch.report_follow_fall(follow_alert(), "no_reply")
+    assert rig.state() == "alerted" and rig.snap()["message"].startswith("家族への連絡に失敗しました")
+
+
+def test_follow_page_ack_clears_only_the_follow_alert():
+    rig = Rig([0.0, 0.0, 0.5, 0.7], WatchConfig(confirm_s=1.0))
+    rig.watch.start(0.0)
+    rig.run(10)
+    assert rig.state() == "alerted"              # 家の見回しのお知らせ
+    rig.watch.report_follow_fall(follow_alert(), "no_reply")
+    rig.watch.acknowledge_follow(rig.t)
+    assert rig.state() == "alerted"              # 家のお知らせは残る
+    rig.watch.acknowledge(rig.t)
+    assert rig.state() == "waiting"
+
+
+def test_follow_page_ack_alone_does_not_call_back():
+    rig = Rig()
+    calls = []
+    rig.watch.on_follow_ack = lambda: calls.append(1)
+    rig.watch.report_follow_fall(follow_alert(), "no_reply")
+    rig.watch.acknowledge_follow(rig.t)
+    assert rig.state() == "off" and calls == []
+    assert rig.watch.history()["events"][-1]["message"] == MSG_ACK_ON_FOLLOW_PAGE
+
+
+def test_stop_button_clears_a_follow_alert_without_calling_back():
+    rig = Rig()
+    calls = []
+    rig.watch.on_follow_ack = lambda: calls.append(1)
+    rig.watch.report_follow_fall(follow_alert(), "no_reply")
+    rig.watch.stop()
+    assert rig.state() == "off" and calls == []

@@ -180,3 +180,23 @@ test("alarm: names both checks and the photo", () => {
   assert.match(alarmView({ ...snap, message: "家族への連絡に失敗しました（OSError）" }, events).failed, /送れませんでした/);
   assert.equal(heroView(snap, events).live, "alert");
 });
+
+test("alarm text for a fall seen while walking together", () => {
+  const t = at(16, 14, 5);
+  const snap = (why, heard = null) => ({ state: "alerted", message: "", alerts: [
+    { at: t, description: "床に横になっている人", likelihood: 0.8, shot_id: 7, source: "follow", why, heard }] });
+  const start = "14:05、一緒に歩いていた方が倒れているように見えたので、Go2 が声をかけ";
+  assert.equal(alarmView(snap("no_reply"), []).text, `${start}ましたが、返事がありませんでした。`);
+  assert.equal(alarmView(snap("help", "助けて"), []).text, `${start}たところ、「助けて」と言っています。`);
+  assert.match(alarmView(snap("no_photo"), []).text, /写真では確かめられませんでした。$/);
+  assert.equal(alarmView(snap("other"), []).text, "14:05、一緒に歩いていた方が倒れているように見えます。");
+  const a = alarmView(snap("no_reply"), []);
+  assert.equal(a.shotId, 7);
+  assert.equal(a.caption, "14:05 の写真　AI の見立て：床に横になっている人");
+});
+
+test("a fall seen while walking is its own line in the history", () => {
+  assert.equal(eventView(ev("alert", at(16, 14, 5), { source: "follow" })).text,
+    "歩いている途中で倒れたのを確かめ、ご家族に知らせました（試作）。");
+  assert.equal(eventView(ev("alert", at(16, 14, 5))).text, "倒れているのを確かめ、ご家族に知らせました（試作）。");
+});
