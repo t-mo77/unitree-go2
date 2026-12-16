@@ -3,6 +3,7 @@
 // 声は足すもの：follow_voice.js（window.FollowVoice）が読めなくても、追尾のボタンが動くことを確かめる。
 // 声の答えとボタンのつなぎ（「来て」で追尾を始める・止めたあとの「来て」では始めない）と、
 // 音声認識のモデルの様子をマイクの欄に出し続けることも確かめる。
+// 「見守り」は、このページを離れずに /watch を上に重ねる（離れると追尾が止まる）ことも確かめる。
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -49,6 +50,16 @@ class FakeElement extends Listeners {
   click() {
     this.dispatch("click");
   }
+
+  // 見守りを重ねる <dialog>・<iframe>
+  showModal() { this.open = true; }
+  replaceChildren(...children) { this.children = children; }
+  close() {
+    if (!this.open) return;
+    this.open = false;
+    this.dispatch("close");
+  }
+  focus() {}
 
   // 追尾・LiDAR の設定の欄（<details> の中の form）。開いたときだけ中身を作るので、ここでは空
   closest(selector) {
@@ -115,7 +126,7 @@ const settle = async (times = 8) => {
     FollowVoice をその関数で変えたもの（古い follow_voice.js をキャッシュから読んだときなど）。
     answers は URL ごとの答え（関数なら呼んだ値、Error なら投げる）。タイマーは覚えるだけで、
     fire(ms) でその長さのものを動かす。 */
-function loadPage({ voice = true, voiceParts = true, answers = {} } = {}) {
+function loadPage({ voice = true, voiceParts = true, answers = {}, watch = false } = {}) {
   const elements = new Map();
   const element = (id) => {
     if (!elements.has(id)) elements.set(id, new FakeElement(id));
@@ -132,7 +143,27 @@ function loadPage({ voice = true, voiceParts = true, answers = {} } = {}) {
   Object.assign(page, {
     // createElement：シミュレーションの人の速さの欄に ▲▼ を足す（中身は見ない）
     document: { getElementById: element, createElement: (tag) => new FakeElement(tag), hidden: false },
-    location: { host: "localhost:8810" },
+    location: { host: "localhost:8810", origin: "http://localhost:8810", pathname: "/", search: "", hash: "" },
+    // 履歴：戻る・進むは、ブラウザと同じく少しあとに popstate
+    history: {
+      state: null,
+      entries: [""],
+      at: 0,
+      pushState(state, title, url) {
+        this.entries.splice(this.at + 1, Infinity, url);
+        this.at += 1;
+        page.location.hash = url;
+      },
+      replaceState(state, title, url) {
+        this.entries[this.at] = url.startsWith("#") ? url : "";
+        page.location.hash = this.entries[this.at];
+      },
+      back() {
+        if (this.at === 0) return;
+        this.at -= 1;
+        setImmediate(() => { page.location.hash = this.entries[this.at]; page.dispatch("popstate"); });
+      },
+    },
     navigator: {
       mediaDevices: {
         getUserMedia: (constraints) => {
@@ -160,7 +191,7 @@ function loadPage({ voice = true, voiceParts = true, answers = {} } = {}) {
     clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].cleared = true; },
     fetch: async (url, options = {}) => {
       requests.push({ url, method: options.method ?? "GET", body: options.body });
-      if (url === "/api/config") return reply({ control: "own", sim: false, camera: false, voice });
+      if (url === "/api/config") return reply({ control: "own", sim: false, camera: false, voice, watch });
       const answer = answers[url.split("?")[0]];
       if (answer instanceof Error) throw answer;
       return typeof answer === "function" ? answer(options, url) : answer ?? reply({});
@@ -487,4 +518,91 @@ test("turning the microphone off and on keeps the model status", async () => {
   await settle();
   assert.equal(button.getAttribute("aria-pressed"), "true");
   assert.equal(element("talk-title").textContent, "聞き取り中");
+});
+
+// ---------------- 見守りを重ねる ----------------
+const click = (el, extra = {}) => {
+  let prevented = false;
+  el.dispatch("click", { button: 0, preventDefault: () => { prevented = true; }, ...extra });
+  return prevented;
+};
+
+test("the watch link lays /watch over this page, so following keeps going", async () => {
+  const { page, element, sockets } = loadPage({ voiceParts: false, watch: true });
+  await settle();
+  const link = element("watch-link");
+  const view = element("watch-view");
+  assert.equal(link.hidden, false);
+  element("follow-start").click();
+  await settle();
+  assert.equal(sockets.length, 1);
+
+  assert.equal(click(link), true);                // このページは離れない
+  assert.equal(view.open, true);
+  const frame = view.children[0];                 // 開くたびに作る <iframe>
+  frame.contentWindow = {};
+  assert.equal(frame.src, "/watch?embed=1");
+  assert.equal(page.location.hash, "#watch");
+  assert.equal(sockets[0].closed, false);         // 追尾は続く
+
+  // 重ねた /watch のタブの名前（知らせ）を、このタブにも出す
+  page.dispatch("message", { origin: "http://localhost:8810", source: frame.contentWindow,
+    data: { type: "watch:title", title: "【お知らせ】倒れている可能性があります — 見守り" } });
+  assert.equal(page.document.title, "【お知らせ】倒れている可能性があります — 見守り");
+
+  // ほかのページからの知らせは聞かない
+  page.dispatch("message", { origin: "http://example.com", source: frame.contentWindow, data: { type: "watch:close" } });
+  page.dispatch("message", { origin: "http://localhost:8810", source: {}, data: { type: "watch:close" } });
+  assert.equal(view.open, true);
+
+  // 重ねた /watch の「追尾に戻る」
+  page.dispatch("message", { origin: "http://localhost:8810", source: frame.contentWindow, data: { type: "watch:close" } });
+  await settle();
+  assert.equal(view.open, false);
+  assert.deepEqual(view.children, []);            // 見えない間は映像を引かない（<iframe> ごと捨てる）
+  page.dispatch("message", { origin: "http://localhost:8810", source: frame.contentWindow, data: { type: "watch:close" } });
+  assert.equal(page.location.hash, "");
+  assert.equal(page.document.title, undefined);   // 元の名前（にせの DOM では無し）
+  assert.equal(sockets[0].closed, false);
+
+  // ブラウザの戻るでも閉じる（ページは離れない）
+  click(link);
+  assert.equal(view.open, true);
+  assert.notEqual(view.children[0], frame);       // 新しい <iframe>（同じものの src を替えると履歴が増える）
+  page.history.back();
+  await settle();
+  assert.equal(view.open, false);
+  assert.equal(page.location.hash, "");
+  assert.equal(sockets[0].closed, false);
+
+  // 中クリック・Ctrl を押したクリックは、ふつうに新しいタブで開く
+  assert.equal(click(link, { ctrlKey: true }), false);
+  assert.equal(click(link, { button: 1 }), false);
+  assert.equal(view.open, false);
+});
+
+test("a page reloaded with #watch lays the watch over it again", async () => {
+  const { page, element } = (() => {
+    const loaded = loadPage({ voiceParts: false, watch: true });
+    return loaded;
+  })();
+  page.location.hash = "#watch";                  // 設定を読む前に、#watch で開いたとする
+  await settle();
+  const view = element("watch-view");
+  assert.equal(view.open, true);
+  view.close();                                   // Esc：履歴は足していないので、#watch だけ消す
+  assert.equal(page.location.hash, "");
+  assert.equal(page.history.at, 0);
+});
+
+test("a cut connection brings the tracking page back over the watch", async () => {
+  const { element, sockets } = loadPage({ voiceParts: false, watch: true });
+  await settle();
+  element("follow-start").click();
+  await settle();
+  click(element("watch-link"));
+  assert.equal(element("watch-view").open, true);
+  sockets[0].dispatch("close");                   // 「止まる」でなく切れた
+  assert.equal(element("watch-view").open, false);
+  assert.match(element("follow-status").textContent, /非常停止/);
 });

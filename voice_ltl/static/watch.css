@@ -78,6 +78,7 @@ button { font: inherit; }
   font-size: 14px; cursor: pointer; white-space: nowrap;
 }
 .about-btn svg { display: block; }
+html[data-embed="true"] .op-link { text-decoration: none; }
 
 /* ---------------- 本体：左に「いま」、右に「記録」 ---------------- */
 .layout {
@@ -262,6 +263,9 @@ details.day[open] > summary { margin-bottom: 4px; }
   .brand svg { width: 30px; height: 30px; }
   .brand-name { font-size: 18px; }
   .brand-sub, .op-link, .about-label { display: none; }
+  /* 追尾のページに重ねたとき：戻るボタンは出し、つながりは印だけにする */
+  html[data-embed="true"] .op-link { display: inline-flex; }
+  html[data-embed="true"] #link-text { display: none; }
   .top-right { gap: 10px; font-size: 13px; }
   .about-btn { min-height: 34px; padding: 0 8px; }
   .layout {

@@ -245,3 +245,12 @@ body.follow {
   .fbtn { padding: 0 12px; }
   .fmain { padding: 8px; gap: 8px; }
 }
+
+/* 見守り（/watch）を、このページの上いっぱいに重ねる。追尾はこのページの接続で動くので、ページは離れない */
+.watch-view {
+  width: 100vw; height: 100dvh; max-width: none; max-height: none; margin: 0; padding: 0; border: 0;
+  background: #EEF2EF;
+}
+.watch-view::backdrop { background: #EEF2EF; }
+.watch-frame { display: block; width: 100%; height: 100%; border: 0; }
+html:has(.watch-view[open]) { overflow: hidden; }

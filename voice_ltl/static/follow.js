@@ -41,7 +41,10 @@ async function loadConfig() {
     document.getElementById("sim-human-controls").hidden = !simHuman;
     map.classList.toggle("sim-drag", simulating);
     if (config.camera) startCamera(config.sim);
-    if (config.watch) document.getElementById("watch-link").hidden = false;
+    if (config.watch) {
+      watchLink.hidden = false;
+      if (location.hash === WATCH_HASH) openWatch(false);   // 見守りを重ねたまま読み込み直した
+    }
     if (config.voice) {
       document.getElementById("talk").hidden = false;
       if (voiceParts) {
@@ -123,6 +126,7 @@ function startFollow() {
     updateButtons();
     if (!finished) {
       statusText.textContent = "接続が切れ、Go2 の停止を確認できません。純正リモコンで非常停止してください。";
+      closeWatch();   // 見守りを重ねていても、この知らせは隠さない
     }
   });
 }
@@ -151,6 +155,74 @@ stopButton.addEventListener("click", async () => {
 window.addEventListener("pagehide", () => {
   startGate.stopped();
   currentSocket?.close();
+});
+
+// ---------------- 見守り（/watch）を、このページの上に重ねる ----------------
+// 追尾は、このページの接続（/ws/follow）が続いている間だけ動く（ページを離れると上の pagehide で止まる）。
+// なので「見守り」では別のページへ移らず、/watch をこのページの上いっぱいに重ねて、見た目だけを替える。
+// 追尾・声の操作・倒れの確かめの声かけは、そのまま続く。戻るのは、/watch の「追尾に戻る」・Esc・ブラウザの戻る。
+// 新しいタブで開いた /watch（中クリックなど）は、ふつうのページ（追尾は、このタブで続く）。
+const watchLink = document.getElementById("watch-link");
+const watchView = document.getElementById("watch-view");
+const WATCH_HASH = "#watch";
+const WATCH_URL = "/watch?embed=1";
+const pageTitle = document.title;
+let watchPushed = false;   // 重ねるときに履歴を 1 つ足したか（閉じるときは戻る）
+// 重ねている /watch の <iframe>。開くたびに作り、閉じたら捨てる（見えない間は映像も記録も引かない）。
+// 同じ <iframe> の src を替えると、その分ブラウザの履歴が増え、「戻る」が <iframe> の中だけを戻してしまう
+let watchFrame = null;
+
+function openWatch(push) {
+  if (watchView.open) return;
+  if (push && location.hash !== WATCH_HASH) {
+    history.pushState({ watch: true }, "", WATCH_HASH);
+    watchPushed = true;
+  }
+  watchFrame = document.createElement("iframe");
+  watchFrame.className = "watch-frame";
+  watchFrame.title = "見守り";
+  watchFrame.src = WATCH_URL;
+  watchView.replaceChildren(watchFrame);
+  watchView.showModal();
+  watchFrame.focus();
+}
+
+function closeWatch() {
+  if (watchView.open) watchView.close();   // 後始末は close のところ（Esc で閉じたときも同じ）
+}
+
+watchLink.addEventListener("click", (event) => {
+  if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;   // 新しいタブ・窓
+  event.preventDefault();
+  openWatch(true);
+});
+
+watchView.addEventListener("close", () => {
+  watchView.replaceChildren();
+  watchFrame = null;
+  document.title = pageTitle;
+  if (location.hash === WATCH_HASH) {
+    if (watchPushed) history.back();
+    else history.replaceState(history.state, "", location.pathname + location.search);
+  }
+  watchPushed = false;
+  watchLink.focus();
+});
+
+window.addEventListener("popstate", () => {
+  if (location.hash === WATCH_HASH) openWatch(false);   // 進む
+  else {
+    watchPushed = false;   // もう戻ってある
+    closeWatch();
+  }
+});
+
+// 重ねた /watch から：閉じて追尾のページに戻る・タブの名前（知らせのときは【お知らせ】）
+window.addEventListener("message", (event) => {
+  if (event.origin !== location.origin || !watchFrame || event.source !== watchFrame.contentWindow) return;
+  const data = event.data || {};
+  if (data.type === "watch:close") closeWatch();
+  else if (data.type === "watch:title" && watchView.open) document.title = String(data.title || pageTitle);
 });
 
 // ---------------- 声で操作する（話すだけで聞き取る） ----------------

@@ -25,6 +25,11 @@ function followDevText(follow) {
   return parts.join("・");
 }
 
+// 追尾のページの上に重ねて開いたとき（follow.js の openWatch）。「Go2 の操作画面」へ移ると追尾のページを離れ、
+// 追尾が止まってしまうので、代わりに「追尾に戻る」で重ねた画面を閉じてもらう（postMessage）
+const EMBEDDED = window.parent !== window && new URLSearchParams(location.search).has("embed");
+let sentTitle = "";
+
 let snap = null;
 let events = [];            // 記録（古い順）
 let historyRev = -1;
@@ -225,6 +230,10 @@ function render() {
   const hero = V.heroView(snap, events);
   const alerted = !!snap && snap.state === "alerted";
   document.title = alerted ? "【お知らせ】倒れている可能性があります — 見守り" : "見守り — いまの様子";
+  if (EMBEDDED && sentTitle !== document.title) {
+    sentTitle = document.title;
+    window.parent.postMessage({ type: "watch:title", title: document.title }, location.origin);
+  }
 
   // 上の大きな文（知らせのときは赤い枠に替える）
   $("app").dataset.alerted = String(alerted);
@@ -307,6 +316,24 @@ $("alarm-icon").innerHTML = V.ICONS.fallen;
 $("live-empty-icon").innerHTML = V.ICONS.noCamera;
 $("about-icon").innerHTML = V.ICONS.info;
 $("about-open").addEventListener("click", () => $("about").showModal());
+
+function backToFollow(event) {
+  event.preventDefault();
+  if ($("about").open) $("about").close();
+  window.parent.postMessage({ type: "watch:close" }, location.origin);
+}
+
+if (EMBEDDED) {
+  document.documentElement.dataset.embed = "true";
+  const op = $("op-link");
+  op.classList.add("about-btn");
+  op.innerHTML = `${V.ICONS.back}<span>追尾に戻る</span>`;
+  $("about-follow").textContent = "追尾の画面に戻る";
+  for (const a of [op, $("about-follow")]) a.addEventListener("click", backToFollow);
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !$("about").open) backToFollow(event);   // 説明の窓が開いていれば、その窓を閉じるだけ
+  });
+}
 document.querySelectorAll(".dot-slot").forEach((slot) => { slot.innerHTML = V.ICONS.dot; });
 
 $("ack").addEventListener("click", () => post("/api/watch/ack"));
