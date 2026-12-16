@@ -4,7 +4,9 @@
 
 const V = window.WatchView;
 const $ = (id) => document.getElementById(id);
-const LIVE_PERIOD_MS = 1000;   // いまの様子の写真を取り直す間隔
+// いまの様子：追尾のページ（follow.js の startCamera）と同じく、カメラのいちばん新しいコマを 0.2 秒ごとに引いて
+// 差し替える（実機の Go2 も 0.2 秒ごとに 1 コマを返す：voice_ltl/camera.py の VideoHubCamera）
+const LIVE_PERIOD_MS = 200;
 const LIVE_STALE_S = 15;       // これより古い写真は「止まっています」と出す
 
 // motion_status：追尾のページと分け合う Go2 の空き具合（voice_ltl/follow.py の WatchMotion.status）
@@ -183,7 +185,7 @@ function showNoLive(text) {
 async function pollLive() {
   if (!document.hidden) {
     try {
-      const res = await fetch("/api/watch/live", { cache: "no-store" });
+      const res = await fetch("/api/watch/live", { cache: "no-store", signal: AbortSignal.timeout(2000) });
       if (res.status === 200) {
         const age = parseFloat(res.headers.get("X-Frame-Age") || "0") || 0;
         const blob = await res.blob();
