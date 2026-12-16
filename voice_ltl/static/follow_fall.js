@@ -10,6 +10,8 @@
     confirming: "返事が無いので、もう一度撮っています",
     alerted: "家族に連絡しました（モック）",
   };
+  // 見守りにつないでいるとき（snapshot の alert_to が "watch"）は、連絡を /watch のお知らせにしている
+  const TOLD_WATCH = "見守りの画面（/watch）に知らせました";
   const KIND_TEXT = { ok: "大丈夫", help: "助けが要る", unclear: "はっきりしない" };
   const STYLE = `
     .fpane-fall { background: var(--surface); overflow-y: auto; padding: 12px 14px; display: grid; gap: 10px; align-content: start; }
@@ -100,8 +102,9 @@
     replyRow.append($.reply, send);
     const title = el("h2", "ffall-title", "倒れの確かめ");
     title.id = "fall-title";
+    $.alertsTitle = el("div", "ffall-meta", "連絡（モック）");
     card.append(title, $.state, $.msg, $.meta, $.shot, $.heard, replyRow,
-                el("div", "ffall-meta", "連絡（モック）"), $.alerts, $.ack, $.cameraRow, $.note,
+                $.alertsTitle, $.alerts, $.ack, $.cameraRow, $.note,
                 testSound, $.soundNote);
   }
 
@@ -145,7 +148,9 @@
   }
 
   function render(s) {
-    $.state.textContent = STATE_TEXT[s.state] || s.state;
+    const toWatch = s.alert_to === "watch";
+    $.state.textContent = s.state === "alerted" && toWatch ? TOLD_WATCH : (STATE_TEXT[s.state] || s.state);
+    $.alertsTitle.textContent = toWatch ? "連絡" : "連絡（モック）";
     $.state.dataset.tone = s.state === "alerted" ? "alert" : (s.state === "asking" ? "ask" : "");
     $.msg.textContent = s.message || "";
     const left = s.reply_left === null ? "" : `　返事を待つ残り ${Math.ceil(s.reply_left)} 秒`;
@@ -162,11 +167,11 @@
     }
     $.heard.replaceChildren(...s.heard.map(
       (h) => el("li", "", `聞いた返事：「${h.text}」→ ${KIND_TEXT[h.kind] || h.kind}（${h.reason}）`)));
-    const alertsKey = JSON.stringify(s.alerts);
+    const alertsKey = JSON.stringify([s.alerts, toWatch]);
     if (alertsKey !== shownAlerts) {
       shownAlerts = alertsKey;
       $.alerts.replaceChildren(...s.alerts.slice().reverse().map((a) => el("li", "ffall-alert",
-        `${new Date(a.at * 1000).toLocaleTimeString("ja-JP")} ここで家族に連絡（モック）：${a.description}（${a.reason}）`)));
+        `${new Date(a.at * 1000).toLocaleTimeString("ja-JP")} ${toWatch ? "見守りの画面に知らせました" : "ここで家族に連絡（モック）"}：${a.description}（${a.reason}）`)));
     }
     $.ack.hidden = s.state !== "alerted";
     $.cameraRow.hidden = !s.camera;

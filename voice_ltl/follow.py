@@ -2018,6 +2018,16 @@ def start_watch(settings, kind, track, camera, stop):
     return watch
 
 
+def link_fall_to_watch(fall, watch, clock=time.monotonic) -> None:
+    """追従中の倒れの確かめ（FallCheck）の連絡を、見守り（Watch）の /watch のお知らせにする
+    （設計書 docs/superpowers/specs/2026-12-16-follow-fall-to-watch-design.md）。
+    連絡（モック）は見守りから 1 回だけ。どちらの画面で確認しても、両方が確認済みになる。
+    呼び合いは、どちらも自分のロックの外から（追従 → 見守り の relay だけは追従のロックの中）。"""
+    fall.relay = watch.report_follow_fall
+    fall.on_ack = lambda: watch.acknowledge_follow(clock())
+    watch.on_follow_ack = lambda: fall.acknowledge(fall.clock(), relay=False)
+
+
 def main():
     logging.basicConfig(level=logging.INFO)
     try:
@@ -2062,6 +2072,9 @@ def main():
                 watch = None
                 try:
                     watch = start_watch(watch_settings, kind, track, camera, fall_stop)
+                    if fall is not None and watch is not None:
+                        link_fall_to_watch(fall, watch)
+                        log.info("倒れの確かめの知らせは見守りの画面（/watch）に出します")
                     log.info("UWB 追尾のページ: http://localhost:%d", page_port)
                     if watch is not None:
                         log.info("見守り: http://localhost:%d/watch（AI: %s）", page_port, watch.vision_label)

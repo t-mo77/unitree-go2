@@ -4,6 +4,8 @@
 人が立ち止まり、Go2 が人の方を向いて待つ（WalkToUwb.waiting）と、少し待ってから前のカメラで撮って
 AI に聞く。倒れていそうなら「大丈夫ですか？」と声を出し、返事（書き起こした文）を AI に判断させる。
 助けが要る・返事が無くまだ倒れていそうなら、家族に連絡する（モック）。
+見守り（watch.py）につないだとき（follow.link_fall_to_watch）は、連絡を見守りに渡し、/watch の赤いお知らせにする
+（設計書 docs/superpowers/specs/2026-12-16-follow-fall-to-watch-design.md）。
 
 - 追従の制御には手を出さず、track の owner・waiting・person.walking を読むだけ。Go2 に指令は送らない。
 - 追従が終わったら（停止ボタン・「止まって」）、声かけの途中でも何も言わず、連絡もしない。
@@ -42,6 +44,11 @@ MSG_NO_GO2_SPEAKER = "Go2 のスピーカーが使えません。"
 MSG_ECHO = "Go2 の声を拾ったようです（返事として扱いません）"
 REASON_NO_REPLY = "返事がありません"
 REASON_NO_PHOTO = "返事がありません（写真では確かめられませんでした）"
+# 連絡のわけ（見守りの画面 /watch が、家族向けの文を選ぶのに使う）
+WHY_NO_REPLY = "no_reply"
+WHY_NO_PHOTO = "no_photo"
+WHY_HELP = "help"
+MSG_TOLD_WATCH = "見守りの画面に知らせました"
 LATE_REPLY_S = 8.0     # 返事が無く「倒れていない」とした後も、この秒数は遅れて届いた返事を受ける
 ASK_AGAIN_S = 60.0     # 「大丈夫」などで済んだあと、同じ止まりの間に聞き直すまでの秒数
 
@@ -185,6 +192,10 @@ class FallCheck:
         self._alerts: list[dict] = []
         self._next_id = 1
         self._speak_error = ""
+        # 見守り（watch.Watch）につないだとき（follow.link_fall_to_watch）：連絡は relay(Alert, why, heard) で
+        # 見守りに渡し、ここの notifier では送らない。確認したら on_ack を呼ぶ（ロックの外）
+        self.relay: Callable[[Alert, str, str | None], None] | None = None
+        self.on_ack: Callable[[], None] | None = None
 
     # ---------------- 外から ----------------
     def listening(self) -> bool:
@@ -216,7 +227,7 @@ class FallCheck:
             self._heard.append({"text": text, "kind": verdict.kind, "reason": verdict.reason, "by": verdict.by})
             now = self.clock()
             if verdict.kind == "help":
-                self._alert(f"「{text}」と言っています")
+                self._alert(f"「{text}」と言っています", WHY_HELP, text)
             elif verdict.kind == "ok" and self._state in ("asking", "confirming"):
                 self._to_watching(now, f"「{text}」と返事がありました（{verdict.reason}）", checked=True)
                 self._cleared_at = now
@@ -226,10 +237,17 @@ class FallCheck:
                 self._message = f"「{text}」は返事として分かりませんでした（{verdict.reason}）"
         return verdict
 
-    def acknowledge(self, now: float) -> None:
+    def acknowledge(self, now: float, relay: bool = True) -> None:
+        """連絡を確認した。見守りにつないでいれば、見守りにも伝える（relay=False なら伝えない）。"""
         with self._lock:
-            if self._state == "alerted":
-                self._to_watching(now, "", checked=True)
+            if self._state != "alerted":
+                return
+            self._to_watching(now, "", checked=True)
+        if relay and self.on_ack is not None:
+            try:
+                self.on_ack()
+            except Exception:
+                log.exception("telling the watch about the ack failed")
 
     def stop(self) -> None:
         with self._lock:
@@ -322,7 +340,7 @@ class FallCheck:
             self._judging = True
         elif now > self._deadline:
             if self._state == "confirming":      # 返事が無く、写真でも確かめられない：知らせる側に倒す
-                self._alert(REASON_NO_PHOTO)
+                self._alert(REASON_NO_PHOTO, WHY_NO_PHOTO)
             else:
                 self._to_watching(now, MSG_NO_FRAME, checked=True)
 
@@ -341,10 +359,10 @@ class FallCheck:
         confirming = self._state == "confirming"
         if confirming and verdict is None:
             self._message = error or MSG_NO_FRAME
-            self._alert(REASON_NO_PHOTO)              # 返事が無く、写真でも確かめられない：知らせる側に倒す
+            self._alert(REASON_NO_PHOTO, WHY_NO_PHOTO)  # 返事が無く、写真でも確かめられない：知らせる側に倒す
         elif confirming and verdict.fallen_likelihood >= self.config.min_confidence:
             self._shot = shot
-            self._alert(REASON_NO_REPLY)
+            self._alert(REASON_NO_REPLY, WHY_NO_REPLY)
         elif confirming:
             self._to_watching(now, MSG_SILENT_NOT_FALLEN, checked=True)
             self._cleared_at = now
@@ -383,7 +401,7 @@ class FallCheck:
         self._reply_until = now + speaking + self.config.reply_s   # 言い終えてから数える
         self._say("are_you_ok")
 
-    def _alert(self, reason: str) -> None:
+    def _alert(self, reason: str, why: str, heard: str | None = None) -> None:
         shot = self._shot
         v = shot.verdict
         self._kept[shot.id] = shot
@@ -391,14 +409,29 @@ class FallCheck:
                              "likelihood": v.fallen_likelihood, "shot_id": shot.id, "reason": reason})
         self._state = "alerted"
         self._round += 1
-        self._message = f"家族に連絡しました（モック）：{reason}"
-        try:
-            self.notifier.send(Alert(shot.at, f"{v.description}（{reason}）", v.fallen_likelihood,
-                                     shot.image, shot.content_type))
-        except Exception as exc:
-            log.exception("notify failed")
-            self._message = f"家族への連絡に失敗しました（{type(exc).__name__}）"
+        if not self._relay(reason, why, heard, shot, v):
+            self._message = f"家族に連絡しました（モック）：{reason}"
+            try:
+                self.notifier.send(Alert(shot.at, f"{v.description}（{reason}）", v.fallen_likelihood,
+                                         shot.image, shot.content_type))
+            except Exception as exc:
+                log.exception("notify failed")
+                self._message = f"家族への連絡に失敗しました（{type(exc).__name__}）"
         self._say("notified")
+
+    def _relay(self, reason: str, why: str, heard: str | None, shot, v: Verdict) -> bool:
+        """見守りにつないでいれば、連絡を見守りに渡す（見守りが /watch に出して、連絡を 1 回送る）。
+        渡せたら True。つないでいない・渡すのに失敗したら False（ここの notifier で送る）。"""
+        if self.relay is None:
+            return False
+        try:
+            self.relay(Alert(shot.at, v.description, v.fallen_likelihood, shot.image, shot.content_type),
+                       why, heard)
+        except Exception:
+            log.exception("handing the alert to the watch failed; sending it here")
+            return False
+        self._message = f"{MSG_TOLD_WATCH}：{reason}"
+        return True
 
     def _say(self, name: str) -> None:
         self._speak_error = ""
@@ -452,6 +485,7 @@ class FallCheck:
                 "shot": self._shot.row() if self._shot else None,
                 "heard": [dict(h) for h in self._heard],
                 "alerts": [dict(a) for a in self._alerts],
+                "alert_to": "watch" if self.relay is not None else "mock",
                 "say": page.recent() if page else [],
                 "camera": camera,
             }

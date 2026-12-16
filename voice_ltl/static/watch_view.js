@@ -134,9 +134,10 @@
                  detail: opinion(ev), shots: (ev.shots || []).slice(0, 1) };
       case "alert": {
         const failed = (ev.message || "").startsWith(NOTIFY_FAILED);
+        const what = ev.source === "follow" ? "歩いている途中で倒れたのを確かめ" : "倒れているのを確かめ";
         return { tone: "alert", icon: icon("alert", "alert", "お知らせ"),
-                 text: failed ? "倒れているのを確かめましたが、ご家族への連絡に失敗しました。"
-                   : "倒れているのを確かめ、ご家族に知らせました（試作）。",
+                 text: failed ? `${what}ましたが、ご家族への連絡に失敗しました。`
+                   : `${what}、ご家族に知らせました（試作）。`,
                  detail: opinion(ev), shots: (ev.shots || []).slice(0, 1) };
       }
       case "ack":
@@ -273,6 +274,21 @@
     }
   }
 
+  // 追従中の倒れ（follow_fall から見守りに渡されたお知らせ）の文。why は返事が無い・写真で確かめられない・「助けて」など
+  function followAlarmText(alert, when) {
+    const start = `${when}、一緒に歩いていた方が倒れているように見えたので、Go2 が声をかけ`;
+    switch (alert.why) {
+      case "no_reply":
+        return `${start}ましたが、返事がありませんでした。`;
+      case "no_photo":
+        return `${start}ましたが、返事がありませんでした。もう一度撮った写真では確かめられませんでした。`;
+      case "help":
+        return `${start}たところ、「${alert.heard || ""}」と言っています。`;
+      default:
+        return `${when}、一緒に歩いていた方が倒れているように見えます。`;
+    }
+  }
+
   // 知らせの文（alerted のとき）
   function alarmView(snap, events) {
     const alert = snap.alerts && snap.alerts.length ? snap.alerts[snap.alerts.length - 1] : null;
@@ -282,7 +298,8 @@
     }
     const when = alert ? hm(alert.at) : "";
     let text = "倒れているように見える写真がありました。";
-    if (alert && !suspect) text = `${when} に確かめたところ、倒れているように見えます。`;
+    if (alert && alert.source === "follow") text = followAlarmText(alert, when);
+    else if (alert && !suspect) text = `${when} に確かめたところ、倒れているように見えます。`;
     else if (alert) {
       const first = hm(suspect.at);
       text = `${first === when ? `${when} に` : `${first} と ${when} の`} 2 回、時間をあけて確かめました。`

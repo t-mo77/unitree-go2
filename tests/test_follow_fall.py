@@ -480,3 +480,70 @@ def test_message_says_why_no_question_after_an_ok():
     rig.run(21)                                            # 聞き直しを控えている間の撮り直し（見込み 0.9）
     message = rig.snap()["message"]
     assert "倒れている様子はありません" not in message and "大丈夫" in message
+
+
+# ---------------- 見守りにつないだとき（連絡を渡す・確認を伝え合う） ----------------
+
+def relay_into(rig):
+    rig.relayed = []
+    rig.check.relay = lambda alert, why, heard: rig.relayed.append((alert, why, heard))
+    return rig
+
+
+def test_silence_alert_goes_to_the_watch_not_the_mail():
+    rig = relay_into(Rig(script=[0.9, 0.7]))
+    rig.stop_here()
+    rig.run(3.2)
+    rig.run(15.5)
+    assert rig.state() == "alerted" and rig.notifier.sent == []
+    (alert, why, heard), = rig.relayed
+    assert (why, heard) == ("no_reply", None) and "返事" not in alert.description
+    assert rig.snap()["message"].startswith("見守りの画面に知らせました：返事がありません")
+    assert rig.snap()["alert_to"] == "watch" and "notified" in rig.speaker.said
+
+
+def test_help_reply_is_relayed_with_what_was_heard():
+    rig = relay_into(asking_rig(replies=[]))
+    rig.check.hear("助けて")
+    assert [(w, h) for _, w, h in rig.relayed] == [("help", "助けて")]
+
+
+def test_a_broken_relay_falls_back_to_the_mail():
+    rig = Rig(script=[0.9, 0.7])
+
+    def broken(*args):
+        raise RuntimeError("watch down")
+
+    rig.check.relay = broken
+    rig.stop_here()
+    rig.run(3.2)
+    rig.run(15.5)
+    assert rig.state() == "alerted" and len(rig.notifier.sent) == 1
+    assert "返事がありません" in rig.notifier.sent[0].description
+
+
+def test_acknowledge_tells_the_other_side_once():
+    rig = asking_rig(replies=[])
+    calls = []
+    rig.check.on_ack = lambda: calls.append(1)
+    rig.check.hear("助けて")
+    rig.check.acknowledge(rig.t)
+    rig.check.acknowledge(rig.t)                 # alerted でないので 2 回目は何もしない
+    assert rig.state() == "watching" and calls == [1]
+
+
+def test_acknowledge_from_the_watch_does_not_call_back():
+    rig = asking_rig(replies=[])
+    calls = []
+    rig.check.on_ack = lambda: calls.append(1)
+    rig.check.hear("助けて")
+    rig.check.acknowledge(rig.t, relay=False)
+    assert rig.state() == "watching" and calls == []
+
+
+def test_without_relay_nothing_changes():
+    rig = Rig(script=[0.9, 0.7])
+    rig.stop_here()
+    rig.run(3.2)
+    rig.run(15.5)
+    assert len(rig.notifier.sent) == 1 and rig.snap()["alert_to"] == "mock"
