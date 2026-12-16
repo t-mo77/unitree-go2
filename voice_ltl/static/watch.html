@@ -3,100 +3,96 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>見守り — Go2</title>
-  <link rel="stylesheet" href="/static/style.css">
-  <style>
-    /* the header (style.css keeps only the tracking page's rules) */
-    .brand { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; min-width: 0; }
-    .brand-sub { font-size: 13px; color: var(--muted); }
-    .topbar-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-    .pill { display: inline-flex; align-items: center; gap: 8px; height: 32px; padding: 0 14px;
-            border-radius: 999px; font-size: 13px; white-space: nowrap; color: var(--text); text-decoration: none; }
-    .pill .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: 0 0 auto; }
-    .link { background: var(--surface); border: 1px solid var(--line); }
-    .link[data-tone="ok"] .dot { background: var(--ok); }
-    @media (max-width: 640px) { .brand-sub { display: none; } .topbar-right { gap: 8px; } }
-    .watch-grid { display: grid; gap: 16px; }
-    .watch-card { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px; }
-    .watch-card h2 { font-size: 15px; margin: 0 0 10px; color: var(--text); }
-    .watch-state { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
-    .watch-state strong { font-size: 20px; }
-    .watch-state .sub { color: var(--muted); }
-    .watch-message { margin: 8px 0 0; color: var(--text-2); min-height: 1.4em; }
-    .watch-message[data-tone="error"] { color: var(--stop-text); }
-    .watch-buttons { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
-    .watch-buttons button, .watch-ack {
-      border: 1px solid var(--line-strong); background: var(--surface-2); border-radius: 10px;
-      padding: 8px 14px; cursor: pointer; }
-    .watch-buttons button.primary { background: var(--accent); color: var(--on-fill); border-color: transparent; }
-    .watch-buttons button.danger { background: var(--stop); color: var(--on-fill); border-color: transparent; }
-    .watch-buttons button:disabled { opacity: 0.5; cursor: default; }
-    .watch-meta { margin-top: 10px; font-size: 13px; color: var(--muted); }
-    .shots { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 12px; }
-    .shot { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--surface-3); }
-    .shot img { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: cover; background: var(--surface-2); }
-    .shot .cap { padding: 8px 10px; font-size: 13px; }
-    .shot .cap .head { display: flex; justify-content: space-between; gap: 6px; font-weight: 600; }
-    .shot[data-tone="fall"] { border-color: var(--stop); }
-    .shot[data-tone="fall"] .likelihood { color: var(--stop-text); }
-    .shot .err { color: var(--stop-text); }
-    .alerts { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
-    .alert { display: grid; grid-template-columns: 120px 1fr; gap: 12px; align-items: start;
-             border: 1px solid var(--stop-ring); background: var(--stop-soft); border-radius: 10px; padding: 10px; }
-    .alert img { width: 120px; aspect-ratio: 4 / 3; object-fit: cover; border-radius: 6px; }
-    .alert .mock { font-weight: 600; color: var(--stop-text); }
-    .empty { color: var(--muted); }
-    .note { font-size: 13px; color: var(--muted); margin: 0; }
-    select { font: inherit; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--line-strong); }
-  </style>
+  <meta name="color-scheme" content="light">
+  <title>見守り — お部屋の様子</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='3' y='3' width='26' height='26' rx='8' fill='%231F2B3A'/%3E%3Cpath d='M16 8.5v15M8.5 16h15' stroke='%23EEF2EF' stroke-width='2.2' stroke-linecap='round'/%3E%3Ccircle cx='22.5' cy='9.5' r='2.6' fill='%238FD1B6'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/watch.css">
 </head>
 <body>
-  <header class="topbar">
-    <div class="topbar-inner">
-      <div class="brand">
-        <h1 class="brand-name">見守り</h1>
-        <span class="brand-sub">倒れた人に気づいて家族に知らせる</span>
+  <header class="top">
+    <div class="brand">
+      <span id="logo"></span>
+      <div class="brand-text">
+        <span class="brand-name">見守り</span>
+        <span class="brand-sub">お部屋の様子</span>
       </div>
-      <div class="topbar-right">
-        <span id="link" class="pill link" data-tone="off"><span class="dot" aria-hidden="true"></span><span id="link-text">つないでいます…</span></span>
-        <a class="pill link" href="/">追尾へ</a>
-      </div>
+    </div>
+    <div class="top-right">
+      <span id="link" class="link" data-ok="false"><span class="dot-slot"></span><span id="link-text">つないでいます…</span></span>
+      <a class="op-link" href="/">Go2 の操作画面</a>
     </div>
   </header>
 
-  <main class="page watch-grid">
-    <section class="watch-card" aria-labelledby="state-title">
-      <h2 id="state-title">状態</h2>
-      <div class="watch-state"><strong id="state">—</strong><span id="next" class="sub"></span></div>
-      <p id="message" class="watch-message" aria-live="polite"></p>
-      <div class="watch-buttons">
-        <button id="toggle" type="button" class="primary">見守りを始める</button>
-        <button id="now" type="button">今すぐ見回す</button>
+  <main class="layout">
+    <section class="now" aria-label="いまの様子">
+      <div id="alarm" class="alarm" role="alert" hidden>
+        <div class="alarm-head"><span id="alarm-icon"></span><h1 class="alarm-title">倒れている可能性があります</h1></div>
+        <p id="alarm-text"></p>
+        <figure class="alarm-figure">
+          <img id="alarm-img" alt="お知らせに使った写真">
+          <figcaption id="alarm-caption"></figcaption>
+        </figure>
+        <p id="alarm-fail" class="alarm-fail" hidden></p>
+        <div class="alarm-guide">まず電話などで、ご本人に様子を確かめてください。連絡がとれないときは、近くの方か 119 番に連絡してください。</div>
+        <div class="alarm-actions">
+          <button id="ack" class="btn-ack" type="button">様子を確認しました</button>
+          <p class="alarm-note">押すと、ふだんの見守りに戻ります。</p>
+        </div>
       </div>
-      <div class="watch-meta">AI：<span id="vision">—</span> ／ Go2：<span id="motion">—</span></div>
+
+      <div id="status" class="status" data-tone="off" aria-live="polite">
+        <span id="status-icon" class="status-icon"></span>
+        <div class="status-text">
+          <h1 id="status-title" class="status-title">つないでいます…</h1>
+          <p id="status-sub" class="status-sub"></p>
+          <p id="status-detail" class="status-detail" hidden></p>
+        </div>
+      </div>
+
+      <h2 id="live-heading" class="live-heading" hidden>いまの様子</h2>
+      <figure id="live" class="live" data-tone="off">
+        <div class="screen">
+          <img id="live-img" alt="Go2 のカメラに映る、いまの部屋" hidden>
+          <span id="live-chip" class="chip" data-on="false"><span class="dot-slot"></span>いまの様子</span>
+          <span id="live-time" class="stamp time" hidden></span>
+          <div id="live-empty" class="screen-empty"><span id="live-empty-icon"></span><span id="live-empty-text">カメラの映像を待っています…</span></div>
+        </div>
+        <figcaption>Go2 の前のカメラの映像です。見回しの間は、Go2 が向きを変えるので映る場所も変わります。</figcaption>
+      </figure>
+
+      <div class="actions">
+        <button id="primary" class="btn btn-primary" type="button" disabled><span id="primary-icon"></span><span id="primary-text">見守りを始める</span></button>
+        <button id="stop" class="btn btn-secondary" type="button" hidden><span id="stop-icon"></span>見守りを止める</button>
+      </div>
+      <p id="notice" class="notice" role="status" hidden></p>
+      <p class="explain">見回すたびに、Go2 がその場で向きを変えながら 4 枚撮り、倒れている人がいないかを AI が確かめます。倒れているかもしれないときは、少しあとでもう一度確かめ、それでも倒れていれば、ご家族に知らせます。</p>
+
+      <details class="dev">
+        <summary>開発用の表示</summary>
+        <div class="dev-body">
+          <p>AI：<span id="vision">—</span>　Go2：<span id="motion">—</span></p>
+          <p id="dev-message"></p>
+          <div id="sim-camera" hidden>
+            <label>偽のカメラに写す絵：<select id="camera"></select></label>
+            <p>自分で撮った写真は <code>watch_samples/</code> に置くと選べます（git には入りません）。名前が fallen で始まると、偽の AI は「倒れている」と答えます。</p>
+          </div>
+        </div>
+      </details>
     </section>
 
-    <section class="watch-card" aria-labelledby="alerts-title">
-      <h2 id="alerts-title">メール通知（モック）</h2>
-      <ul id="alerts" class="alerts"></ul>
-      <p id="alerts-empty" class="empty">まだ通知はありません。</p>
-      <div class="watch-buttons"><button id="ack" type="button" class="danger" hidden>確認した（見守りに戻る）</button></div>
+    <section class="log" aria-labelledby="log-title">
+      <h2 id="log-title">見守りの記録</h2>
+      <div id="log-days"></div>
+      <p id="log-empty" class="log-empty">まだ記録はありません。見守りを始めると、見回した結果がここに並びます。</p>
+      <p class="log-foot">記録は新しい順です。写真を押すと、大きく開きます。</p>
     </section>
-
-    <section class="watch-card" aria-labelledby="shots-title">
-      <h2 id="shots-title">最後の見回し</h2>
-      <div id="shots" class="shots"></div>
-      <p id="shots-empty" class="empty">まだ見回していません。</p>
-    </section>
-
-    <section id="sim-camera" class="watch-card" aria-labelledby="sim-title" hidden>
-      <h2 id="sim-title">偽のカメラ（シミュレーションのときだけ）</h2>
-      <label>写す画像：<select id="camera"></select></label>
-      <p class="note">自分で撮った写真は <code>watch_samples/</code> に置くと選べます（git には入りません）。名前が fallen で始まると、偽の AI は「倒れている」と答えます。</p>
-    </section>
-
-    <p class="note">見守り中は、Go2 がその場で左に回りながら前のカメラで写真を撮り、AI に送ります。AI が OpenRouter のときは、家の中の写真が OpenRouter（とその先の AI の会社）に送られます。家族へのメール通知はモックです。</p>
   </main>
+
+  <footer class="foot">
+    <p>写真は、倒れていないかを判断するために AI のサービスへ送ります。記録と写真はこの PC のメモリーだけに置き、PC を再起動すると消えます（写真は新しいものから 96 枚まで）。ご家族へのメールのお知らせは、いまは試作です。</p>
+  </footer>
+
+  <script src="/static/watch_view.js"></script>
   <script src="/static/watch.js"></script>
 </body>
 </html>

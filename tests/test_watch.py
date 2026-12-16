@@ -8,7 +8,7 @@ from voice_ltl.notify import MockNotifier
 from voice_ltl.still_images import StillCamera, placeholder_images
 from voice_ltl.vision import Verdict, VisionError
 from voice_ltl.watch import (BUSY, MSG_NO_FRAME, MSG_PERSON_FIRST, MSG_TURN_FAILED, MSG_TURN_TIMEOUT,
-                             TURN_DEGREES, Watch, WatchConfig, watch_config, watch_loop)
+                             SHOTS_KEPT, TURN_DEGREES, Watch, WatchConfig, watch_config, watch_loop)
 
 TURN_S = 2.0   # FakeDriver の旋回にかかる秒数
 
@@ -338,8 +338,10 @@ def test_refuse_start_reason_is_returned():
 def test_snapshot_fields():
     rig = Rig()
     snap = rig.snap()
-    assert set(snap) == {"state", "next_scan_in", "message", "vision", "shots", "alerts", "camera"}
+    assert set(snap) == {"state", "next_scan_in", "confirm_in", "scan", "message", "vision", "shots",
+                         "alerts", "camera", "history_rev"}
     assert snap["vision"] == "偽物" and snap["camera"] is None and snap["next_scan_in"] is None
+    assert snap["confirm_in"] is None and snap["scan"] is None and snap["history_rev"] == 0
     cam = StillCamera(placeholder_images(), "empty_room")
     w = Watch(rig.driver, cam, rig.judge, rig.notifier, WatchConfig(), "偽物")
     assert w.snapshot(0.0)["camera"] == {"names": ["fallen_person", "standing_person", "empty_room"],
@@ -446,3 +448,109 @@ def test_confirm_waits_while_busy_and_rescans_if_the_go2_moved():
     assert "やり直します" in snap["message"]
     rig.run(0.1)
     assert len(rig.judge.calls) == 2 and rig.notifier.sent == []
+
+
+# ---------------- 記録（家族が見る履歴）とカメラ ----------------
+
+def kinds(rig):
+    return [e["kind"] for e in rig.watch.history()["events"]]
+
+
+def test_history_records_a_quiet_round_with_its_four_photos():
+    rig = Rig([0.0] * 4)
+    rig.watch.start(0.0)
+    rig.run(20)
+    hist = rig.watch.history()
+    assert [e["kind"] for e in hist["events"]] == ["start", "clear"]
+    clear = hist["events"][-1]
+    assert [s["label"] for s in clear["shots"]] == ["1/4", "2/4", "3/4", "4/4"]
+    assert clear["message"] == "見回しました：倒れている人は見つかりませんでした"
+    assert clear["at"] > hist["events"][0]["at"] >= 1000.0
+    assert hist["rev"] == rig.snap()["history_rev"] == 2
+    assert all(rig.watch.shot_image(s["id"]) is not None for s in clear["shots"])
+
+
+def test_history_records_suspect_alert_and_ack():
+    rig = Rig([0.0, 0.0, 0.5, 0.7], WatchConfig(confirm_s=1.0))
+    rig.watch.start(0.0)
+    rig.run(10)
+    assert rig.state() == "alerted"
+    rig.watch.acknowledge(rig.t)
+    rig.watch.stop()
+    events = rig.watch.history()["events"]
+    assert [e["kind"] for e in events] == ["start", "suspect", "alert", "ack", "stop"]
+    suspect, alert = events[1], events[2]
+    assert suspect["shots"][0]["fallen_likelihood"] == 0.5 and "確かめます" in suspect["message"]
+    assert alert["shots"][0]["label"] == "確かめ" and alert["shots"][0]["description"] == "説明 0.7"
+
+
+def test_history_records_a_confirm_that_found_nobody_fallen():
+    rig = Rig([0.5, 0.1], WatchConfig(confirm_s=1.0))
+    rig.watch.start(0.0)
+    rig.run(3)
+    assert kinds(rig) == ["start", "suspect", "not_fallen"]
+
+
+def test_history_records_errors_and_interruptions():
+    rig = Rig([VisionError("AI に届きません")])
+    rig.watch.start(0.0)
+    rig.run(0.2)
+    events = rig.watch.history()["events"]
+    assert [e["kind"] for e in events] == ["start", "error"]
+    assert events[-1]["message"] == "AI に届きません" and len(events[-1]["shots"]) == 1
+
+    rig = Rig([0.0] * 4)
+    rig.watch.start(0.0)
+    rig.run(0.1)
+    rig.driver.gen += 1                           # 人の操作が旋回より先に来た
+    rig.run(0.1)
+    assert kinds(rig) == ["start", "interrupted"]
+
+
+def test_history_counts_a_stop_only_while_watching():
+    rig = Rig()
+    rig.watch.stop()                              # 止まっているときの「止める」は記録しない
+    assert kinds(rig) == []
+    rig.watch.start(0.0)
+    rig.watch.start(0.0)                          # 2 度目の「始める」も記録しない
+    rig.driver.stop()                             # 「止まって」
+    rig.run(0.1)
+    assert kinds(rig) == ["start", "stop"]
+
+
+def test_history_photos_are_kept_up_to_a_limit_but_alert_photos_stay():
+    rig = Rig([0.5, 0.9] + [0.0] * (SHOTS_KEPT + 8), WatchConfig(confirm_s=1.0, interval_s=1.0))
+    rig.watch.start(0.0)
+    rig.run(3)
+    alert_id = rig.watch.history()["events"][-1]["shots"][0]["id"]
+    rig.watch.acknowledge(rig.t)
+    rig.run(400)
+    ids = [s["id"] for e in rig.watch.history()["events"] for s in e["shots"]]
+    assert len(ids) > SHOTS_KEPT + 4
+    assert rig.watch.shot_image(ids[2]) is None                 # 古い写真は消える
+    assert rig.watch.shot_image(alert_id) is not None           # 連絡の写真は残る
+    assert rig.watch.shot_image(ids[-1]) is not None
+
+
+def test_snapshot_shows_scan_progress_and_confirm_countdown():
+    rig = Rig([0.0, 0.5], WatchConfig(confirm_s=30.0))
+    rig.watch.start(0.0)
+    rig.run(0.1)
+    snap = rig.snap()
+    assert snap["state"] == "scanning" and snap["scan"] == {"taken": 1, "total": 4}
+    rig.run(3)
+    snap = rig.snap()
+    assert snap["state"] == "confirming" and snap["scan"] is None
+    assert 26.0 < snap["confirm_in"] <= 30.0
+
+
+def test_live_frame_comes_from_the_camera():
+    rig = Rig()
+    rig.t = 5.0
+    assert rig.watch.live_frame() == (5.0, "image/png", b"img@5.0")
+
+    class Broken:
+        def latest(self):
+            raise OSError("no camera")
+    w = Watch(rig.driver, Broken(), rig.judge, rig.notifier, WatchConfig(), "偽物")
+    assert w.live_frame() is None

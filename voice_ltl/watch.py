@@ -20,6 +20,7 @@ motion が持つもの：
 import logging
 import threading
 import time
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping
@@ -34,6 +35,19 @@ log = logging.getLogger(__name__)
 BUSY = ("busy",)        # motion.status() がこれなら、見回しも確かめも始めない
 TURN_DEGREES = 90.0     # 見回しで 1 回に回る角度 [度]
 CONFIRM_LABEL = "確かめ"
+HISTORY_MAX = 1500      # 記録に残す出来事の数（1 分ごとの見回しで 1 日ほど）
+SHOTS_KEPT = 96         # 記録から引ける写真の枚数（古いものから消す。連絡に使った写真は消さない）
+
+# 記録（history）の出来事の種類
+EV_START = "start"              # 見守りを始めた
+EV_STOP = "stop"                # 見守りを止めた（画面・「止まる」・「止まって」）
+EV_CLEAR = "clear"              # 一周見回して、倒れている人はいなかった
+EV_SUSPECT = "suspect"          # 倒れているかもしれない写真があった（確かめに回る）
+EV_NOT_FALLEN = "not_fallen"    # 確かめたら、倒れていなかった
+EV_ALERT = "alert"              # 確かめても倒れていたので、家族に連絡した
+EV_ACK = "ack"                  # 家族が連絡を見た（「様子を確認しました」）
+EV_INTERRUPTED = "interrupted"  # 人の操作が先で、見回しをやめた
+EV_ERROR = "error"              # カメラ・AI・旋回のつまずき
 
 MSG_PERSON_FIRST = "人の操作（追尾・立つ・座るなど）を優先しました"
 MSG_NO_FRAME = "カメラから写真が来ません"
@@ -122,8 +136,12 @@ class Watch:
         self._index = 0                # 一周の何枚目か（0 から）
         self._shots: list[_Shot] = []  # 最後の見回しと確かめの写真
         self._kept: dict[int, _Shot] = {}   # 連絡に使った写真（画面から引けるように残す）
+        self._store: OrderedDict[int, _Shot] = OrderedDict()   # 記録から引く写真（新しい SHOTS_KEPT 枚）
         self._alerts: list[dict] = []
         self._next_id = 1
+        self._history: deque[dict] = deque(maxlen=HISTORY_MAX)
+        self._history_rev = 0
+        self._next_event = 1
 
     # ---------------- 画面から ----------------
     def start(self, now: float) -> str | None:
@@ -134,6 +152,7 @@ class Watch:
             if self._state == "off":
                 self._stops_seen = self.motion.stop_count()   # 止まっている間の止めは数えない
                 self._to_waiting(now, "", next_scan=now)
+                self._record(EV_START, "見守りを始めました")
         return None
 
     def stop(self) -> None:
@@ -149,6 +168,7 @@ class Watch:
         with self._lock:
             if self._state == "alerted":
                 self._to_waiting(now, "")
+                self._record(EV_ACK, "連絡を見て、様子を確認しました")
 
     def close(self) -> None:
         self.stop()
@@ -201,7 +221,7 @@ class Watch:
             if now < self._confirm_at or self.motion.status() in BUSY:
                 return
             if self.motion.generation() != self._gen:
-                self._to_waiting(now, MSG_MOVED_RESCAN, next_scan=now)
+                self._to_waiting(now, MSG_MOVED_RESCAN, next_scan=now, event=EV_INTERRUPTED)
             else:
                 self._begin_capture(now, settle=False)
 
@@ -222,7 +242,7 @@ class Watch:
             self._frame = (frame[1], frame[2])
             self._phase = "judging"
         elif now > self._deadline:
-            self._to_waiting(now, MSG_NO_FRAME)
+            self._to_waiting(now, MSG_NO_FRAME, event=EV_ERROR)
 
     def _ask(self, data: bytes, kind: str) -> tuple[Verdict | None, str | None]:
         try:
@@ -240,20 +260,22 @@ class Watch:
         shot = _Shot(self._next_id, label, self.wall(), kind, data, verdict, error)
         self._next_id += 1
         self._shots.append(shot)
+        self._keep(shot)
         if verdict is None:
-            self._to_waiting(now, error or MSG_NO_FRAME)
+            self._to_waiting(now, error or MSG_NO_FRAME, event=EV_ERROR, shots=[shot])
         elif confirming:
             if verdict.fallen_likelihood >= self.config.min_confidence:
                 self._alert(shot)
             else:
-                self._to_waiting(now, MSG_CONFIRM_NO)
+                self._to_waiting(now, MSG_CONFIRM_NO, event=EV_NOT_FALLEN, shots=[shot])
         elif verdict.fallen_likelihood >= self.config.suspect:
             self._state = "confirming"
             self._phase = None
             self._confirm_at = now + self.config.confirm_s
             self._message = f"倒れているかもしれません。{self.config.confirm_s:g} 秒後に確かめます"
+            self._record(EV_SUSPECT, self._message, [shot])
         elif self._index + 1 >= self.config.shots:
-            self._to_waiting(now, MSG_NOBODY_FALLEN)
+            self._to_waiting(now, MSG_NOBODY_FALLEN, event=EV_CLEAR, shots=list(self._shots))
         else:
             self._phase = "turn"
 
@@ -261,10 +283,10 @@ class Watch:
         try:
             gen = self.motion.turn_left(TURN_DEGREES, expect_gen=self._gen)
         except RuntimeError as exc:   # Go2 の様子で回れない（姿勢がわからない・状態が届かない など）
-            self._to_waiting(now, f"{MSG_TURN_FAILED}（{exc}）")
+            self._to_waiting(now, f"{MSG_TURN_FAILED}（{exc}）", event=EV_ERROR)
             return
         if gen is None:
-            self._to_waiting(now, MSG_PERSON_FIRST)
+            self._to_waiting(now, MSG_PERSON_FIRST, event=EV_INTERRUPTED)
             return
         self._gen = gen
         self._turn_started = now
@@ -272,16 +294,16 @@ class Watch:
 
     def _check_turn(self, now: float) -> None:
         if self.motion.generation() != self._gen:
-            self._to_waiting(now, MSG_PERSON_FIRST)
+            self._to_waiting(now, MSG_PERSON_FIRST, event=EV_INTERRUPTED)
             return
         status = self.motion.status()
         if status == "done":
             self._index += 1
             self._begin_capture(now, settle=True)
         elif status == "error":
-            self._to_waiting(now, MSG_TURN_FAILED)
+            self._to_waiting(now, MSG_TURN_FAILED, event=EV_ERROR)
         elif now - self._turn_started > self.config.turn_timeout_s:
-            self._to_waiting(now, MSG_TURN_TIMEOUT)
+            self._to_waiting(now, MSG_TURN_TIMEOUT, event=EV_ERROR)
 
     def _alert(self, shot: _Shot) -> None:
         v = shot.verdict
@@ -297,17 +319,36 @@ class Watch:
         except Exception as exc:
             log.exception("notify failed")
             self._message = f"家族への連絡に失敗しました（{type(exc).__name__}）"
+        self._record(EV_ALERT, self._message, [shot])
 
-    def _to_waiting(self, now: float, message: str, next_scan: float | None = None) -> None:
+    def _to_waiting(self, now: float, message: str, next_scan: float | None = None,
+                    event: str | None = None, shots: list[_Shot] = ()) -> None:
         self._state = "waiting"
         self._phase = None
         self._message = message
         self._next_scan = now + self.config.interval_s if next_scan is None else next_scan
+        if event is not None:
+            self._record(event, message, shots)
 
     def _to_off(self, message: str) -> None:
+        if self._state != "off":
+            self._record(EV_STOP, message)
         self._state = "off"
         self._phase = None
         self._message = message
+
+    def _keep(self, shot: _Shot) -> None:
+        """記録から引けるように写真を残す。古いものから消す（連絡に使った写真は _kept に残る）。"""
+        self._store[shot.id] = shot
+        while len(self._store) > SHOTS_KEPT:
+            self._store.popitem(last=False)
+
+    def _record(self, kind: str, message: str, shots: list[_Shot] = ()) -> None:
+        """記録に出来事を足す。画面は snapshot の history_rev が変わったら /api/watch/history を引く。"""
+        self._history.append({"id": self._next_event, "at": self.wall(), "kind": kind,
+                              "message": message, "shots": [s.row() for s in shots]})
+        self._next_event += 1
+        self._history_rev += 1
 
     # ---------------- 画面へ ----------------
     def snapshot(self, now: float) -> dict:
@@ -315,20 +356,42 @@ class Watch:
             camera = None
             if isinstance(self.camera, StillCamera):
                 camera = {"names": self.camera.names(), "current": self.camera.current()}
+            scanning = self._state == "scanning"
             return {
                 "state": self._state,
                 "next_scan_in": max(0.0, self._next_scan - now) if self._state == "waiting" else None,
+                "confirm_in": (max(0.0, self._confirm_at - now)
+                               if self._state == "confirming" and self._phase is None else None),
+                # 見回しの進み具合：この一周で撮って AI に聞いた枚数と、一周の枚数
+                "scan": {"taken": len(self._shots), "total": self.config.shots} if scanning else None,
                 "message": self._message,
                 "vision": self.vision_label,
                 "shots": [s.row() for s in self._shots],
                 "alerts": [dict(a) for a in self._alerts],
                 "camera": camera,
+                "history_rev": self._history_rev,
             }
+
+    def history(self) -> dict:
+        """記録（古い順）と、その版（snapshot の history_rev と同じ）。"""
+        with self._lock:
+            return {"rev": self._history_rev,
+                    "events": [{**e, "shots": [dict(s) for s in e["shots"]]} for e in self._history]}
 
     def shot_image(self, shot_id: int) -> tuple[str, bytes] | None:
         with self._lock:
-            shot = next((s for s in self._shots if s.id == shot_id), None) or self._kept.get(shot_id)
+            shot = (next((s for s in self._shots if s.id == shot_id), None)
+                    or self._store.get(shot_id) or self._kept.get(shot_id))
             return (shot.content_type, shot.image) if shot is not None else None
+
+    def live_frame(self) -> tuple[float, str, bytes] | None:
+        """カメラのいちばん新しい写真（time.monotonic() の時刻, Content-Type, バイト列）。無ければ None。
+        見守りのロックは取らない（カメラは自分で守っている。step の撮影を待たせない）。"""
+        try:
+            return self.camera.latest()
+        except Exception:
+            log.exception("camera failed")
+            return None
 
 
 def make_watch(config: WatchConfig, env: Mapping[str, str], kind: str, motion, samples: Path,
@@ -385,14 +448,16 @@ def add_watch_routes(app, watch: Watch, motion) -> None:
     - GET /watch                見守りの画面（static/watch.html）
     - POST /api/watch/start     204。始められないときは 409 と理由（Gazebo・実機で偽の AI）
     - POST /api/watch/stop | now | ack   204（止める・今すぐ見回す・連絡を見た）
-    - GET /api/watch/shot/N     最後の見回し（か連絡）の写真。無くなっていれば 404
+    - GET /api/watch/shot/N     見回し・確かめ・連絡の写真（新しい SHOTS_KEPT 枚と連絡の写真）。無ければ 404
+    - GET /api/watch/history    {"rev": int, "events": [...]}：見守りの記録（古い順）
+    - GET /api/watch/live       カメラのいまの写真。まだ無ければ 204。X-Frame-Age に写真の古さ [s]
     - POST /api/watch/camera    {"name": str}：偽のカメラの絵。偽のカメラでなければ 404、無い名前は 400
     - WS /ws/watch              watch_snapshot() を WATCH_WS_PERIOD ごとに
     """
     import asyncio
 
     from fastapi import HTTPException, Response, WebSocket, WebSocketDisconnect
-    from fastapi.responses import FileResponse
+    from fastapi.responses import FileResponse, JSONResponse
     from pydantic import BaseModel
     from starlette.concurrency import run_in_threadpool
 
@@ -434,6 +499,20 @@ def add_watch_routes(app, watch: Watch, motion) -> None:
             raise HTTPException(404, "この写真はもうありません")
         kind, data = found
         return Response(data, media_type=kind, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/watch/history")
+    def watch_history():
+        return JSONResponse(watch.history(), headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/watch/live")
+    def watch_live():
+        frame = watch.live_frame()
+        if frame is None:
+            return Response(status_code=204, headers={"Cache-Control": "no-store"})
+        t, kind, data = frame
+        age = max(0.0, time.monotonic() - t)
+        return Response(data, media_type=kind,
+                        headers={"Cache-Control": "no-store", "X-Frame-Age": f"{age:.1f}"})
 
     @app.post("/api/watch/camera", status_code=204)
     def watch_camera(req: CameraIn):
