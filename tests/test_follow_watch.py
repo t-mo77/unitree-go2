@@ -109,6 +109,36 @@ def test_shot_image_and_missing():
     assert c.get("/api/watch/shot/99999").status_code == 404
 
 
+def test_history_route_lists_events_and_their_photos():
+    c, w, _ = make()
+    assert c.get("/api/watch/history").json() == {"rev": 0, "events": []}
+    w.start(0.0)
+    w.step(0.1)                                   # 「倒れている人」の絵で、確かめに回る
+    r = c.get("/api/watch/history")
+    assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
+    body = r.json()
+    assert body["rev"] == 2 and [e["kind"] for e in body["events"]] == ["start", "suspect"]
+    shot = body["events"][1]["shots"][0]
+    assert c.get(f"/api/watch/shot/{shot['id']}").status_code == 200
+
+
+def test_live_route_sends_the_cameras_latest_picture():
+    c, _, _ = make()
+    r = c.get("/api/watch/live")
+    assert r.status_code == 200 and r.headers["content-type"] == "image/png"
+    assert r.headers["cache-control"] == "no-store" and float(r.headers["x-frame-age"]) < 1.0
+    assert r.content == placeholder_images()["fallen_person"][1]
+    c, _, _ = make(camera=NoSelectCamera())       # まだ写真が無い
+    r = c.get("/api/watch/live")
+    assert r.status_code == 204 and r.headers["cache-control"] == "no-store"
+
+
+def test_watch_reads_refuse_other_hosts():
+    c, _, _ = make(origin=None)
+    for path in ("/api/watch/history", "/api/watch/live"):
+        assert c.get(path, headers={"host": "evil.example:8810"}).status_code in (400, 403)
+
+
 def test_ws_watch_sends_snapshot_and_the_go2_status():
     c, _, track = make()
     with c.websocket_connect(WS) as ws:
