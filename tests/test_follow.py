@@ -325,6 +325,30 @@ def test_enabled_lidar_slows_high_speed_before_nearby_obstacle(walker):
     assert walker.velocity[1] == 0.0
 
 
+def test_lidar_detour_preserves_forward_speed_when_lateral_component_is_small(walker):
+    walker.positions.obstacles.return_value = np.array([[1.5, -0.38]])
+    forward, lateral, turn = walker._route_around_lidar((1.0, 0.0, 0.0), 2.0, (0, 0, 0), 4.0, 0.0)
+    assert forward > 0.8
+    assert 0 < lateral <= walker.side_cfg.max_lateral
+    assert turn == 0
+
+
+def test_approaching_walking_person_slows_into_a_turn_instead_of_stopping(walker):
+    walker.side_cfg = follow.SideConfig(auto=False, offset=1.0, lead=0.0, max_turn=0.6)
+    walker.person.place = (2.0, 1.0)
+    walker.person.heading = 0.0
+    walker.person.walking = True
+    walker.person.velocity = (1.0, 0.0)
+
+    def approach(angle):
+        velocity, _ = walker._steer_beside(2.0, 0.0, (0, 0, -math.radians(angle - 45)), update_person=False)
+        return velocity
+
+    assert 0 < approach(55)[0] < approach(45)[0]
+    assert approach(90)[0] == pytest.approx(0.0)
+    assert approach(55)[2] > 0
+
+
 @pytest.mark.parametrize(("side", "box_y"), [("behind", 0.0), ("left", 0.35)])
 def test_follow_detours_around_a_box_and_reaches_the_goal(walker, side, box_y):
     from tests.test_avoid import square
@@ -597,6 +621,52 @@ def test_fake_uwb_measures_relative_to_go2_and_rejects_far_places():
         tag.place(100, 0)
     with pytest.raises(ValueError):
         tag.place(float("nan"), 0)
+
+
+def test_fake_uwb_can_hold_measurement_error_across_samples_without_moving_the_tag():
+    from sim.fake_uwb import UwbTag
+
+    rng = Mock()
+    rng.gauss.side_effect = [0.1, math.radians(10), 0.0, 0.0]
+    tag = UwbTag(noise_distance=0.1, noise_bearing=math.radians(10), rng=rng, noise_correlation=0.9)
+    tag.place(2.0, 0.0)
+    assert tag.measure((0, 0, 0)) == pytest.approx((2.1, math.radians(10)))
+    tag.place(2.0, 0.0)  # Gazebo は人が止まっていても同じ位置を送り続ける
+    assert tag.measure((0, 0, 0)) == pytest.approx((2.09, math.radians(9)))
+    assert tag.position == (2.0, 0.0)
+
+
+def test_camera_overlays_are_served_with_the_frame_that_was_analyzed(walker):
+    camera, vision = Mock(), Mock()
+    camera.latest.return_value = (2.0, "image/png", b"newest")
+    overlay = {"state": "still", "boxes": [[0.1, 0.1, 0.3, 0.8]], "selected": 0}
+    vision.camera_overlay.return_value = (1.9, "image/png", b"processed"), overlay
+    app = follow.create_follow_app(walker, 8810, walker.positions, camera=camera, vision=vision)
+    client = TestClient(app, base_url=PAGE)
+
+    plain = client.get("/api/camera")
+    assert plain.content == b"newest" and "X-Video-Detections" not in plain.headers
+    matched = client.get("/api/camera?detections=true")
+    assert matched.content == b"processed"
+    assert follow.json.loads(matched.headers["X-Video-Detections"]) == overlay
+
+    vision.camera_overlay.return_value = None, {"state": "idle", "boxes": []}
+    idle = client.get("/api/camera?detections=true")
+    assert idle.content == b"newest" and not follow.json.loads(idle.headers["X-Video-Detections"])["boxes"]
+
+
+def test_visual_motion_keeps_still_goal_during_uwb_drift_and_can_confirm_walking():
+    tracker = follow.PersonTracker()
+    tracker.update(0, (2.0, 0.0), 2.0)
+    for i in range(1, 41):
+        tracker.update(i / 10, (2.0, i / 20), 2.0, visual_velocity=(0.0, 0.0))
+    assert not tracker.walking
+    assert tracker.place == (2.0, 0.0)
+
+    for i in range(41, 55):
+        tracker.update(i / 10, (2.0, 2.0), 2.0, visual_velocity=(0.0, 0.5))
+    assert tracker.walking
+    assert tracker.heading == pytest.approx(math.pi / 2)
 
 
 def test_positions_measurement_drops_stale_and_errors(monkeypatch):
