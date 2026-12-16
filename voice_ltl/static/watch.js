@@ -19,7 +19,9 @@ let snap = null;
 let events = [];            // 記録（古い順）
 let historyRev = -1;
 let historyLoading = false;
-let notice = "";            // ボタンが断られた理由（次のボタンまで出す）
+let notice = "";            // ボタンが断られた理由（下に重ねて、しばらく出す）
+let noticeTimer = null;
+const NOTICE_MS = 8000;
 const thumbs = new Map();   // 写真の id → <a><img></a>（描き直しても取り直さない）
 
 function setText(el, text) {
@@ -61,6 +63,8 @@ async function refusal(path, body) {
 
 async function post(path, body) {
   notice = await refusal(path, body);
+  clearTimeout(noticeTimer);
+  if (notice) noticeTimer = setTimeout(() => { notice = ""; render(); }, NOTICE_MS);
   render();
 }
 
@@ -213,9 +217,9 @@ function render() {
   document.title = alerted ? "【お知らせ】倒れている可能性があります — 見守り" : "見守り — お部屋の様子";
 
   // 上の大きな文（知らせのときは赤い枠に替える）
+  $("app").dataset.alerted = String(alerted);
   $("alarm").hidden = !alerted;
   $("status").hidden = alerted;
-  $("live-heading").hidden = !alerted;
   if (alerted) {
     const a = V.alarmView(snap, events);
     setText($("alarm-text"), a.text);
@@ -225,7 +229,10 @@ function render() {
     if (img.dataset.src !== src) {
       img.dataset.src = src;
       img.hidden = !src;
-      if (src) img.src = src;
+      if (src) {
+        img.src = src;
+        $("alarm-link").href = src;
+      }
     }
     $("alarm-fail").hidden = !a.failed;
     setText($("alarm-fail"), a.failed);
@@ -298,6 +305,8 @@ $("logo").innerHTML = V.ICONS.logo;
 $("alarm-icon").innerHTML = V.ICONS.fallen;
 $("stop-icon").innerHTML = V.ICONS.stop;
 $("live-empty-icon").innerHTML = V.ICONS.noCamera;
+$("about-icon").innerHTML = V.ICONS.info;
+$("about-open").addEventListener("click", () => $("about").showModal());
 document.querySelectorAll(".dot-slot").forEach((slot) => { slot.innerHTML = V.ICONS.dot; });
 
 $("primary").addEventListener("click", () => post(snap && snap.state === "off" ? "/api/watch/start" : "/api/watch/now"));

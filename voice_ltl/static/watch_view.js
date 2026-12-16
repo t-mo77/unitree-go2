@@ -51,6 +51,8 @@
     logo: '<svg width="36" height="36" viewBox="0 0 32 32" aria-hidden="true"><rect x="3" y="3" width="26" height="26" rx="8" fill="#1F2B3A"/>'
       + '<path d="M16 8.5v15M8.5 16h15" stroke="#EEF2EF" stroke-width="2.2" stroke-linecap="round"/>'
       + '<circle cx="22.5" cy="9.5" r="2.6" fill="#8FD1B6"/></svg>',
+    info: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" '
+      + 'aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5"/><circle cx="12" cy="7.6" r="0.6" fill="currentColor"/></svg>',
     dot: '<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><circle class="dot" cx="5" cy="5" r="5"/></svg>',
     rotate: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" '
       + 'stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20.2 4.2v4.3h-4.3"/></svg>',
