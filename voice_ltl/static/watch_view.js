@@ -294,7 +294,7 @@
                sub: "Go2 の PC の設定で、倒れの確かめが止まっています。追尾だけで動いています。",
                detail: fall ? fall.refused : "倒れの確かめが切られています（env.txt の FALL_CHECK）。", live };
     }
-    if (!follow.following) {
+    if (!follow.following && !["asking", "confirming", "alerted"].includes(fall.state)) {
       const end = newest(events, (e) => e.kind === "follow_end" && e.source === SOURCE_FOLLOW);
       return { tone: "off", icon: ICONS.status.off, title: "いまは一緒に歩いていません",
                sub: (end ? `${hm(end.at)} に Go2 が一緒に歩くのをやめました。` : "")
@@ -309,8 +309,9 @@
       case "asking": {
         const left = fall.reply_left;
         const wait = left === null || left === undefined ? "" : `（あと ${Math.max(1, Math.ceil(left))} 秒）`;
+        const stopped = follow.following ? "" : "追尾を中断しました。";
         return { tone: "check", icon: ICONS.status.asking, title: "倒れているかもしれません",
-                 sub: `Go2 が「大丈夫ですか」と声をかけて、返事を待っています${wait}。`,
+                 sub: `${stopped}Go2 が「大丈夫ですか」と声をかけて、返事を待っています${wait}。`,
                  detail: suspect ? opinion(suspect) : "", live: "check" };
       }
       case "confirming":

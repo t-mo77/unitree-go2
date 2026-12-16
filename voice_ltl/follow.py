@@ -56,6 +56,7 @@ UWB_STATE_TOPIC = "/uwbstate"
 UWB_STATE_TIMEOUT = 1.0
 HEARTBEAT_TIMEOUT = 3.0
 STOPPED = "この画面からの追尾は停止しています"
+FALL_PAUSED = "倒れている可能性を検知し、追尾を停止しました。再開するには「追尾開始」を押してください"
 STOP_FAILED = "Go2 に停止指令を送れません。純正リモコンで非常停止してください"
 STOP_UNCONFIRMED = "Go2 の停止を確認できません。純正リモコンで非常停止してください"
 STOP_CONFIRM_S = 0.3
@@ -854,6 +855,8 @@ class WalkToUwb:
         self.turn_result = None    # 最後の旋回："done"・"error"・"stopped"（None はまだ無い・旋回中）
         self.turn_thread = None
         self.owner = None
+        self.fall_owner = None    # 追尾停止後も、検知時の写真と返事を同じ確認として扱う
+        self.fall_paused = False  # 自動で動かさず、追尾開始ボタンからの再開を待つ
         self.thread = None
         self.fault = None
         self.message = ""
@@ -877,12 +880,14 @@ class WalkToUwb:
             self.person = PersonTracker(side)
             self.goal = self.heading = None
 
-    def start(self, owner, stop_epoch=None):
+    def start(self, owner, stop_epoch=None, *, manual=False):
         with self.lock:
             if stop_epoch is not None and self.stop_epoch != stop_epoch:
                 raise RuntimeError(STOPPED)
             if self.stop_unconfirmed:
                 raise RuntimeError(STOP_UNCONFIRMED)
+            if self.fall_paused and not manual:
+                raise RuntimeError(FALL_PAUSED)
             if self.owner is not None:
                 raise RuntimeError("追尾を開始済みです")
             if self.standing_up:
@@ -894,6 +899,8 @@ class WalkToUwb:
             if owner.is_set():
                 raise RuntimeError("ブラウザとの通信が途切れました")
             self.moves += 1
+            self.fall_paused = False
+            self.fall_owner = None
             self.owner = owner
             self.fault = None
             self.message = "追尾を始めます"
@@ -923,6 +930,8 @@ class WalkToUwb:
                 raise RuntimeError(STOPPED)
             if self.stop_unconfirmed:
                 raise RuntimeError(STOP_UNCONFIRMED)
+            if stop_epoch is not None and self.fall_paused:
+                raise RuntimeError(FALL_PAUSED)
             if self.owner is not None or self.standing_up:
                 raise RuntimeError(BUSY_WITH_OTHER)
             self._end_turn()
@@ -1074,7 +1083,7 @@ class WalkToUwb:
         追尾開始・立つ・座る・伏せるは、旋回を止めてから行う（人の操作が先）。止める操作（stop）は
         halt で旋回も止める。旋回のスレッドは self.lock を取らない（_end_turn が待つので）。"""
         with self.lock:
-            if self.owner is not None or self.standing_up or self.turning:
+            if self.fall_paused or self.owner is not None or self.standing_up or self.turning:
                 return False
             if expect_moves is not None and self.moves != expect_moves:
                 return False
@@ -1517,11 +1526,19 @@ class WalkToUwb:
                 raise RuntimeError(self.fault)
             return f"{self.message}。{self.notice}" if self.notice else self.message
 
-    def stop(self, owner=None, *, confirm=False):
+    def pause_for_fall(self, owner):
+        return self.stop(owner, confirm=True, for_fall=True)
+
+    def stop(self, owner=None, *, confirm=False, for_fall=False):
         with self.lock:
             if owner is not None and self.owner is not owner:
                 return False
-            if owner is None:
+            if for_fall:
+                self.fall_paused = True
+                self.fall_owner = owner
+            elif owner is None:
+                self.fall_owner = None
+            if owner is None or for_fall:
                 self.stop_epoch += 1
             self.halt.set()
             stopped_at = time.monotonic()
@@ -1568,7 +1585,7 @@ class WatchMotion:
 
     def status(self):
         t = self.track
-        if t.owner is not None or t.standing_up or t.turning:
+        if t.owner is not None or t.standing_up or t.turning or getattr(t, "fall_paused", False) is True:
             return "busy"
         return t.turn_result or "idle"
 
@@ -1921,10 +1938,14 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, transc
             return False
 
         try:
-            if await asyncio.wait_for(socket.receive_text(), HEARTBEAT_TIMEOUT) != "start":
+            command = await asyncio.wait_for(socket.receive_text(), HEARTBEAT_TIMEOUT)
+            if command not in ("start", "start-manual"):
                 return
             heartbeat = asyncio.create_task(receive_heartbeat())
-            await run_in_threadpool(track.start, owner, stop_epoch)
+            if command == "start-manual":
+                await run_in_threadpool(track.start, owner, stop_epoch, manual=True)
+            else:
+                await run_in_threadpool(track.start, owner, stop_epoch)
             log.info("ブラウザーから追尾を開始しました")
             while (status := await run_in_threadpool(track.status, owner)) is not None:
                 await socket.send_json({"message": status, "active": True})
@@ -1952,7 +1973,14 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, transc
                 message = str(exc)
                 log.error("%s", message)
         try:
-            await socket.send_json({"message": message})
+            if getattr(track, "fall_owner", None) is owner:
+                if track.stop_unconfirmed:
+                    message = STOP_UNCONFIRMED
+                else:
+                    message = FALL_PAUSED
+                await socket.send_json({"message": message, "fall_paused": True})
+            else:
+                await socket.send_json({"message": message})
             await socket.close()
         except (WebSocketDisconnect, OSError, RuntimeError):
             pass

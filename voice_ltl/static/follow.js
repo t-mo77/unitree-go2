@@ -75,7 +75,7 @@ async function changePosture(path, pending, failure, { followAfter = false, sett
     const result = await response.json();
     if (operation.interrupted) return;
     statusText.textContent = result.message ?? failure;
-    if (response.ok && followAfter) startFollow();
+    if (response.ok && followAfter) startFollow(true);
   } catch {
     if (!operation.interrupted) statusText.textContent = failure;
   } finally {
@@ -98,7 +98,7 @@ walkModeSelect.addEventListener("change", () => {
   if (mode) changePosture(`/api/walk-mode/${mode}`, "歩行モードを切り替えています…", "歩行モードを確認できませんでした");
 });
 
-function startFollow() {
+function startFollow(manual = false) {
   statusText.textContent = "確認中…";
   const socket = new WebSocket(`ws://${location.host}/ws/follow`);
   currentSocket = socket;
@@ -106,12 +106,13 @@ function startFollow() {
   let finished = false;
 
   socket.addEventListener("open", () => {
-    if (currentSocket === socket) socket.send("start");
+    if (currentSocket === socket) socket.send(manual ? "start-manual" : "start");
   });
   socket.addEventListener("message", (event) => {
     if (currentSocket !== socket) return;
     const status = JSON.parse(event.data);
     statusText.textContent = status.message;
+    if (status.fall_paused) startGate.stopped();
     finished = !status.active;
     if (status.active) {
       setTimeout(() => {
