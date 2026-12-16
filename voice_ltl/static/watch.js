@@ -1,5 +1,6 @@
-// 見守りの画面（家族向け）：/ws/watch の snapshot・/api/watch/history の記録・/api/watch/live の映像を描き、
-// ボタンで /api/watch/* を呼ぶ。文の組み立ては watch_view.js（window.WatchView）。
+// 見守りの画面（家族向け）＝追尾の見た目：/ws/watch の snapshot（follow に追尾と倒れの確かめの様子）・
+// /api/watch/history の記録・/api/watch/live の映像（追尾のカメラ）を描く。見守りは追尾が始まると自動で動くので、
+// 始める・止めるボタンは無い（押すのは知らせの「様子を確認しました」だけ）。文の組み立ては watch_view.js（window.WatchView）。
 "use strict";
 
 const V = window.WatchView;
@@ -9,17 +10,26 @@ const $ = (id) => document.getElementById(id);
 const LIVE_PERIOD_MS = 200;
 const LIVE_STALE_S = 15;       // これより古い写真は「止まっています」と出す
 
-// motion_status：追尾のページと分け合う Go2 の空き具合（voice_ltl/follow.py の WatchMotion.status）
-const MOTION_TEXT = {
-  idle: "空いている", done: "空いている", error: "空いている", stopped: "空いている",
-  busy: "追尾・動作中",
+// 開発用の表示：倒れの確かめの状態（voice_ltl/follow_fall.py）
+const FALL_TEXT = {
+  off: "追尾していない", watching: "見守り中", capture: "撮って確かめ中", asking: "声をかけて返事待ち",
+  confirming: "撮り直して確かめ中", alerted: "知らせた",
 };
+
+function followDevText(follow) {
+  if (!follow) return "—";
+  const parts = [follow.following ? (follow.walking ? "歩いている" : follow.waiting ? "止まって向き合っている" : "止まっている")
+    : "していない"];
+  if (follow.fall) parts.push(follow.fall.refused ? "確かめは使えない" : `確かめ：${FALL_TEXT[follow.fall.state] || follow.fall.state}`);
+  else parts.push("確かめは切ってある");
+  return parts.join("・");
+}
 
 let snap = null;
 let events = [];            // 記録（古い順）
 let historyRev = -1;
 let historyLoading = false;
-let notice = "";            // ボタンが断られた理由（下に重ねて、しばらく出す）
+let notice = "";            // ボタン・絵の切り替えが断られた理由（下に重ねて、しばらく出す）
 let noticeTimer = null;
 const NOTICE_MS = 8000;
 const thumbs = new Map();   // 写真の id → <a><img></a>（描き直しても取り直さない）
@@ -214,7 +224,7 @@ async function pollLive() {
 function render() {
   const hero = V.heroView(snap, events);
   const alerted = !!snap && snap.state === "alerted";
-  document.title = alerted ? "【お知らせ】倒れている可能性があります — 見守り" : "見守り — お部屋の様子";
+  document.title = alerted ? "【お知らせ】倒れている可能性があります — 見守り" : "見守り — いまの様子";
 
   // 上の大きな文（知らせのときは赤い枠に替える）
   $("app").dataset.alerted = String(alerted);
@@ -246,27 +256,18 @@ function render() {
   }
   $("live").dataset.tone = hero.live;
 
-  // ボタン
-  const state = snap ? snap.state : null;
-  const primary = $("primary");
-  primary.hidden = alerted;
-  if (state === "off") {
-    setHTML($("primary-icon"), V.ICONS.play);
-    setText($("primary-text"), "見守りを始める");
-    primary.disabled = false;
-  } else {
-    setHTML($("primary-icon"), V.ICONS.rotate);
-    setText($("primary-text"), state === "scanning" ? "見回しています…" : "今すぐ見回す");
-    primary.disabled = state !== "waiting";
-  }
-  $("stop").hidden = !snap || state === "off";
   $("notice").hidden = !notice;
   setText($("notice"), notice);
 
   // 開発用
   if (snap) {
     setText($("vision"), snap.vision);
-    setText($("motion"), MOTION_TEXT[snap.motion_status] || snap.motion_status);
+    setText($("follow-dev"), followDevText(snap.follow));
+    const fall = snap.follow && snap.follow.fall;
+    if (fall) {
+      setText($("about-settle"), String(Math.round(fall.settle_s)));
+      setText($("about-recheck"), String(Math.round(fall.recheck_s)));
+    }
     setText($("dev-message"), snap.message ? `いまの知らせ：${snap.message}` : "");
     $("sim-camera").hidden = !snap.camera;
     if (snap.camera) {
@@ -303,14 +304,11 @@ setInterval(() => { if (events.length) renderHistory(); }, 60 * 1000);
 
 $("logo").innerHTML = V.ICONS.logo;
 $("alarm-icon").innerHTML = V.ICONS.fallen;
-$("stop-icon").innerHTML = V.ICONS.stop;
 $("live-empty-icon").innerHTML = V.ICONS.noCamera;
 $("about-icon").innerHTML = V.ICONS.info;
 $("about-open").addEventListener("click", () => $("about").showModal());
 document.querySelectorAll(".dot-slot").forEach((slot) => { slot.innerHTML = V.ICONS.dot; });
 
-$("primary").addEventListener("click", () => post(snap && snap.state === "off" ? "/api/watch/start" : "/api/watch/now"));
-$("stop").addEventListener("click", () => post("/api/watch/stop"));
 $("ack").addEventListener("click", () => post("/api/watch/ack"));
 $("camera").addEventListener("change", (ev) => post("/api/watch/camera", { name: ev.target.value }));
 render();

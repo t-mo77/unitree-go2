@@ -36,6 +36,15 @@ TEXTS = {"are_you_ok": "大丈夫ですか？ 聞こえたら、返事をして�
 PAGE_SOUNDS = {"are_you_ok": "are_you_ok_page.wav", "notified": "notified.wav"}
 
 MSG_NO_FRAME = "カメラから写真が来ません"
+# 見守りの記録（watch.Watch.record_follow_event）に渡す出来事の種類
+EV_FOLLOW_START = "follow_start"   # 追尾が始まった（ここから見守る）
+EV_FOLLOW_END = "follow_end"       # 追尾が終わった
+EV_CLEAR = "clear"                 # 立ち止まったので撮って確かめた：倒れている様子はない
+EV_SUSPECT = "suspect"             # 倒れていそうなので、声をかけた
+EV_REPLY = "reply"                 # 返事が聞こえた（reply="ok"・"unclear"。「助けて」などは alert になる）
+EV_NOT_FALLEN = "not_fallen"       # 返事は無かったが、撮り直すと倒れていなかった
+EV_WALKED = "walked"               # 声をかけたあと、歩き出した
+EV_ERROR = "error"                 # カメラ・AI のつまずき
 MSG_WALKED = "歩き出したので、確かめをやめました"
 MSG_ASKING = "倒れているかもしれません。声をかけて、返事を聞いています"
 MSG_SILENT_NOT_FALLEN = "返事はありませんでしたが、倒れていないようです"
@@ -196,6 +205,9 @@ class FallCheck:
         # 見守りに渡し、ここの notifier では送らない。確認したら on_ack を呼ぶ（ロックの外）
         self.relay: Callable[[Alert, str, str | None], None] | None = None
         self.on_ack: Callable[[], None] | None = None
+        # 見守りの記録に出来事を渡す（follow.link_fall_to_watch で watch.record_follow_event）。
+        # on_event(種類, 文, 写真の _Shot か None, **extra)。relay と同じく、ここのロックの中から呼ぶ
+        self.on_event: Callable[..., None] | None = None
 
     # ---------------- 外から ----------------
     def listening(self) -> bool:
@@ -231,10 +243,13 @@ class FallCheck:
             elif verdict.kind == "ok" and self._state in ("asking", "confirming"):
                 self._to_watching(now, f"「{text}」と返事がありました（{verdict.reason}）", checked=True)
                 self._cleared_at = now
+                self._emit(EV_REPLY, self._message, reply="ok", heard=text)
             elif verdict.kind == "ok":
                 self._message = f"「{text}」と返事がありました（{verdict.reason}）"
+                self._emit(EV_REPLY, self._message, reply="ok", heard=text)
             else:
                 self._message = f"「{text}」は返事として分かりませんでした（{verdict.reason}）"
+                self._emit(EV_REPLY, self._message, reply="unclear", heard=text)
         return verdict
 
     def acknowledge(self, now: float, relay: bool = True) -> None:
@@ -274,16 +289,17 @@ class FallCheck:
                 return
             if self._state == "off":
                 self._to_watching(now, "")
+                self._emit(EV_FOLLOW_START, "追尾が始まりました")
             if self._state == "watching":
                 self._watch(now)
             elif self._state == "asking":
                 if self.track.person.walking:
-                    self._to_watching(now, MSG_WALKED)
+                    self._walked(now)
                 elif now >= self._reply_until:
                     self._begin_shot(now, "confirming")
             elif self._state in ("capture", "confirming") and not self._judging:
                 if self.track.person.walking:
-                    self._to_watching(now, MSG_WALKED)
+                    self._walked(now)
                 else:
                     self._take_frame(now)
             if not self._judging or self._frame is None:
@@ -300,12 +316,19 @@ class FallCheck:
                 return
             after = self.clock()                            # AI に聞いた分だけ時間がたっている
             if self.track.person.walking:                   # 答えを待つ間に歩き出した
-                self._to_watching(after, MSG_WALKED)
+                self._walked(after)
                 return
             self._judged(after, kind, data, verdict, error)
 
     def _following(self) -> bool:
         return self.track.owner is not None
+
+    def _walked(self, now: float) -> None:
+        """確かめの途中で歩き出した。声をかけたあと（返事待ち・撮り直し）なら記録に残す。"""
+        asked = self._state in ("asking", "confirming")
+        self._to_watching(now, MSG_WALKED)
+        if asked:
+            self._emit(EV_WALKED, MSG_WALKED)
 
     def _watch(self, now: float) -> None:
         cfg = self.config
@@ -343,6 +366,7 @@ class FallCheck:
                 self._alert(REASON_NO_PHOTO, WHY_NO_PHOTO)
             else:
                 self._to_watching(now, MSG_NO_FRAME, checked=True)
+                self._emit(EV_ERROR, MSG_NO_FRAME)
 
     def _ask(self, data: bytes, kind: str) -> tuple[Verdict | None, str | None]:
         try:
@@ -367,20 +391,25 @@ class FallCheck:
             self._to_watching(now, MSG_SILENT_NOT_FALLEN, checked=True)
             self._cleared_at = now
             self._late_until = now + LATE_REPLY_S
+            self._emit(EV_NOT_FALLEN, MSG_SILENT_NOT_FALLEN, shot)
         elif verdict is None:
             self._shot = shot
             self._to_watching(now, error or MSG_NO_FRAME, checked=True)
+            self._emit(EV_ERROR, self._message, shot)
         elif verdict.fallen_likelihood >= self._ask_bar(now):
             self._shot = shot
             self._start_asking(now)
+            self._emit(EV_SUSPECT, MSG_ASKING, shot)
         elif verdict.fallen_likelihood >= self.config.suspect:   # 少し前に済んだので、聞き直しを控えた
             self._shot = shot
             self._to_watching(now, f"少し前に「大丈夫」と分かったので、声はかけません（見込み "
                                    f"{verdict.fallen_likelihood:.2f}）", checked=True)
+            self._emit(EV_CLEAR, self._message, shot, held=True)
         else:
             self._shot = shot
             self._to_watching(now, f"倒れている様子はありません（見込み {verdict.fallen_likelihood:.2f}）",
                               checked=True)
+            self._emit(EV_CLEAR, self._message, shot)
 
     def _ask_bar(self, now: float) -> float:
         """声をかける見込みの下限。この止まりで一度済んでいれば、しばらく聞かず、そのあとは高めにする。"""
@@ -450,7 +479,18 @@ class FallCheck:
         if checked:
             self._last_check = now
 
+    def _emit(self, kind: str, message: str, shot: _Shot | None = None, **extra) -> None:
+        """見守りの記録に出来事を渡す（つないでいなければ何もしない。失敗しても確かめは続ける）。"""
+        if self.on_event is None:
+            return
+        try:
+            self.on_event(kind, message, shot, **extra)
+        except Exception:
+            log.exception("handing an event to the watch failed")
+
     def _to_off(self) -> None:
+        if self._state != "off":
+            self._emit(EV_FOLLOW_END, "追尾が終わりました")
         self._state = "off"
         self._round += 1
         self._judging = False

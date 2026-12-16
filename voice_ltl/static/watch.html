@@ -4,19 +4,20 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light">
-  <title>見守り — お部屋の様子</title>
+  <title>見守り — いまの様子</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='3' y='3' width='26' height='26' rx='8' fill='%231F2B3A'/%3E%3Cpath d='M16 8.5v15M8.5 16h15' stroke='%23EEF2EF' stroke-width='2.2' stroke-linecap='round'/%3E%3Ccircle cx='22.5' cy='9.5' r='2.6' fill='%238FD1B6'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/static/watch.css">
 </head>
 <body>
-  <!-- 画面 1 枚に収める：カメラは残りの高さに合わせて縮み、記録は枠の中だけで送る -->
+  <!-- 見守り＝追尾の見た目。Go2 が人について歩いている間、立ち止まるたびに倒れていないかを確かめる様子を、家族向けに出す。
+       画面 1 枚に収める：カメラは残りの高さに合わせて縮み、記録は枠の中だけで送る -->
   <div id="app" class="app" data-alerted="false">
     <header class="top">
       <div class="brand">
         <span id="logo"></span>
         <div class="brand-text">
           <span class="brand-name">見守り</span>
-          <span class="brand-sub">お部屋の様子</span>
+          <span class="brand-sub">Go2 と一緒に歩く様子</span>
         </div>
       </div>
       <div class="top-right">
@@ -57,7 +58,7 @@
         <div class="live-area">
           <figure id="live" class="live" data-tone="off">
             <div class="screen">
-              <img id="live-img" alt="Go2 のカメラに映る、いまの部屋" hidden>
+              <img id="live-img" alt="Go2 のカメラに映る、いまの様子" hidden>
               <span id="live-chip" class="chip" data-on="false"><span class="dot-slot"></span>いまの様子</span>
               <span id="live-time" class="stamp time" hidden></span>
               <div id="live-empty" class="screen-empty"><span id="live-empty-icon"></span><span id="live-empty-text">カメラの映像を待っています…</span></div>
@@ -65,16 +66,12 @@
           </figure>
         </div>
 
-        <div class="actions">
-          <button id="primary" class="btn btn-primary" type="button" disabled><span id="primary-icon"></span><span id="primary-text">見守りを始める</span></button>
-          <button id="stop" class="btn btn-secondary" type="button" hidden><span id="stop-icon"></span>見守りを止める</button>
-        </div>
       </section>
 
       <section class="log" aria-labelledby="log-title">
         <h2 id="log-title">見守りの記録</h2>
         <div id="log-days" class="log-days" tabindex="0" aria-label="見守りの記録（新しい順）"></div>
-        <p id="log-empty" class="log-empty">まだ記録はありません。見守りを始めると、見回した結果がここに並びます。</p>
+        <p id="log-empty" class="log-empty">まだ記録はありません。Go2 が追尾を始めると、立ち止まったときに確かめた結果がここに並びます。</p>
       </section>
     </main>
   </div>
@@ -84,18 +81,19 @@
   <dialog id="about" class="about" aria-labelledby="about-title">
     <div class="about-body">
       <h2 id="about-title">この画面について</h2>
-      <p>見回すたびに、Go2 がその場で向きを変えながら 4 枚撮り、倒れている人がいないかを AI が確かめます。倒れているかもしれないときは、少しあとでもう一度確かめ、それでも倒れていれば、ご家族に知らせます。Go2 が人について歩いている間に倒れたときも、ここでお知らせします。</p>
-      <p>「いまの様子」は Go2 の前のカメラの映像です。見回しの間は、Go2 が向きを変えるので映る場所も変わります。記録の写真を押すと、大きく開きます。</p>
+      <p>Go2 が人について歩き始めると、自動で見守りが始まります。その方が立ち止まると、Go2 がその方を向いてから <span id="about-settle">3</span> 秒後に写真を撮り、倒れていないかを AI が確かめます。止まっている間は <span id="about-recheck">20</span> 秒ごとに確かめます。</p>
+      <p>倒れているかもしれないときは、Go2 が「大丈夫ですか」と声をかけます。返事がなければもう一度撮って確かめ、それでも倒れているように見えれば、ご家族に知らせます。「助けて」と聞こえたときも、すぐに知らせます。</p>
+      <p>「いまの様子」は Go2 の前のカメラの映像です。Go2 が歩くと、映る場所も変わります。記録の写真を押すと、大きく開きます。</p>
       <p>写真は、倒れていないかを判断するために AI のサービスへ送ります。記録と写真はこの PC のメモリーだけに置き、PC を再起動すると消えます（写真は新しいものから 96 枚まで）。ご家族へのメールのお知らせは、いまは試作です。</p>
       <p><a href="/">Go2 の操作画面を開く</a></p>
       <details class="dev">
         <summary>開発用の表示</summary>
         <div class="dev-body">
-          <p>AI：<span id="vision">—</span>　Go2：<span id="motion">—</span></p>
+          <p>AI：<span id="vision">—</span>　追尾：<span id="follow-dev">—</span></p>
           <p id="dev-message"></p>
           <div id="sim-camera" hidden>
             <label>偽のカメラに写す絵：<select id="camera"></select></label>
-            <p>自分で撮った写真は <code>watch_samples/</code> に置くと選べます（git には入りません）。名前が fallen で始まると、偽の AI は「倒れている」と答えます。</p>
+            <p>追尾のカメラ（偽の Go2）に写す絵です。自分で撮った写真は <code>watch_samples/</code> に置くと選べます（git には入りません）。名前が fallen で始まると、偽の AI は「倒れている」と答えます。</p>
           </div>
         </div>
       </details>

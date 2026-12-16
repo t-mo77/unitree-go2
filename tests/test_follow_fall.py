@@ -260,7 +260,8 @@ def test_shot_image_and_snapshot_fields():
     rig = asking_rig()
     snap = rig.snap()
     assert set(snap) == {"state", "message", "vision", "listening", "reply_left", "shot", "heard",
-                         "alerts", "say", "camera"}
+                         "alerts", "alert_to", "say", "camera"}
+    assert snap["alert_to"] == "mock"                   # 見守りにつないでいない
     assert rig.check.shot_image(snap["shot"]["id"])[0] == "image/png"
     assert rig.check.shot_image(9999) is None
     assert snap["say"] == [] and snap["camera"] is None

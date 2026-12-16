@@ -139,6 +139,22 @@ def test_watch_reads_refuse_other_hosts():
         assert c.get(path, headers={"host": "evil.example:8810"}).status_code in (400, 403)
 
 
+def test_watch_page_shows_the_tracking_camera_when_given():
+    track = idle_track()
+    own = StillCamera(placeholder_images(), "fallen_person")
+    tracking = StillCamera(placeholder_images(), "standing_person")
+    w = Watch(follow.WatchMotion(track), own, FakeVision(own.current), MockNotifier(), WatchConfig(), "偽物")
+    app = follow.create_follow_app(track, 8810, Mock(), camera=tracking, watch=w)
+    c = TestClient(app, base_url=PAGE, headers={"origin": PAGE})
+    assert c.get("/api/watch/live").content == placeholder_images()["standing_person"][1]
+    assert c.post("/api/watch/camera", json={"name": "empty_room"}).status_code == 204
+    assert tracking.current() == "empty_room" and own.current() == "fallen_person"
+    with c.websocket_connect(WS) as ws:
+        snap = ws.receive_json()
+    assert snap["camera"]["current"] == "empty_room"
+    assert snap["follow"] == {"following": False, "walking": False, "waiting": False, "fall": None}
+
+
 def test_ws_watch_sends_snapshot_and_the_go2_status():
     c, _, track = make()
     with c.websocket_connect(WS) as ws:

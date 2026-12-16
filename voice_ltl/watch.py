@@ -48,6 +48,8 @@ EV_ALERT = "alert"              # 確かめても倒れていたので、家族�
 EV_ACK = "ack"                  # 家族が連絡を見た（「様子を確認しました」）
 EV_INTERRUPTED = "interrupted"  # 人の操作が先で、見回しをやめた
 EV_ERROR = "error"              # カメラ・AI・旋回のつまずき
+# 追従中の倒れの確かめ（follow_fall.FallCheck）から来る出来事（source="follow"）。種類は follow_fall の EV_*：
+# follow_start・follow_end・clear・suspect・reply・not_fallen・walked・error（お知らせは report_follow_fall）
 
 MSG_PERSON_FIRST = "人の操作（追尾・立つ・座るなど）を優先しました"
 MSG_NO_FRAME = "カメラから写真が来ません"
@@ -226,6 +228,20 @@ class Watch:
                 log.exception("notify failed")
                 self._message = f"家族への連絡に失敗しました（{type(exc).__name__}）"
             self._record(EV_ALERT, self._message, [shot], source=SOURCE_FOLLOW, why=why, heard=heard)
+
+    def record_follow_event(self, kind: str, message: str, shot=None, **extra) -> None:
+        """追従中の倒れの確かめの出来事を記録に足す（follow.link_fall_to_watch でつなぐ）。
+        shot（follow_fall の _Shot）があれば写真を残し、記録から引けるようにする。
+        追従側のロックの中から呼ばれるので、ここから追従側を呼ばない。"""
+        with self._lock:
+            shots = []
+            if shot is not None:
+                mine = _Shot(self._next_id, FOLLOW_LABEL, shot.at, shot.content_type, shot.image,
+                             shot.verdict, shot.error)
+                self._next_id += 1
+                self._keep(mine)
+                shots.append(mine)
+            self._record(kind, message, shots, source=SOURCE_FOLLOW, **extra)
 
     def _leave_alert(self, now: float, message: str) -> None:
         """お知らせを確認した：入る前が止まっていた（その間に止める操作があった）なら off、ほかは waiting。"""
@@ -507,14 +523,26 @@ def watch_loop(watch: Watch, stop: threading.Event, period: float = 0.2) -> None
 WATCH_WS_PERIOD = 0.5  # /ws/watch が snapshot を送る間隔 [s]
 
 
-def watch_snapshot(watch: Watch, motion) -> dict:
-    """/ws/watch が送るもの：Watch.snapshot() と、Go2 の空き具合（motion.status()）。"""
+def still_camera_names(camera) -> dict | None:
+    """偽のカメラ（StillCamera）なら、選べる絵の名前と今の絵。ほかのカメラは None。"""
+    if isinstance(camera, StillCamera):
+        return {"names": camera.names(), "current": camera.current()}
+    return None
+
+
+def watch_snapshot(watch: Watch, motion, camera=None, follow_status=None) -> dict:
+    """/ws/watch が送るもの：Watch.snapshot() と、Go2 の空き具合（motion.status()）。
+    camera（追尾のカメラ）を渡せば、偽のカメラの絵の選択はそのカメラのもの。
+    follow_status を渡せば "follow" に追尾と倒れの確かめの様子（follow.follow_status）。"""
     snap = watch.snapshot(time.monotonic())
     snap["motion_status"] = motion.status()
+    if camera is not None:
+        snap["camera"] = still_camera_names(camera)
+    snap["follow"] = follow_status() if follow_status is not None else None
     return snap
 
 
-def add_watch_routes(app, watch: Watch, motion) -> None:
+def add_watch_routes(app, watch: Watch, motion, camera=None, follow_status=None) -> None:
     """追尾のアプリに、見守りの画面と API を足す（アプリの LocalOnly をそのまま通る）。
 
     - GET /watch                見守りの画面（static/watch.html）
@@ -525,7 +553,21 @@ def add_watch_routes(app, watch: Watch, motion) -> None:
     - GET /api/watch/live       カメラのいまの写真。まだ無ければ 204。X-Frame-Age に写真の古さ [s]
     - POST /api/watch/camera    {"name": str}：偽のカメラの絵。偽のカメラでなければ 404、無い名前は 400
     - WS /ws/watch              watch_snapshot() を WATCH_WS_PERIOD ごとに
+
+    camera（追尾のページのカメラ）を渡せば、いまの写真と偽のカメラの絵の選択はそのカメラを使う
+    （/watch は追尾の見守りの画面なので、倒れの確かめと同じものを映す）。渡さなければ見守りのカメラ。
     """
+    live_camera = camera if camera is not None else watch.camera
+
+    def live_frame():
+        if camera is None:
+            return watch.live_frame()
+        try:
+            return camera.latest()
+        except Exception:
+            log.exception("camera failed")
+            return None
+
     import asyncio
 
     from fastapi import HTTPException, Response, WebSocket, WebSocketDisconnect
@@ -578,7 +620,7 @@ def add_watch_routes(app, watch: Watch, motion) -> None:
 
     @app.get("/api/watch/live")
     def watch_live():
-        frame = watch.live_frame()
+        frame = live_frame()
         if frame is None:
             return Response(status_code=204, headers={"Cache-Control": "no-store"})
         t, kind, data = frame
@@ -588,7 +630,7 @@ def add_watch_routes(app, watch: Watch, motion) -> None:
 
     @app.post("/api/watch/camera", status_code=204)
     def watch_camera(req: CameraIn):
-        select = getattr(watch.camera, "select", None)
+        select = getattr(live_camera, "select", None)
         if not callable(select):
             raise HTTPException(404, "偽のカメラではないので、画像は選べません")
         try:
@@ -602,7 +644,8 @@ def add_watch_routes(app, watch: Watch, motion) -> None:
         await websocket.accept()  # LocalOnly が Host と Origin を確かめている
         try:
             while True:
-                await websocket.send_json(await run_in_threadpool(watch_snapshot, watch, motion))
+                await websocket.send_json(await run_in_threadpool(watch_snapshot, watch, motion, camera,
+                                                                  follow_status))
                 await asyncio.sleep(WATCH_WS_PERIOD)
         except WebSocketDisconnect:
             pass
