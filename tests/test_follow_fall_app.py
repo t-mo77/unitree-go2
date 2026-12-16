@@ -51,7 +51,7 @@ def test_voice_while_listening_goes_to_the_fall_check():
     fall.listening.return_value = True
     fall.hear.return_value = ReplyVerdict("help", "助けを求める言葉がありました", "words")
     c = client(track, fall, transcribe=lambda audio: "待って、助けて")
-    result = c.post("/api/voice", content=b"audio").json()
+    result = c.post("/api/voice?voice_stop=0", content=b"audio").json()
     assert result["intent"] is None and result["text"] == "待って、助けて"
     assert "返事" in result["message"]
     fall.hear.assert_called_once_with("待って、助けて")
@@ -66,6 +66,10 @@ def test_voice_while_not_listening_is_unchanged():
     fall = Mock()
     fall.listening.return_value = False
     c = client(track, fall, transcribe=lambda audio: "止まって")
+    muted = c.post("/api/voice?voice_stop=0", content=b"audio")
+    assert muted.json() == {"text": "止まって", "intent": None, "message": "音声停止はオフです"}
+    track.stop.assert_not_called()
+    track.sit.assert_not_called()
     assert c.post("/api/voice", content=b"audio").json()["intent"] == "stop"
     track.stop.assert_called_once_with(confirm=True)
     fall.hear.assert_not_called()

@@ -78,6 +78,7 @@ body.follow {
 
 /* マイク：小さな丸いボタンと、状態・聞こえた言葉 */
 .fmic { display: flex; align-items: center; gap: 8px; padding-right: 4px; }
+.fmic-option { display: inline-flex; align-items: center; gap: 3px; font-size: 12px; white-space: nowrap; }
 .fmic-button {
   width: 36px;
   height: 36px;

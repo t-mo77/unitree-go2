@@ -569,9 +569,10 @@ def test_walks_beside_a_person_walking_away(walker, monkeypatch, side):
     assert ("左" if side > 0 else "右") + "横を歩いています" in walker.message
 
 
-def test_waits_beside_a_person_who_stopped(walker, monkeypatch):
+def test_waits_beside_a_person_who_stopped(walker, monkeypatch, caplog):
     walker = follow.WalkToUwb(walker.link, walker.positions, side=follow.side_config({}))
-    state, _ = _simulate(walker, monkeypatch, lambda t: (2.0 + 0.3 * min(t, 10.0), 0.0), (0.0, 0.0, 0.0), 40.0)
+    with caplog.at_level("INFO", logger=follow.__name__):
+        state, _ = _simulate(walker, monkeypatch, lambda t: (2.0 + 0.3 * min(t, 10.0), 0.0), (0.0, 0.0, 0.0), 40.0)
     assert state[0] == pytest.approx(5.4, abs=0.4) and state[1] == pytest.approx(1.0, abs=0.3)
     assert walker.velocity == (0.0, 0.0, 0.0)
     # 人の方（右）を向いて待つ
@@ -579,6 +580,8 @@ def test_waits_beside_a_person_who_stopped(walker, monkeypatch):
     assert math.atan2(math.sin(state[2] - to_person), math.cos(state[2] - to_person)) == pytest.approx(
         0, abs=follow.SideConfig().face_person_deadband + 0.05)
     assert "人の方を向いて待っています" in walker.message
+    assert caplog.text.count("利用者への向き直り: 旋回指令を送信しました") == 1
+    assert "利用者への向き直り: 向き確認中。新しい旋回指令はありません" in caplog.text
     assert walker.goal_position() is None    # 追尾していなければ地図に出さない
 
 
@@ -972,7 +975,7 @@ def test_stand_rises_from_sitting(walker, monkeypatch):
     assert [args.args[0].api_id for args in walker.link.send.call_args_list] == [RISE_SIT]
 
 
-def test_voice_endpoint_stops_and_sits_or_stands():
+def test_voice_endpoint_stops_and_sits_or_stands(caplog):
     track = Mock()
     track.owner = None
     track.sit.return_value = "Go2 が座りました"
@@ -982,7 +985,10 @@ def test_voice_endpoint_stops_and_sits_or_stands():
     client = TestClient(app, base_url=PAGE, headers={"origin": PAGE})
     assert client.get("/api/config").json()["voice"] is True
 
-    result = client.post("/api/voice", content=b"audio").json()
+    with caplog.at_level("INFO", logger=follow.__name__):
+        result = client.post("/api/voice", content=b"audio").json()
+    assert "音声操作: Go2 の停止を確認しました" in caplog.text
+    assert "音声操作: Go2 が座りました" in caplog.text
     assert result == {"text": "止まって", "intent": "stop", "message": "Go2 が座りました"}
     track.stop.assert_called_once_with(confirm=True)
     track.sit.assert_called_once()
@@ -1051,12 +1057,15 @@ def test_posture_buttons_refuse_to_move_during_tracking(walker):
     walker.link.send.assert_not_called()
 
 
-def test_rest_endpoint_stops_then_lies_down():
+def test_rest_endpoint_stops_then_lies_down(caplog):
     track = Mock()
     track.lie_down.return_value = "Go2 が伏せました"
     client = TestClient(follow.create_follow_app(track, 8810, Mock()), base_url=PAGE, headers={"origin": PAGE})
-    assert client.post("/api/rest").json() == {"message": "Go2 が伏せました"}
+    with caplog.at_level("INFO", logger=follow.__name__):
+        assert client.post("/api/rest").json() == {"message": "Go2 が伏せました"}
     track.stop.assert_called_once_with(confirm=True)
+    assert "画面操作「止まる」: Go2 の停止を確認しました" in caplog.text
+    assert "画面操作「止まる」: Go2 が伏せました" in caplog.text
     track.lie_down.side_effect = RuntimeError("Go2 が伏せたことを確認できません")
     response = client.post("/api/rest")
     assert response.status_code == 409 and response.json()["message"].startswith("止まりました。")

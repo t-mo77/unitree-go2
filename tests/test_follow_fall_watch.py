@@ -5,12 +5,13 @@ import threading
 from tests.test_follow_fall import Rig as FallRig
 from tests.test_watch import Rig as WatchRig
 from voice_ltl.follow import follow_status, link_fall_to_watch
+from voice_ltl.follow_fall import FallConfig
 from voice_ltl.reply_judge import ReplyVerdict
 from voice_ltl.watch import FOLLOW_LABEL
 
 
-def linked(script=(0.9, 0.7), replies=()):
-    fall, watch = FallRig(script=list(script), replies=list(replies)), WatchRig()
+def linked(script=(0.9, 0.7), replies=(), config=None):
+    fall, watch = FallRig(script=list(script), replies=list(replies), config=config), WatchRig()
     link_fall_to_watch(fall.check, watch.watch, clock=lambda: fall.t)
     return fall, watch
 
@@ -64,19 +65,23 @@ def test_both_acks_at_once_do_not_lock_up():
 # ---------------- /watch は追尾の見守りの画面：確かめの様子も記録に出す ----------------
 
 def test_following_and_each_check_go_to_the_watch_history():
-    fall, watch = linked(script=(0.0, 0.9))
-    fall.run(0.5)                                  # 追尾が始まった
+    fall, watch = linked(script=(0.0, 0.9), config=FallConfig())
+    fall.track.person.walking = True
+    fall.check.step(0.0)
+    fall.run(1.9)
     assert kinds(watch) == ["follow_start"]
-    fall.stop_here()
-    fall.run(3.2)                                  # 止まって 3 秒：撮る → 倒れていない
+    fall.run(0.1)                                   # 移動中の最初の撮影
     clear = watch.watch.history()["events"][-1]
     assert clear["kind"] == "clear" and clear["source"] == "follow"
     assert [s["label"] for s in clear["shots"]] == [FOLLOW_LABEL]
+    assert clear["shots"][0]["at"] == 1002.0
     assert clear["shots"][0]["fallen_likelihood"] == 0.0
     assert watch.watch.shot_image(clear["shots"][0]["id"]) is not None    # 記録から写真を引ける
-    fall.run(20)                                   # 止まったまま 20 秒：撮り直す → 倒れていそうなので声をかける
+    fall.track.person.walking = False
+    fall.run(2)                                    # 追尾を続けながら定期撮影し、声をかける
     suspect = watch.watch.history()["events"][-1]
     assert suspect["kind"] == "suspect" and suspect["shots"][0]["description"] == "説明 0.9"
+    assert suspect["shots"][0]["at"] == 1004.0
     assert watch.state() == "off"                  # 声をかけている間は、まだお知らせにしない
 
 

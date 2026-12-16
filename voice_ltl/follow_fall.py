@@ -1,13 +1,13 @@
 """追従の見守り：追従中に利用者が倒れたら、声をかけ、返事が無ければ家族に知らせる
 （設計書 docs/superpowers/specs/2026-12-09-follow-fall-check-design.md）。
 
-人が立ち止まり、Go2 が人の方を向いて待つ（WalkToUwb.waiting）と、少し待ってから前のカメラで撮って
-AI に聞く。倒れていそうなら「大丈夫ですか？」と声を出し、返事（書き起こした文）を AI に判断させる。
+追従中は定期的に前のカメラで撮って AI に聞く。倒れていそうなら「大丈夫ですか？」と声を出し、
+返事（書き起こした文）を AI に判断させる。
 助けが要る・返事が無くまだ倒れていそうなら、家族に連絡する（モック）。
 見守り（watch.py）につないだとき（follow.link_fall_to_watch）は、連絡を見守りに渡し、/watch の赤いお知らせにする
 （設計書 docs/superpowers/specs/2026-12-16-follow-fall-to-watch-design.md）。
 
-- 追従の制御には手を出さず、track の owner・waiting・person.walking を読むだけ。Go2 に指令は送らない。
+- 追従の制御には手を出さず、track の owner・person.walking を読むだけ。Go2 に指令は送らない。
 - 追従が終わったら（停止ボタン・「止まって」）、声かけの途中でも何も言わず、連絡もしない。
 - step() は 1 つのスレッド（fall_loop）から呼ぶ。AI に聞いている間はロックを放し、答えが戻ったときに
   状況が変わっていれば（_round）、その答えは使わない。
@@ -39,7 +39,7 @@ MSG_NO_FRAME = "カメラから写真が来ません"
 # 見守りの記録（watch.Watch.record_follow_event）に渡す出来事の種類
 EV_FOLLOW_START = "follow_start"   # 追尾が始まった（ここから見守る）
 EV_FOLLOW_END = "follow_end"       # 追尾が終わった
-EV_CLEAR = "clear"                 # 立ち止まったので撮って確かめた：倒れている様子はない
+EV_CLEAR = "clear"                 # 撮って確かめた：倒れている様子はない
 EV_SUSPECT = "suspect"             # 倒れていそうなので、声をかけた
 EV_REPLY = "reply"                 # 返事が聞こえた（reply="ok"・"unclear"。「助けて」などは alert になる）
 EV_NOT_FALLEN = "not_fallen"       # 返事は無かったが、撮り直すと倒れていなかった
@@ -59,7 +59,7 @@ WHY_NO_PHOTO = "no_photo"
 WHY_HELP = "help"
 MSG_TOLD_WATCH = "見守りの画面に知らせました"
 LATE_REPLY_S = 8.0     # 返事が無く「倒れていない」とした後も、この秒数は遅れて届いた返事を受ける
-ASK_AGAIN_S = 60.0     # 「大丈夫」などで済んだあと、同じ止まりの間に聞き直すまでの秒数
+ASK_AGAIN_S = 60.0     # 「大丈夫」などで済んだあと、聞き直すまでの秒数
 
 # Go2 やページが話した声を、追従のページのマイク（いつも聞いている）が拾うことがある。
 # それを返事にすると、問いかけの「大丈夫」で連絡が消えるので、問いかけ・知らせの言い回しは取り除き、
@@ -80,8 +80,8 @@ def strip_own_voice(text: str) -> str:
 
 @dataclass(frozen=True)
 class FallConfig:
-    settle_s: float = 3.0          # 止まって人の方を向いてから、撮るまで
-    recheck_s: float = 20.0        # 止まっている間に撮り直す間隔
+    settle_s: float = 2.0          # 追従を始めてから最初に撮るまで
+    recheck_s: float = 2.0         # 追従中に撮り直す間隔
     suspect: float = 0.4           # 声をかける、倒れている見込みの下限
     min_confidence: float = 0.6    # 返事が無いとき、撮り直して連絡する見込みの下限
     reply_s: float = 15.0          # 返事を待つ
@@ -186,14 +186,14 @@ class FallCheck:
         self._message = refuse or ""
         self._round = 0                  # 撮る・声かけ・状態が変わるたびに増やす（古い答えを捨てる）
         self._judging = False
-        self._waiting_since: float | None = None
+        self._following_since: float | None = None
         self._last_check: float | None = None
         self._oldest = 0.0
         self._deadline = 0.0
         self._reply_until = 0.0
         self._ask_id = 0                 # 声かけごとに増やす。その声かけへの返事かを見分ける
         self._late_until = 0.0           # 返事が無く済んだあとも、遅れた返事を受ける締め切り（clock）
-        self._cleared_at: float | None = None   # この止まりで「大丈夫」と分かった時刻（聞き直しを控える）
+        self._cleared_at: float | None = None   # 「大丈夫」と分かった時刻（聞き直しを控える）
         self._frame: tuple[str, bytes] | None = None
         self._heard: list[dict] = []
         self._shot: _Shot | None = None
@@ -217,7 +217,7 @@ class FallCheck:
 
     def _accepting(self, now: float) -> bool:
         return (self._state in ("asking", "confirming")
-                or (self._state == "watching" and now < self._late_until))
+                or (self._state in ("watching", "capture") and now < self._late_until))
 
     def hear(self, text: str) -> ReplyVerdict | None:
         """返事を受ける間に聞こえた文。受けていなければ None。"""
@@ -298,27 +298,29 @@ class FallCheck:
                 elif now >= self._reply_until:
                     self._begin_shot(now, "confirming")
             elif self._state in ("capture", "confirming") and not self._judging:
-                if self.track.person.walking:
+                if self._state == "confirming" and self.track.person.walking:
                     self._walked(now)
                 else:
                     self._take_frame(now)
             if not self._judging or self._frame is None:
                 return
             round_, (kind, data) = self._round, self._frame
+            owner = self.track.owner
+            captured_at = self.wall()
             self._frame = None
         verdict, error = self._ask(data, kind)              # ロックの外（数秒かかることがある）
         with self._lock:
             self._judging = False
             if round_ != self._round:
                 return
-            if not self._following():
+            if owner is None or self.track.owner is not owner:
                 self._to_off()
                 return
             after = self.clock()                            # AI に聞いた分だけ時間がたっている
-            if self.track.person.walking:                   # 答えを待つ間に歩き出した
+            if self._state == "confirming" and self.track.person.walking:
                 self._walked(after)
                 return
-            self._judged(after, kind, data, verdict, error)
+            self._judged(after, captured_at, kind, data, verdict, error)
 
     def _following(self) -> bool:
         return self.track.owner is not None
@@ -332,17 +334,15 @@ class FallCheck:
 
     def _watch(self, now: float) -> None:
         cfg = self.config
-        if not self.track.waiting or self.track.person.walking:
-            self._waiting_since = None      # 歩いている間は数えない（止まってから、また settle_s 待つ）
-            self._last_check = None
-            self._cleared_at = None         # 歩き出したら、次の止まりはまた最初から
+        if self.track.person.walking:
+            self._cleared_at = None
+        if self._following_since is None:
+            self._following_since = now
+        if now < self._following_since + cfg.settle_s:
             return
-        if self._waiting_since is None:
-            self._waiting_since = now
-        if now - self._waiting_since < cfg.settle_s:
+        if self._last_check is not None and now < self._last_check + cfg.recheck_s:
             return
-        if self._last_check is not None and now - self._last_check < cfg.recheck_s:
-            return
+        self._last_check = now
         self._begin_shot(now, "capture")
 
     def _begin_shot(self, now: float, state: str) -> None:
@@ -365,7 +365,7 @@ class FallCheck:
             if self._state == "confirming":      # 返事が無く、写真でも確かめられない：知らせる側に倒す
                 self._alert(REASON_NO_PHOTO, WHY_NO_PHOTO)
             else:
-                self._to_watching(now, MSG_NO_FRAME, checked=True)
+                self._to_watching(now, MSG_NO_FRAME)
                 self._emit(EV_ERROR, MSG_NO_FRAME)
 
     def _ask(self, data: bytes, kind: str) -> tuple[Verdict | None, str | None]:
@@ -377,8 +377,9 @@ class FallCheck:
             log.exception("vision failed")
             return None, f"画像の判断でエラーが起きました（{type(exc).__name__}）"
 
-    def _judged(self, now: float, kind: str, data: bytes, verdict: Verdict | None, error: str | None) -> None:
-        shot = _Shot(self._next_id, self.wall(), kind, data, verdict, error)
+    def _judged(self, now: float, captured_at: float, kind: str, data: bytes,
+                verdict: Verdict | None, error: str | None) -> None:
+        shot = _Shot(self._next_id, captured_at, kind, data, verdict, error)
         self._next_id += 1
         confirming = self._state == "confirming"
         if confirming and verdict is None:
@@ -394,8 +395,11 @@ class FallCheck:
             self._emit(EV_NOT_FALLEN, MSG_SILENT_NOT_FALLEN, shot)
         elif verdict is None:
             self._shot = shot
-            self._to_watching(now, error or MSG_NO_FRAME, checked=True)
+            self._to_watching(now, error or MSG_NO_FRAME)
             self._emit(EV_ERROR, self._message, shot)
+        elif verdict.fallen_likelihood >= self.config.suspect and self.track.person.walking:
+            self._shot = shot
+            self._to_watching(now, "歩行を検知したため、声かけを見送りました")
         elif verdict.fallen_likelihood >= self._ask_bar(now):
             self._shot = shot
             self._start_asking(now)
@@ -403,16 +407,15 @@ class FallCheck:
         elif verdict.fallen_likelihood >= self.config.suspect:   # 少し前に済んだので、聞き直しを控えた
             self._shot = shot
             self._to_watching(now, f"少し前に「大丈夫」と分かったので、声はかけません（見込み "
-                                   f"{verdict.fallen_likelihood:.2f}）", checked=True)
+                                   f"{verdict.fallen_likelihood:.2f}）")
             self._emit(EV_CLEAR, self._message, shot, held=True)
         else:
             self._shot = shot
-            self._to_watching(now, f"倒れている様子はありません（見込み {verdict.fallen_likelihood:.2f}）",
-                              checked=True)
+            self._to_watching(now, f"倒れている様子はありません（見込み {verdict.fallen_likelihood:.2f}）")
             self._emit(EV_CLEAR, self._message, shot)
 
     def _ask_bar(self, now: float) -> float:
-        """声をかける見込みの下限。この止まりで一度済んでいれば、しばらく聞かず、そのあとは高めにする。"""
+        """声をかける見込みの下限。一度済んでいれば、しばらく聞かず、そのあとは高めにする。"""
         if self._cleared_at is None:
             return self.config.suspect
         if now - self._cleared_at < ASK_AGAIN_S:
@@ -494,7 +497,7 @@ class FallCheck:
         self._state = "off"
         self._round += 1
         self._judging = False
-        self._waiting_since = None
+        self._following_since = None
         self._last_check = None
         self._cleared_at = None
         self._late_until = 0.0

@@ -1,4 +1,4 @@
-"""追従の見守り（voice_ltl/follow_fall.py）：止まったら撮る → 声かけ → 返事 → 連絡（モック）。"""
+"""追従の見守り（voice_ltl/follow_fall.py）の定期撮影・声かけ・返事・連絡。"""
 import threading
 from types import SimpleNamespace
 
@@ -52,7 +52,7 @@ class Rig:
         self.notifier = MockNotifier()
         self.check = FallCheck(self.track, self.camera, self.judge, self.reply,
                                speakers if speakers is not None else [self.speaker], self.notifier,
-                               config or FallConfig(), "偽物", refuse,
+                               config or FallConfig(settle_s=3.0, recheck_s=20.0), "偽物", refuse,
                                wall=lambda: 1000.0 + self.t, clock=lambda: self.t)
 
     def run(self, seconds, dt=0.1):
@@ -74,43 +74,31 @@ class Rig:
 
 def asking_rig(**kw):
     rig = Rig(script=[0.9, 0.9], **kw)
-    rig.run(0.5)
-    rig.stop_here()
     rig.run(3.2)
     assert rig.state() == "asking"
     return rig
 
 
-def test_stop_then_settle_then_photo():
-    rig = Rig(script=[0.0])
-    rig.run(1)
-    assert rig.state() == "watching"
-    rig.stop_here()
-    rig.run(2.9)
+def test_takes_photos_every_two_seconds_while_walking():
+    rig = Rig(script=[0.0, 0.0, 0.0], config=FallConfig())
+    rig.track.person.walking = True
+    rig.check.step(0.0)
+    rig.run(1.9)
     assert rig.judge.calls == []
-    rig.run(0.3)
-    assert len(rig.judge.calls) == 1 and rig.state() == "watching"
-
-
-def test_recheck_every_20_seconds_while_still_waiting():
-    rig = Rig(script=[0.0] * 5)
-    rig.stop_here()
-    rig.run(45)
-    assert len(rig.judge.calls) == 3          # 3 秒・23 秒・43 秒ごろ
-
-
-def test_walking_resets_the_timers():
-    rig = Rig(script=[0.0] * 3)
-    rig.stop_here()
-    rig.run(3.5)
+    rig.run(0.1)
     assert len(rig.judge.calls) == 1
-    rig.track.waiting = False
-    rig.run(1)
-    rig.stop_here()
-    rig.run(2.5)
-    assert len(rig.judge.calls) == 1
-    rig.run(1)
+    assert rig.snap()["shot"]["at"] == 1002.0
+    rig.run(2.0)
     assert len(rig.judge.calls) == 2
+    assert rig.snap()["shot"]["at"] == 1004.0
+    rig.track.person.walking = False
+    rig.stop_here()
+    rig.run(2.0)
+    assert len(rig.judge.calls) == 3
+    assert rig.snap()["shot"]["at"] == 1006.0
+    rig.track.owner = None
+    rig.run(2.0)
+    assert len(rig.judge.calls) == 3 and rig.state() == "off"
 
 
 def test_suspect_asks_and_listens():
@@ -352,6 +340,18 @@ class SlowJudge:
         return self.inner(image, kind)
 
 
+def test_photo_interval_does_not_include_ai_processing_time():
+    rig = Rig(config=FallConfig())
+    rig.check.judge = SlowJudge(rig, [0.0, 0.0], 1.0)
+    rig.check.step(0.0)
+    rig.run(2.0)
+    assert rig.t == 3.0
+    assert rig.snap()["shot"]["at"] == 1002.0
+    rig.run(1.0)
+    assert len(rig.check.judge.inner.calls) == 2
+    assert rig.t == 5.0 and rig.snap()["shot"]["at"] == 1004.0
+
+
 def test_reply_window_counts_from_after_the_ai_and_the_question():
     rig = Rig(script=[0.9, 0.9])
     rig.check.judge = SlowJudge(rig, [0.9, 0.9], 10.0)     # 画像の AI に 10 秒かかる
@@ -426,6 +426,7 @@ def test_person_walks_during_the_ai_answer():
     rig.stop_here()
     rig.run(3.5)
     assert rig.state() == "watching" and rig.speaker.said == []
+    assert rig.snap()["shot"]["fallen_likelihood"] == 0.9
 
 
 def test_stop_cancels_the_speakers():

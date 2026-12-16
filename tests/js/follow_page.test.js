@@ -303,7 +303,7 @@ const STOP = { text: "止まって", intent: "stop", message: "Go2 が座りま�
 const READY = { "/api/voice/state": () => reply({ state: "ready" }) };
 
 test("a heard come starts following, and a heard stop only shows what the PC did", async () => {
-  const answers = [COME, STOP];
+  const answers = [COME, STOP, { text: "止まって", intent: null, message: "音声停止はオフです" }];
   const page = loadPage({ answers: { ...READY, "/api/voice": () => reply(answers.shift()) } });
   const { element, requests, sockets, microphone } = page;
   await settle();
@@ -328,6 +328,21 @@ test("a heard come starts following, and a heard stop only shows what the PC did
   assert.equal(voicePosts(requests).length, 2);
   assert.equal(element("follow-status").textContent, "Go2 が座りました");
   assert.equal(element("talk-title").textContent, "聞き取り中");
+
+  const voiceStop = element("voice-stop-enabled");
+  voiceStop.checked = false;
+  voiceStop.dispatch("change");
+  speak(page);
+  await settle();
+  assert.equal(voicePosts(requests).at(-1).url, "/api/voice?voice_stop=0");
+  assert.equal(element("talk-title").textContent, "聞き取り中");
+
+  element("talk-button").click();
+  await settle();
+  assert.equal(element("talk-button").getAttribute("aria-pressed"), "false");
+  speak(page);
+  await settle();
+  assert.equal(voicePosts(requests).length, 3);
 });
 
 test("a come recorded before the stop button does not start following, and the PC is told", async () => {

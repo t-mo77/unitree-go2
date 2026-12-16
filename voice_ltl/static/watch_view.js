@@ -1,7 +1,7 @@
 /* 見守りの画面の、DOM を使わない部分。ビルドなしの素の JS。
    ブラウザでは window.WatchView（watch.js より先に読む）、node（tests/js）では module.exports。
 
-   見守り＝追尾の見た目：Go2 が人について歩いている間、立ち止まるたびに倒れの確かめ（voice_ltl/follow_fall.py）が
+   見守り＝追尾の見た目：Go2 が人を追尾している間、倒れの確かめ（voice_ltl/follow_fall.py）が定期的に
    写真を撮って確かめる。その様子を家族向けに出す。
 
    - heroView：いまの状態（snapshot の follow と記録）から、画面の上の大きな文と色。
@@ -127,8 +127,8 @@
         return view("neutral", "stop", "追尾を終えた", "Go2 が一緒に歩くのをやめました。見守りもお休みします。");
       case "clear":
         return view("ok", "check", "変わりなし", ev.held
-          ? "立ち止まったので確かめました。少し前に「大丈夫」と返事があったので、声はかけませんでした。"
-          : "立ち止まったので確かめました。変わった様子はありません。", "", one);
+          ? "写真で確かめました。少し前に「大丈夫」と返事があったので、声はかけませんでした。"
+          : "写真で確かめました。変わった様子はありません。", "", one);
       case "suspect":
         return view("check", "voice", "声をかけた",
           "倒れているかもしれないので、Go2 が「大丈夫ですか」と声をかけました。", opinion(ev), one);
@@ -319,20 +319,15 @@
                  detail: suspect ? opinion(suspect) : "", live: "check" };
       case "capture":
         return { tone: "ok", icon: ICONS.status.looking, title: "様子を確かめています",
-                 sub: "立ち止まったので、Go2 が写真を撮って確かめています。", detail: "", live: "ok" };
+                 sub: "Go2 が写真を撮って確かめています。", detail: "", live: "ok" };
       default: {
         // watching（追尾が始まった直後の off も）：歩いているか、立ち止まっているか
         const last = lastResult(walk);
         const tone = last.trouble ? "issue" : "ok";
-        if (follow.walking) {
-          return { tone, icon: ICONS.status.walk, title: "一緒に歩いています",
-                   sub: `${last.text}立ち止まったら、Go2 が様子を確かめます。`, detail: last.detail, live: "ok" };
-        }
-        let sub;
-        if (!follow.waiting) sub = `${last.text}Go2 がそばに寄って向き合ったら、様子を確かめます。`;
-        else if (last.text) sub = `${last.text}止まっている間は、${Math.round(fall.recheck_s)} 秒ごとに確かめます。`;
-        else sub = "まもなく、Go2 が写真を撮って様子を確かめます。";
-        return { tone, icon: ICONS.status.stand, title: "立ち止まっています", sub, detail: last.detail, live: "ok" };
+        const sub = `${last.text}追尾中は約 ${Math.round(fall.recheck_s)} 秒ごとに写真で確かめます。`;
+        return { tone, icon: follow.walking ? ICONS.status.walk : ICONS.status.stand,
+                 title: follow.walking ? "一緒に歩いています" : "立ち止まっています",
+                 sub, detail: last.detail, live: "ok" };
       }
     }
   }

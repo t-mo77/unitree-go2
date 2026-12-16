@@ -52,6 +52,7 @@ async function loadConfig() {
         watchModel();
       } else {
         talkButton.disabled = true;   // マイクは使わない
+        voiceStopEnabled.disabled = true;
         setTalk("idle", "声の操作を使えません");
         talkSub.textContent = "ページを読み込み直してください";
       }
@@ -235,6 +236,12 @@ const talk = document.getElementById("talk");
 const talkButton = document.getElementById("talk-button");
 const talkTitle = document.getElementById("talk-title");
 const talkSub = document.getElementById("talk-sub");
+const voiceStopEnabled = document.getElementById("voice-stop-enabled");
+voiceStopEnabled.checked = true;
+try { voiceStopEnabled.checked = localStorage.getItem("follow-voice-stop") !== "off"; } catch {}
+voiceStopEnabled.addEventListener("change", () => {
+  try { localStorage.setItem("follow-voice-stop", voiceStopEnabled.checked ? "on" : "off"); } catch {}
+});
 const voice = {
   context: null, stream: null, node: null, on: false,
   segmenter: null, queue: null, ticket: 0, speaking: false, busy: false,
@@ -324,7 +331,10 @@ async function sendSegment({ blob, ticket }) {
   voice.busy = true;
   showTalk();
   try {
-    const url = startGate.allows(ticket) ? "/api/voice" : "/api/voice?after_stop=1";
+    const options = [];
+    if (!startGate.allows(ticket)) options.push("after_stop=1");
+    if (!voiceStopEnabled.checked) options.push("voice_stop=0");
+    const url = options.length ? `/api/voice?${options.join("&")}` : "/api/voice";
     const response = await fetch(url, { method: "POST", body: blob });
     const result = await response.json();
     if (result.model) answeredModel(result.model);

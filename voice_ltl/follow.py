@@ -107,7 +107,7 @@ COME_PHRASES = ("動いて", "うごいて", "こっち来て", "こっちきて
                 "追いかけて", "追尾開始", "スタート", "行こう", "いこう", "行くよ", "いくよ",
                 "歩こう", "あるこう", "歩くよ", "あるくよ", "出発", "しゅっぱつ")
 # 止める言葉を含むが、止める言葉ではないふだんの言葉（「まとまって」は「とまって」「まって」を含む）。
-# 外してから STOP_PHRASES を見る（「まとめて止まって」は止める）
+# 外してから STOP_PHRASES を見る。
 NOT_STOP = ("まとめて", "まとまって")
 
 
@@ -833,6 +833,7 @@ class WalkToUwb:
         self.beside = False   # 人の横に並んで歩いているか（回り込んでいる間は False）
         self.facing_guess = None  # 人がまだ動いていないときに仮に使う人の向き
         self.waiting = False      # 人の横で止まり、人の方を向いているか
+        self.face_person_status = None  # 向き直りのログは状態が変わったときだけ出す
         self.beside_side = None   # いま並んでいる側（1: 人の左、-1: 右）。追尾を始めてから決める
         self.avoid_side = 0       # 障害物を回り込む側。直進が空くまで優先する
         self.moved_from = None  # 回った量を数え始めたときの Go2 の位置
@@ -908,6 +909,7 @@ class WalkToUwb:
             self.beside = False
             self.facing_guess = None
             self.waiting = False
+            self.face_person_status = None
             self.beside_side = None
             self.avoid_side = 0
             self.halt.clear()
@@ -1148,6 +1150,7 @@ class WalkToUwb:
                 self._tick(CONTROL_PERIOD)
         except RuntimeError as exc:
             self.fault = str(exc)
+            log.warning("追尾中に制御を停止しました: %s", exc)
         except Exception:
             log.exception("追尾の制御で異常が起きました")
             self.fault = "追尾の制御で異常が起きました"
@@ -1168,6 +1171,7 @@ class WalkToUwb:
         settings = self.positions.lidar_settings
         use_lidar = settings is not None and settings.enabled
         visual = None
+        face_person = False
         if self.vision is not None:
             if measured is not None and pose is not None and not bridging:
                 visual = self.vision.observe(pose, *measured, stopped=self.waiting or not self.walking)
@@ -1184,9 +1188,11 @@ class WalkToUwb:
             beside = self.side_cfg.side and pose is not None and (not bridging or self.person.place is not None)
             if beside:
                 target, progress = self._steer_beside(distance, bearing, pose, update_person=not bridging, visual=visual)
+                face_person = self.waiting
                 stopping_gap = self.side_cfg.near / 2
             else:
                 if visual is not None and visual.velocity == (0.0, 0.0) and not self.walking:
+                    face_person = True
                     off = angle_difference(visual.direction, pose[2])
                     forward = 0.0
                     turn = 0.0 if abs(off) < self.cfg.face_deadband else _clamp(self.cfg.turn_gain * off, self.cfg.max_turn)
@@ -1221,13 +1227,24 @@ class WalkToUwb:
         if (vx, vy) == (0.0, 0.0) and previous[:2] != (0.0, 0.0):
             log.info("追尾の前進・横移動を停止: %s（旋回指令 %.2f rad/s）", self.message, velocity[2])
         self.velocity = velocity
+        rotation_sent = False
         if any(self.velocity):
             parameters = {axis: round(value, 3) for axis, value in zip("xyz", self.velocity)}
             if self.gazebo_follow:
                 parameters["gazebo_follow"] = True
-            self._send_motion(Command(MOVE, parameters))
+            sent = self._send_motion(Command(MOVE, parameters))
+            rotation_sent = bool(sent and turn and parameters["z"])
         elif any(previous):
             self._send_stop()
+        face_status = ("turning" if rotation_sent else "waiting") if face_person else None
+        if face_status != self.face_person_status:
+            if face_status == "turning":
+                log.info("利用者への向き直り: 旋回指令を送信しました（%.3f rad/s）", parameters["z"])
+            elif face_status == "waiting":
+                log.info("利用者への向き直り: 向き確認中。新しい旋回指令はありません")
+            else:
+                log.info("利用者への向き直り: 向き確認を終了しました")
+            self.face_person_status = face_status
         if self.classic_walk:
             self._keep_classic(dt)
 
@@ -1581,12 +1598,19 @@ class SpinningLink:
         return getattr(self._link, name)
 
     def _run(self, period):
+        reported_error = None
         while not self._halt.wait(period):
             try:
                 with self._lock:
                     self._link.spin_once()
+                if reported_error is not None:
+                    log.info("ROS の受信監視で異常が解消しました: %s", reported_error)
+                    reported_error = None
             except RuntimeError as exc:
                 self._error = exc
+                if str(exc) != reported_error:
+                    reported_error = str(exc)
+                    log.warning("ROS の受信監視で異常を検出しました: %s", reported_error)
             except Exception:
                 log.exception("ROS の受信処理で異常が起きました")
 
@@ -1721,18 +1745,17 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, transc
             return JSONResponse({"state": voice.state}, headers={"Cache-Control": "no-store"})
 
     def stop_by_voice():
-        """声の「止まって」で止める。思わぬ例外も、停止を確かめられないこと（RuntimeError）にする。"""
+        """停止を確認し、予期しないエラーも停止未確認として返す。"""
         try:
             track.stop(confirm=True)
         except RuntimeError:
             raise
         except Exception as exc:
-            # 意図: /api/voice を 500 にしない。止まったかは分からないので、純正リモコンで止めてもらう
             log.exception("「止まって」で止めるときに思わぬ異常が起きました")
             raise RuntimeError(STOP_UNCONFIRMED) from exc
 
     @app.post("/api/voice")
-    async def hear_voice(request: Request, after_stop: bool = False):
+    async def hear_voice(request: Request, after_stop: bool = False, voice_stop: bool = True):
         """話した区間の音声を書き起こし、止める（座る）か、立って追尾を始めるかを決める。
 
         止める指示は、ここで追尾を止めて座らせる。始める指示は、ここで立たせるだけで、
@@ -1758,15 +1781,21 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, transc
         text = heard["text"]
         if reply or (fall is not None and await run_in_threadpool(fall.listening)):
             # 返事を受ける間は、聞こえた言葉をすべて返事として扱う。
-            # 倒れた人の「待って、助けて」で追尾が止まり、見守りが消えないように（止めるのは画面のボタン）。
+            # 倒れた人の「待って、助けて」で見守りを中断しない。
             verdict = await run_in_threadpool(fall.hear, text)
             return {"text": text, "intent": None, "message": reply_message(verdict)}
         intent = voice_intent(text)
+        if intent == VOICE_STOP and not voice_stop:
+            log.info("音声操作: 音声停止がオフのため、停止指示を実行しませんでした")
+            return {"text": text, "intent": None, "message": "音声停止はオフです"}
         result = {"text": text, "intent": intent}
         try:
             if intent == VOICE_STOP:
+                log.info("音声操作: 停止として認識しました。追尾を止めておすわりします")
                 await run_in_threadpool(stop_by_voice)
+                log.info("音声操作: Go2 の停止を確認しました")
                 result["message"] = await run_in_threadpool(track.sit)
+                log.info("音声操作: %s", result["message"])
             elif intent == VOICE_COME and track.owner is not None:
                 result["message"] = "もう追尾しています"
             elif intent == VOICE_COME:
@@ -1777,31 +1806,36 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, transc
                 result["message"] = (f"「{text}」は追尾の指示ではありません" if text
                                      else "声が聞き取れませんでした")
         except RuntimeError as exc:
+            log.warning("音声操作を完了できませんでした（指示=%s）: %s", intent, exc)
             result["message"] = str(exc)
             return JSONResponse(result, status_code=409)
         return result
 
-    def posture_response(action):
+    def posture_response(action, operation):
+        log.info("画面操作: %sを要求しました", operation)
         try:
-            return {"message": action()}
+            message = action()
         except RuntimeError as exc:
+            log.warning("画面操作（%s）を完了できませんでした: %s", operation, exc)
             return JSONResponse({"message": str(exc)}, status_code=409)
+        log.info("画面操作（%s）: %s", operation, message)
+        return {"message": message}
 
     @app.post("/api/stand")
     def stand():
-        return posture_response(track.stand)
+        return posture_response(track.stand, "立ち上がり")
 
     @app.post("/api/walk-mode/{mode}")
     def walk_mode(mode: Literal["classic", "standard"]):
-        return posture_response(lambda: track.set_walk_mode(mode))
+        return posture_response(lambda: track.set_walk_mode(mode), f"歩行モードの変更（{mode}）")
 
     @app.post("/api/lie-down")
     def lie_down():
-        return posture_response(track.lie_down)
+        return posture_response(track.lie_down, "伏せ")
 
     @app.post("/api/sit")
     def sit():
-        return posture_response(lambda: track.sit(from_lying=True))
+        return posture_response(lambda: track.sit(from_lying=True), "おすわり")
 
     if sim is not None:
         app.add_api_route("/api/sim/stand", stand, methods=["POST"])
@@ -1841,23 +1875,32 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, transc
 
     @app.post("/api/stop")
     def stop():
+        log.info("停止操作: 停止のみを要求しました（/api/stop）")
         try:
             track.stop(confirm=True)
         except RuntimeError as exc:
+            log.warning("停止操作: %s", exc)
             return JSONResponse({"message": str(exc)}, status_code=503)
+        log.info("停止操作: Go2 の停止を確認しました（/api/stop）")
         return {"message": "Go2 の停止を確認しました"}
 
     @app.post("/api/rest")
     def rest():
         """画面の「止まる」：追尾を止め、止まったことを確かめてから伏せる。"""
+        log.info("画面操作: 「止まる」を受け付けました。追尾を止めて伏せます")
         try:
             track.stop(confirm=True)
         except RuntimeError as exc:
+            log.warning("画面操作「止まる」の停止確認に失敗しました: %s", exc)
             return JSONResponse({"message": str(exc)}, status_code=503)
+        log.info("画面操作「止まる」: Go2 の停止を確認しました")
         try:
-            return {"message": track.lie_down()}
+            message = track.lie_down()
         except RuntimeError as exc:
+            log.warning("画面操作「止まる」の伏せを完了できませんでした: %s", exc)
             return JSONResponse({"message": f"止まりました。{exc}"}, status_code=409)
+        log.info("画面操作「止まる」: %s", message)
+        return {"message": message}
 
     @app.websocket("/ws/follow")
     async def follow(socket: WebSocket):
@@ -1866,6 +1909,7 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, transc
         owner = threading.Event()
         heartbeat = None
         message = STOPPED
+        end_reason = "追尾終了の要求"
 
         async def receive_heartbeat():
             try:
@@ -1881,6 +1925,7 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, transc
                 return
             heartbeat = asyncio.create_task(receive_heartbeat())
             await run_in_threadpool(track.start, owner, stop_epoch)
+            log.info("ブラウザーから追尾を開始しました")
             while (status := await run_in_threadpool(track.status, owner)) is not None:
                 await socket.send_json({"message": status, "active": True})
                 if not await asyncio.wait_for(heartbeat, HEARTBEAT_TIMEOUT):
@@ -1888,16 +1933,21 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, transc
                 heartbeat = asyncio.create_task(receive_heartbeat())
         except asyncio.TimeoutError:
             message = "ブラウザとの通信が途切れました"
+            end_reason = message
         except RuntimeError as exc:
             message = str(exc)
+            end_reason = message
+            log.warning("ブラウザーの追尾を続けられませんでした: %s", exc)
         except (WebSocketDisconnect, OSError):
+            end_reason = "ブラウザーとの接続が閉じました"
             return
         finally:
             if heartbeat is not None:
                 heartbeat.cancel()
                 await asyncio.gather(heartbeat, return_exceptions=True)
             try:
-                await run_in_threadpool(track.stop, owner)
+                if await run_in_threadpool(track.stop, owner):
+                    log.info("ブラウザーの追尾を停止しました: %s", end_reason)
             except RuntimeError as exc:
                 message = str(exc)
                 log.error("%s", message)
@@ -2048,7 +2098,7 @@ def follow_status(track, fall) -> dict:
 
 
 def main():
-    logging.basicConfig(level=logging.INFO)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     try:
         host, port = listen_address(os.environ)
         page_port = ui_port(os.environ)
