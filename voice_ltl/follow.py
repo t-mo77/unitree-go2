@@ -1910,7 +1910,8 @@ def create_follow_app(track, page_port, positions, sim=None, camera=None, transc
     if fall is not None:
         add_fall_routes(app, fall)
     if watch is not None:
-        add_watch_routes(app, watch, WatchMotion(track))
+        add_watch_routes(app, watch, WatchMotion(track), camera=camera,
+                         follow_status=lambda: follow_status(track, fall))
     return app
 
 
@@ -2026,6 +2027,24 @@ def link_fall_to_watch(fall, watch, clock=time.monotonic) -> None:
     fall.relay = watch.report_follow_fall
     fall.on_ack = lambda: watch.acknowledge_follow(clock())
     watch.on_follow_ack = lambda: fall.acknowledge(fall.clock(), relay=False)
+    fall.on_event = watch.record_follow_event      # 追尾が始まった・確かめた・声をかけた などを /watch の記録に
+
+
+def follow_status(track, fall) -> dict:
+    """/watch（追尾の見守りの画面）に出す、追尾と倒れの確かめの様子。
+    following：追尾しているか、walking：人が歩いているか、waiting：人の横で止まり人の方を向いているか、
+    fall：倒れの確かめ（None なら FALL_CHECK=0 で使わない）の state・返事を待つ残り秒・使えない理由・間隔。"""
+    following = track.owner is not None
+    person = getattr(track, "person", None)
+    out = {"following": following,
+           "walking": following and bool(getattr(person, "walking", False)),
+           "waiting": following and bool(getattr(track, "waiting", False)),
+           "fall": None}
+    if fall is not None:
+        snap = fall.snapshot(fall.clock())
+        out["fall"] = {"state": snap["state"], "reply_left": snap["reply_left"], "refused": fall.refuse,
+                       "settle_s": fall.config.settle_s, "recheck_s": fall.config.recheck_s}
+    return out
 
 
 def main():

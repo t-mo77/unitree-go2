@@ -171,8 +171,7 @@ button { font: inherit; }
 }
 @keyframes live-pulse { 50% { opacity: 0.35; } }
 
-/* ボタン */
-.actions { flex: 0 0 auto; display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+/* ボタン（「この画面について」の閉じる） */
 .btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 10px; min-height: 50px; padding: 0 24px;
   border-radius: 999px; font-size: 17px; cursor: pointer;
@@ -278,8 +277,6 @@ details.day[open] > summary { margin-bottom: 4px; }
   .screen { border-radius: 14px; }
   .chip { left: 8px; top: 8px; padding: 3px 9px; font-size: 12px; gap: 6px; }
   .stamp { right: 8px; bottom: 6px; padding: 1px 7px; font-size: 12px; }
-  .actions { gap: 8px; flex-wrap: nowrap; }
-  .actions .btn { flex: 1 1 0; min-height: 46px; padding: 0 12px; font-size: 15px; white-space: nowrap; }
   .log { padding: 14px 4px 4px 14px; border-radius: 16px; gap: 6px; }
   .log h2 { font-size: 17px; }
   .event { grid-template-columns: 44px 24px minmax(0, 1fr); column-gap: 8px; padding-bottom: 12px; }

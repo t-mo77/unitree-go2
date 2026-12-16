@@ -3,7 +3,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const {
-  eventView, groupHistory, heroView, alarmView, runText, daySummary, nextText, hm, dayLabel,
+  eventView, groupHistory, heroView, alarmView, runText, daySummary, hm, dayLabel,
 } = require("../../voice_ltl/static/watch_view.js");
 
 const at = (d, h, m, s = 0) => new Date(2026, 11, d, h, m, s).getTime() / 1000;   // 12 月 d 日（ローカル時刻）
@@ -21,14 +21,6 @@ test("clock and day labels", () => {
   assert.equal(dayLabel(at(13, 8, 0), NOW), "12月13日（日）");
 });
 
-test("next scan wording stays coarse", () => {
-  assert.equal(nextText(null), "");
-  assert.equal(nextText(3), "まもなく見回します。");
-  assert.equal(nextText(42), "次の見回しは 1 分以内です。");
-  assert.equal(nextText(61), "次の見回しは 1 分ほどあとです。");
-  assert.equal(nextText(300), "次の見回しは 5 分ほどあとです。");
-});
-
 test("quiet rounds collapse, and only the newest keeps its photos", () => {
   const events = [ev("start", at(16, 9, 0))];
   for (let m = 1; m <= 5; m++) events.push(ev("clear", at(16, 9, m), { shots: shots(at(16, 9, m)) }));
@@ -43,9 +35,9 @@ test("quiet rounds collapse, and only the newest keeps its photos", () => {
     ["clear", "clear-run", "not_fallen", "suspect", "clear-run", "start"]);
   assert.equal(items[0].event.at, at(16, 13, 7));
   assert.equal(items[0].photos, true);
-  assert.equal(runText(items[1]), "13:06 までに 2 回見回しました。変わった様子はありませんでした。");
+  assert.equal(runText(items[1]), "13:06 までに 2 回、様子を確かめました。変わった様子はありませんでした。");
   assert.equal(hm(items[1].at), "13:05");
-  assert.equal(runText(items[4]), "9:05 までに 5 回見回しました。変わった様子はありませんでした。");
+  assert.equal(runText(items[4]), "9:05 までに 5 回、様子を確かめました。変わった様子はありませんでした。");
   assert.equal(days[0].rounds, 9);    // clear 8 回と、確かめに回った 1 回
 });
 
@@ -81,14 +73,14 @@ test("days are split, newest first, with a summary", () => {
   assert.deepEqual(days.map((d) => d.label), ["きょう　12月16日（水）", "きのう　12月15日（火）"]);
   assert.equal(days[0].items[0].photos, true);
   assert.equal(days[1].items.at(-1).kind, "clear-run");   // 写真つきはきょうの 1 つだけ
-  assert.equal(daySummary(days[1]), "3 回見回し、お知らせが 1 件ありました。");
-  assert.equal(daySummary(days[0]), "1 回見回し、お知らせはありませんでした。");
+  assert.equal(daySummary(days[1]), "3 回様子を確かめ、お知らせが 1 件ありました。");
+  assert.equal(daySummary(days[0]), "1 回様子を確かめ、お知らせはありませんでした。");
 });
 
 test("each event kind reads in plain words", () => {
   const photo = [{ id: 1, label: "確かめ", at: NOW, description: "床に人が横になっている", fallen_likelihood: 0.9 }];
-  assert.equal(eventView(ev("start", NOW)).text, "見守りを始めました。");
-  assert.equal(eventView(ev("stop", NOW)).text, "見守りを止めました。");
+  assert.equal(eventView(ev("start", NOW)).text, "部屋の見回しを始めました。");
+  assert.equal(eventView(ev("stop", NOW)).text, "部屋の見回しを止めました。");
   const suspect = eventView(ev("suspect", NOW, { shots: photo }));
   assert.equal(suspect.tone, "check");
   assert.equal(suspect.detail, "AI の見立て：床に人が横になっている");
@@ -106,66 +98,116 @@ test("each event kind reads in plain words", () => {
   }
 });
 
-const snapOf = (state, extra = {}) => ({
-  state, next_scan_in: null, confirm_in: null, scan: null, message: "", alerts: [], motion_status: "idle",
-  history_rev: 0, ...extra,
+const F = "follow";
+const fev = (kind, t, extra = {}) => ev(kind, t, { source: F, ...extra });
+const photo1 = (t, description = "立っている人") => [{ id: nextId++, label: "追従中", at: t, description, fallen_likelihood: 0.1 }];
+const FALL = { state: "watching", reply_left: null, refused: null, settle_s: 3, recheck_s: 20 };
+// 見守りの snapshot（state は部屋の見回しのもの。いまの画面は alerted だけを見る）と、追尾の様子
+const snapOf = (follow = {}, fall = {}, extra = {}) => ({
+  state: "off", message: "", alerts: [], history_rev: 0,
+  follow: { following: true, walking: false, waiting: false, fall: { ...FALL, ...fall }, ...follow }, ...extra,
 });
 
-test("hero: off, starting, quiet, scanning", () => {
+test("each tracking event reads in plain words, with one photo", () => {
+  assert.equal(eventView(fev("follow_start", NOW)).text, "Go2 が一緒に歩き始めました。ここから見守ります。");
+  assert.equal(eventView(fev("follow_end", NOW)).text, "Go2 が一緒に歩くのをやめました。見守りもお休みします。");
+  const clear = eventView(fev("clear", NOW, { shots: photo1(NOW) }));
+  assert.equal(clear.tone, "ok");
+  assert.equal(clear.text, "立ち止まったので確かめました。変わった様子はありません。");
+  assert.equal(clear.shots.length, 1);
+  assert.match(eventView(fev("clear", NOW, { held: true })).text, /声はかけませんでした/);
+  const suspect = eventView(fev("suspect", NOW, { shots: photo1(NOW, "床に人が横になっている") }));
+  assert.equal(suspect.tone, "check");
+  assert.equal(suspect.text, "倒れているかもしれないので、Go2 が「大丈夫ですか」と声をかけました。");
+  assert.equal(suspect.detail, "AI の見立て：床に人が横になっている");
+  assert.equal(eventView(fev("reply", NOW, { reply: "ok", heard: "大丈夫" })).text, "「大丈夫」と返事がありました。");
+  assert.match(eventView(fev("reply", NOW, { reply: "unclear", heard: "えっと" })).text, /返事かどうか分かりませんでした/);
+  assert.match(eventView(fev("not_fallen", NOW)).text, /倒れてはいませんでした/);
+  assert.equal(eventView(fev("walked", NOW)).text, "声をかけたあと、歩き出しました。");
+  assert.equal(eventView(fev("error", NOW, { message: "カメラから写真が来ません" })).detail, "カメラから写真が来ません");
+  assert.equal(eventView(fev("alert", NOW, { why: "help", heard: "助けて" })).text, "「助けて」と聞こえたので、ご家族に知らせました（試作）。");
+  assert.equal(eventView(fev("alert", NOW, { why: "help", heard: "助けて", message: "家族への連絡に失敗しました（OSError）" })).text,
+    "「助けて」と聞こえたので知らせようとしましたが、ご家族への連絡に失敗しました。");
+  for (const kind of ["follow_start", "follow_end", "clear", "suspect", "reply", "not_fallen", "walked", "error", "alert"]) {
+    assert.match(eventView(fev(kind, NOW)).icon, /^<svg /);
+  }
+});
+
+test("hero: connecting, no fall check, and not following", () => {
   assert.equal(heroView(null, []).title, "つないでいます…");
-  let hero = heroView(snapOf("off"), []);
-  assert.equal(hero.title, "見守りは止まっています");
+  let hero = heroView(snapOf({ fall: null }), []);
+  assert.equal(hero.title, "いまは見守りが使えません");
+  assert.match(hero.detail, /FALL_CHECK/);
+  hero = heroView(snapOf({}, { refused: "Gazebo と実機では偽の AI は使えません" }), []);
+  assert.equal(hero.title, "いまは見守りが使えません");
+  assert.equal(hero.detail, "Gazebo と実機では偽の AI は使えません");
+  hero = heroView(snapOf({ following: false }, { state: "off" }), []);
+  assert.equal(hero.title, "いまは一緒に歩いていません");
+  assert.equal(hero.sub, "Go2 が追尾を始めると、自動で見守ります。");
   assert.equal(hero.live, "off");
-  const started = [ev("start", at(16, 14, 30))];
-  assert.equal(heroView(snapOf("waiting", { next_scan_in: 0 }), started).title, "見守りを始めました");
-  const quiet = [...started, ev("clear", at(16, 14, 32))];
-  hero = heroView(snapOf("waiting", { next_scan_in: 58 }), quiet);
-  assert.equal(hero.title, "変わった様子はありません");
-  assert.equal(hero.sub, "14:32 に部屋を見回しました。次の見回しは 1 分以内です。");
+  hero = heroView(snapOf({ following: false }, { state: "off" }), [fev("follow_start", at(16, 13, 0)), fev("follow_end", at(16, 14, 2))]);
+  assert.equal(hero.sub, "14:02 に Go2 が一緒に歩くのをやめました。Go2 が追尾を始めると、自動で見守ります。");
+});
+
+test("hero: walking together, then stopped and checked", () => {
+  const walk = [fev("follow_start", at(16, 14, 30))];
+  let hero = heroView(snapOf({ walking: true }), walk);
+  assert.equal(hero.title, "一緒に歩いています");
+  assert.equal(hero.sub, "立ち止まったら、Go2 が様子を確かめます。");
   assert.equal(hero.live, "ok");
-  hero = heroView(snapOf("scanning", { scan: { taken: 2, total: 4 } }), quiet);
-  assert.equal(hero.sub, "4 方向のうち 2 方向を見ました。");
+  hero = heroView(snapOf(), walk);
+  assert.equal(hero.title, "立ち止まっています");
+  assert.match(hero.sub, /そばに寄って向き合ったら/);
+  hero = heroView(snapOf({ waiting: true }), walk);
+  assert.equal(hero.sub, "まもなく、Go2 が写真を撮って様子を確かめます。");
+  assert.equal(heroView(snapOf({ waiting: true }, { state: "capture" }), walk).title, "様子を確かめています");
+  walk.push(fev("clear", at(16, 14, 33), { shots: photo1(at(16, 14, 33)) }));
+  hero = heroView(snapOf({ waiting: true }), walk);
+  assert.equal(hero.sub, "14:33 に確かめ、変わった様子はありませんでした。止まっている間は、20 秒ごとに確かめます。");
+  hero = heroView(snapOf({ walking: true }), walk);
+  assert.equal(hero.sub, "14:33 に確かめ、変わった様子はありませんでした。立ち止まったら、Go2 が様子を確かめます。");
 });
 
-test("hero: a clear from before a restart does not count", () => {
-  const events = [ev("clear", at(16, 9, 0)), ev("stop", at(16, 9, 5)), ev("start", at(16, 14, 0))];
-  assert.equal(heroView(snapOf("waiting", { next_scan_in: 10 }), events).title, "見守りを始めました");
+test("hero: results from an earlier walk do not count", () => {
+  const events = [fev("follow_start", at(16, 9, 0)), fev("clear", at(16, 9, 5)), fev("follow_end", at(16, 9, 9)),
+    fev("follow_start", at(16, 14, 0))];
+  assert.equal(heroView(snapOf({ walking: true }), events).sub, "立ち止まったら、Go2 が様子を確かめます。");
 });
 
-test("hero: after an alert is seen, an older quiet round is not shown as now", () => {
-  const events = [ev("clear", at(16, 14, 30)), ev("suspect", at(16, 14, 34)), ev("alert", at(16, 14, 35)),
-    ev("ack", at(16, 14, 50))];
-  const hero = heroView(snapOf("waiting", { next_scan_in: 40 }), events);
-  assert.equal(hero.title, "ふだんの見守りに戻りました");
-  assert.equal(hero.sub, "14:50 にお知らせを確認しました。次の見回しは 1 分以内です。");
-});
-
-test("hero: trouble and interruptions say so plainly", () => {
-  const events = [ev("start", at(16, 14, 0)), ev("error", at(16, 14, 1), { message: "カメラから写真が来ません" })];
-  let hero = heroView(snapOf("waiting", { next_scan_in: 59 }), events);
-  assert.equal(hero.title, "さっきは見回せませんでした");
-  assert.equal(hero.detail, "カメラから写真が来ません");
-  events.push(ev("interrupted", at(16, 14, 3)));
-  hero = heroView(snapOf("waiting", { next_scan_in: 0, motion_status: "busy" }), events);
-  assert.equal(hero.title, "見回しを途中でやめました");
-  assert.match(hero.sub, /終わってから見回します/);
-});
-
-test("hero: confirming counts down and shows the AI's view", () => {
-  const events = [ev("suspect", at(16, 14, 34), {
-    shots: [{ id: 9, label: "2/4", at: at(16, 14, 34), description: "床の近くに人が低い姿勢で写っています" }],
-  })];
-  let hero = heroView(snapOf("confirming", { confirm_in: 27.2 }), events);
+test("hero: asking counts down and shows the AI's view; confirming says so", () => {
+  const events = [fev("follow_start", at(16, 14, 30)),
+    fev("suspect", at(16, 14, 34), { shots: photo1(at(16, 14, 34), "床の近くに人が低い姿勢で写っています") })];
+  let hero = heroView(snapOf({ waiting: true }, { state: "asking", reply_left: 11.2 }), events);
   assert.equal(hero.tone, "check");
-  assert.match(hero.sub, /28 秒後に/);
+  assert.equal(hero.title, "倒れているかもしれません");
+  assert.equal(hero.sub, "Go2 が「大丈夫ですか」と声をかけて、返事を待っています（あと 12 秒）。");
   assert.equal(hero.detail, "AI の見立て：床の近くに人が低い姿勢で写っています");
-  hero = heroView(snapOf("confirming", { confirm_in: null }), events);
-  assert.equal(hero.sub, "いま、もう一度撮って確かめています。");
+  assert.equal(hero.live, "check");
+  hero = heroView(snapOf({ waiting: true }, { state: "confirming" }), events);
+  assert.equal(hero.title, "返事がないので、もう一度確かめています");
+  assert.equal(hero.detail, "AI の見立て：床の近くに人が低い姿勢で写っています");
+});
+
+test("hero: a reply, walking off, trouble and a seen alert are the newest result", () => {
+  const events = [fev("follow_start", at(16, 14, 30)), fev("suspect", at(16, 14, 34)),
+    fev("reply", at(16, 14, 36), { reply: "ok", heard: "大丈夫です" })];
+  assert.equal(heroView(snapOf({ waiting: true }), events).sub,
+    "14:36 に「大丈夫です」と返事がありました。止まっている間は、20 秒ごとに確かめます。");
+  events.push(fev("walked", at(16, 14, 40)));
+  assert.match(heroView(snapOf({ walking: true }), events).sub, /^14:40 に声をかけたあと、歩き出しました。/);
+  events.push(fev("error", at(16, 14, 41), { message: "AI に届きません" }));
+  const hero = heroView(snapOf({ waiting: true }), events);
+  assert.equal(hero.tone, "issue");
+  assert.match(hero.sub, /^14:41 は様子を確かめられませんでした。/);
+  assert.equal(hero.detail, "AI に届きません");
+  events.push(fev("alert", at(16, 14, 50)), ev("ack", at(16, 14, 52)));
+  assert.match(heroView(snapOf({ waiting: true }), events).sub, /^14:52 にお知らせを確認しました。/);
 });
 
 test("alarm: names both checks and the photo", () => {
   const events = [ev("suspect", at(16, 14, 34)), ev("alert", at(16, 14, 35))];
-  const snap = snapOf("alerted", {
+  const snap = snapOf({}, {}, {
+    state: "alerted",
     alerts: [{ at: at(16, 14, 35), description: "居間の床に人が横たわっています", likelihood: 0.9, shot_id: 42 }],
     message: "転倒を確認し、メール通知のモックを記録しました",
   });

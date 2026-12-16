@@ -4,13 +4,19 @@ import threading
 
 from tests.test_follow_fall import Rig as FallRig
 from tests.test_watch import Rig as WatchRig
-from voice_ltl.follow import link_fall_to_watch
+from voice_ltl.follow import follow_status, link_fall_to_watch
+from voice_ltl.reply_judge import ReplyVerdict
+from voice_ltl.watch import FOLLOW_LABEL
 
 
-def linked(script=(0.9, 0.7)):
-    fall, watch = FallRig(script=list(script)), WatchRig()
+def linked(script=(0.9, 0.7), replies=()):
+    fall, watch = FallRig(script=list(script), replies=list(replies)), WatchRig()
     link_fall_to_watch(fall.check, watch.watch, clock=lambda: fall.t)
     return fall, watch
+
+
+def kinds(watch):
+    return [e["kind"] for e in watch.watch.history()["events"]]
 
 
 def to_alert(fall):
@@ -38,7 +44,7 @@ def test_follow_page_ack_clears_both():
     to_alert(fall)
     fall.check.acknowledge(fall.t)
     assert fall.state() == "watching" and watch.state() == "off"
-    assert [e["kind"] for e in watch.watch.history()["events"]] == ["alert", "ack"]
+    assert kinds(watch) == ["follow_start", "suspect", "alert", "ack"]
 
 
 def test_both_acks_at_once_do_not_lock_up():
@@ -53,3 +59,67 @@ def test_both_acks_at_once_do_not_lock_up():
         b.join(2)
         assert not a.is_alive() and not b.is_alive()
         assert watch.state() == "off" and fall.state() == "watching"
+
+
+# ---------------- /watch は追尾の見守りの画面：確かめの様子も記録に出す ----------------
+
+def test_following_and_each_check_go_to_the_watch_history():
+    fall, watch = linked(script=(0.0, 0.9))
+    fall.run(0.5)                                  # 追尾が始まった
+    assert kinds(watch) == ["follow_start"]
+    fall.stop_here()
+    fall.run(3.2)                                  # 止まって 3 秒：撮る → 倒れていない
+    clear = watch.watch.history()["events"][-1]
+    assert clear["kind"] == "clear" and clear["source"] == "follow"
+    assert [s["label"] for s in clear["shots"]] == [FOLLOW_LABEL]
+    assert clear["shots"][0]["fallen_likelihood"] == 0.0
+    assert watch.watch.shot_image(clear["shots"][0]["id"]) is not None    # 記録から写真を引ける
+    fall.run(20)                                   # 止まったまま 20 秒：撮り直す → 倒れていそうなので声をかける
+    suspect = watch.watch.history()["events"][-1]
+    assert suspect["kind"] == "suspect" and suspect["shots"][0]["description"] == "説明 0.9"
+    assert watch.state() == "off"                  # 声をかけている間は、まだお知らせにしない
+
+
+def test_replies_walking_off_and_the_end_of_following_are_recorded():
+    fall, watch = linked(script=(0.9,), replies=[ReplyVerdict("ok", "大丈夫と言っています", "test")])
+    fall.stop_here()
+    fall.run(3.2)
+    fall.check.hear("大丈夫です")
+    reply = watch.watch.history()["events"][-1]
+    assert reply["kind"] == "reply" and reply["reply"] == "ok" and reply["heard"] == "大丈夫です"
+
+    fall, watch = linked(script=(0.9,))
+    fall.stop_here()
+    fall.run(3.2)                                  # 声をかけて返事を待つ
+    fall.track.person.walking = True               # 歩き出した
+    fall.run(0.2)
+    assert kinds(watch)[-1] == "walked"
+    fall.track.owner = None                        # 追尾が終わった
+    fall.run(0.2)
+    assert kinds(watch) == ["follow_start", "suspect", "walked", "follow_end"]
+
+
+def test_a_check_without_a_camera_picture_is_recorded_as_trouble():
+    fall, watch = linked(script=())
+    fall.camera.frozen = -100.0                    # 古い写真しか来ない
+    fall.stop_here()
+    fall.run(7)
+    trouble = watch.watch.history()["events"][-1]
+    assert trouble["kind"] == "error" and trouble["message"] == "カメラから写真が来ません"
+
+
+def test_follow_status_for_the_watch_page():
+    fall = FallRig(script=[0.9])
+    status = follow_status(fall.track, fall.check)
+    assert status["following"] and not status["walking"] and not status["waiting"]
+    assert status["fall"]["settle_s"] == 3.0 and status["fall"]["recheck_s"] == 20.0
+    assert status["fall"]["refused"] is None
+    fall.stop_here()
+    fall.run(3.2)
+    status = follow_status(fall.track, fall.check)
+    assert status["waiting"] and status["fall"]["state"] == "asking" and status["fall"]["reply_left"] > 10
+    fall.track.person.walking = True
+    assert follow_status(fall.track, fall.check)["walking"]
+    fall.track.owner = None
+    assert follow_status(fall.track, None) == {"following": False, "walking": False, "waiting": False,
+                                               "fall": None}
